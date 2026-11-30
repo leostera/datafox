@@ -18,8 +18,6 @@ use std::sync::{Arc, Mutex};
 
 use hashbrown::HashTable;
 
-use crate::numbers::NUMBERED;
-
 /// The end of a chain: no row.
 const NONE: u32 = u32::MAX;
 
@@ -318,9 +316,10 @@ pub(crate) struct Grouped {
 /// How a key finds its group.
 #[derive(Debug)]
 enum By {
-    /// One column of integers below the number of groups: group `n` is the rows whose
-    /// column is `n`, so a key is its group.
-    Number,
+    /// One column of numbers from `first` up, in a range not much larger than the rows:
+    /// group `n` is the rows whose column is `first + n`, so a key is its group. Integers
+    /// that are their own numbers, or values a dictionary numbered one after another.
+    Number { first: u32 },
     /// The key's hash: `keys` has each group's key, one after another.
     Hash {
         groups: HashTable<u32>,
@@ -328,7 +327,7 @@ enum By {
     },
 }
 
-/// A relation's numbers are dense enough to group by directly when the largest is below
+/// A relation's numbers are dense enough to group by directly when they span fewer than
 /// this many times its rows, plus a few thousand: then the groups take no more room than
 /// a few numbers a row.
 const DENSE: usize = 4;
@@ -341,24 +340,31 @@ impl Grouped {
         let all = rows.each(0..rows.len());
         let dense = match columns[..] {
             [column] => {
-                let largest = all.clone().map(|row| row[column]).max();
-                largest.map_or(Some(0), |largest| {
-                    let groups = largest as usize + 1;
-                    (largest < NUMBERED && groups <= DENSE * rows.len() + 4096).then_some(groups)
-                })
+                let (first, last) = all
+                    .clone()
+                    .map(|row| row[column])
+                    .fold((u32::MAX, 0), |(first, last), n| {
+                        (first.min(n), last.max(n))
+                    });
+                if rows.is_empty() {
+                    Some((0, 0))
+                } else {
+                    let groups = (last - first) as usize + 1;
+                    (groups <= DENSE * rows.len() + 4096).then_some((first, groups))
+                }
             }
             _ => None,
         };
         // The group of each row, and how many rows each group has.
         let mut group_of: Vec<u32> = Vec::with_capacity(rows.len());
-        let (by, counts) = if let Some(groups) = dense {
+        let (by, counts) = if let Some((first, groups)) = dense {
             let mut counts = vec![0_u32; groups];
             for row in all {
-                let group = row[columns[0]];
+                let group = row[columns[0]] - first;
                 counts[group as usize] += 1;
                 group_of.push(group);
             }
-            (By::Number, counts)
+            (By::Number { first }, counts)
         } else {
             let mut groups = HashTable::new();
             let mut keys: Vec<u32> = Vec::new();
@@ -421,7 +427,10 @@ impl Grouped {
     #[inline]
     pub(crate) fn lookup(&self, key: &[u32]) -> &[u32] {
         let group = match &self.by {
-            By::Number => key[0] as usize,
+            By::Number { first } => match key[0].checked_sub(*first) {
+                Some(group) => group as usize,
+                None => return &[],
+            },
             By::Hash { groups, keys } => {
                 let width = self.columns.len();
                 let same = |&group: &u32| &keys[group as usize * width..][..width] == key;
@@ -775,6 +784,10 @@ pub(crate) struct Staged {
     hashed: Hashed,
     /// Whether a row didn't fit the bits its relation has: it gives them up on commit.
     overflowed: bool,
+    /// Whether it keeps every row its relation's bits don't fit, found again or not, until
+    /// its last commit drops the rows found before: for a relation that a stratum which
+    /// isn't recursive derives, whose rules run once.
+    collect: bool,
 }
 
 impl Staged {
@@ -783,7 +796,14 @@ impl Staged {
             rows: Rows::new(arity),
             hashed: Hashed::new(arity, 0),
             overflowed: false,
+            collect: false,
         }
+    }
+
+    /// Keeps every row its relation's bits don't fit, found again or not, from now on if
+    /// `collect`: then [`Staged::commit_last`] drops those found before, at once.
+    pub(crate) fn collect(&mut self, collect: bool) {
+        self.collect = collect;
     }
 
     /// Stages `row` for `table`, unless either has it: whether it's new. A row its bits
@@ -799,6 +819,10 @@ impl Staged {
             }
             // Every row the table has fits its bits: this one isn't among them.
             self.overflowed = true;
+        }
+        if self.collect {
+            self.rows.push(row);
+            return true;
         }
         self.stage_hashed(table, row)
     }
@@ -826,11 +850,31 @@ impl Staged {
     /// Adds each row it has to `table`, which has none of them and is complete after,
     /// and empties it: the rows only, as nothing stages into `table` again to find a row
     /// of it by its numbers.
+    ///
+    /// Rows it collected ([`Staged::collect`]) are added once each, unless `table` has
+    /// them: what finds them is sized for every row at once, so it never grows.
     pub(crate) fn commit_last(&mut self, table: &mut Table) {
-        table.rows.extend(&self.rows.numbers, self.rows.len());
+        if self.collect && (table.bits.is_none() || self.overflowed) {
+            let arity = self.rows.arity();
+            let mut seen = Hashed::new(arity, table.len() + self.rows.len());
+            for at in 0..table.len() {
+                seen.insert_new(&table.rows, hash_row(table.rows.row(at)), at);
+            }
+            table.rows.reserve(self.rows.len());
+            for row in self.rows.each(0..self.rows.len()) {
+                let hash = hash_row(row);
+                if !seen.contains(&table.rows, hash, row) {
+                    table.rows.push(row);
+                    seen.insert_new(&table.rows, hash, table.rows.len() - 1);
+                }
+            }
+        } else {
+            table.rows.extend(&self.rows.numbers, self.rows.len());
+        }
         self.rows.clear();
         self.hashed = Hashed::new(self.rows.arity(), 0);
         self.overflowed = false;
+        self.collect = false;
     }
 
     /// Stages what `other` staged for `table` in the same round, after what it has: a row
@@ -839,10 +883,12 @@ impl Staged {
     /// A row `table`'s bits fit was staged by one of them only: whichever set its bit
     /// first.
     pub(crate) fn absorb(&mut self, table: &Table, other: Self) {
+        let collect = self.collect;
         if self.rows.is_empty() {
             let overflowed = self.overflowed;
             *self = other;
             self.overflowed |= overflowed;
+            self.collect = collect;
             return;
         }
         self.overflowed |= other.overflowed;
@@ -850,6 +896,7 @@ impl Staged {
         for row in other.rows.each(0..other.rows.len()) {
             match &table.bits {
                 Some(bits) if bits.bit(row).is_some() => self.rows.push(row),
+                _ if collect => self.rows.push(row),
                 _ => {
                     self.stage_hashed(table, row);
                 }
@@ -922,6 +969,7 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::numbers::NUMBERED;
 
     fn rows(arity: usize, all: &[&[u32]]) -> Rows {
         let mut rows = Rows::new(arity);
@@ -1015,7 +1063,7 @@ mod tests {
         let pairs = rows(2, &[&[3, 1], &[1, 2], &[3, 3], &[0, 4]]);
         let by_first = Grouped::new(&pairs, vec![0]);
         assert!(
-            matches!(by_first.by, By::Number),
+            matches!(by_first.by, By::Number { .. }),
             "small numbers group directly"
         );
         assert_eq!(by_first.lookup(&[3]), [3, 1, 3, 3]);
@@ -1029,11 +1077,30 @@ mod tests {
         let by_number = Grouped::new(&sparse, vec![0]);
         assert!(
             matches!(by_number.by, By::Hash { .. }),
-            "a dictionary's numbers hash"
+            "numbers far apart hash"
         );
         assert_eq!(by_number.count(&[NUMBERED + 5]), 2);
         assert_eq!(by_number.count(&[7]), 1);
         assert_eq!(by_number.count(&[8]), 0);
+        let symbols = rows(
+            2,
+            &[&[NUMBERED + 9, 1], &[NUMBERED + 7, 2], &[NUMBERED + 9, 3]],
+        );
+        let by_symbol = Grouped::new(&symbols, vec![0]);
+        assert!(
+            matches!(by_symbol.by, By::Number { first } if first == NUMBERED + 7),
+            "a dictionary's numbers, one after another, group by indexing"
+        );
+        assert_eq!(
+            by_symbol.lookup(&[NUMBERED + 9]),
+            [NUMBERED + 9, 1, NUMBERED + 9, 3]
+        );
+        assert!(by_symbol.lookup(&[NUMBERED + 8]).is_empty());
+        assert!(by_symbol.lookup(&[NUMBERED]).is_empty(), "below the first");
+        assert!(
+            by_symbol.lookup(&[NUMBERED + 99]).is_empty(),
+            "past the last"
+        );
     }
 
     #[test]

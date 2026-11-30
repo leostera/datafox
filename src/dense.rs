@@ -696,6 +696,12 @@ impl Evaluation<'_> {
                 (Some(rule), None) if matches!(rule.made, Made::Aggregated(_))
             ) && self.tables[number].len() == 0;
         }
+        if !recursive {
+            for &(_, number) in &stratum.relations {
+                // An aggregate's rows alone are new already.
+                self.staged[number].collect(!self.fresh[number]);
+            }
+        }
         for rule in &stratum.rules {
             self.solve(rule, None)?;
         }
