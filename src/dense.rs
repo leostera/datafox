@@ -23,7 +23,9 @@ use crate::compiled::{
 use crate::numbers::{NUMBERED, Numbering, own_number};
 use crate::pipeline::{Batch, Context, Pipeline, Relation, Relations};
 use crate::program::{Derived, DerivedNumbers};
-use crate::table::{BITS, Bits, Grouped, Keys, Positions, Rows, Staged, Stored, Table, hash_row};
+use crate::table::{
+    BITS, Bits, Candidates, Grouped, Keys, Positions, Rows, Staged, Stored, Table, hash_row,
+};
 use crate::{Aggregate, Error, FactStore, InMemoryStorage, NumberedFacts, Program, Result, Value};
 
 /// Evaluates the relations `wanted` need (every one, if `None`) of `compiled`, which
@@ -991,19 +993,27 @@ impl Evaluation<'_> {
                         Ok(())
                     });
                 };
-                // Each core stages what the blocks it reads, one after another, find; then
-                // what each core staged is staged in the order of their blocks.
+                // Relations are read-only while cores find a round's rows: each drops the
+                // rows its relation has and puts the others by the part of the relation
+                // they're in. Then a core stages each part, reading every core's rows of
+                // it in the order of their blocks, and the parts are staged in order.
+                let arity = head.len();
+                let parts = table.parts(rayon::current_num_threads() * 4);
                 let found = blocks
                     .into_par_iter()
                     .fold(
                         || {
-                            let found = Staged::new(head.len());
-                            Ok((found, pipeline.batches(), Vec::with_capacity(head.len())))
+                            let found = Candidates::new(arity, parts.count());
+                            Ok((found, pipeline.batches(), Vec::with_capacity(arity)))
                         },
                         |state: Result<_>, block| {
                             let (mut found, mut batches, mut row) = state?;
                             pipeline.run_part(&context, block, &mut batches, &mut |batch| {
-                                project(batch, &mut found, &mut row);
+                                for solution in batch.rows() {
+                                    row.clear();
+                                    row.extend(head.iter().map(|number| number.of(solution)));
+                                    table.find(&parts, &mut found, &row);
+                                }
                                 Ok(())
                             })?;
                             Ok((found, batches, row))
@@ -1011,8 +1021,25 @@ impl Evaluation<'_> {
                     )
                     .map(|state| state.map(|(found, _, _)| found))
                     .collect::<Result<Vec<_>>>()?;
-                for found in found {
-                    staged.absorb(table, found);
+                let before = &*staged;
+                let staged_parts: Vec<Staged> = (0..parts.count())
+                    .into_par_iter()
+                    .map(|part| {
+                        let mut part_staged = Staged::new(arity);
+                        part_staged.collect(before.collects());
+                        for found in &found {
+                            for row in found.rows(part) {
+                                part_staged.stage_found(table, before, row);
+                            }
+                        }
+                        part_staged
+                    })
+                    .collect();
+                for found in &found {
+                    staged.extend_unique(found.unique());
+                }
+                for part in staged_parts {
+                    staged.absorb_part(table, part);
                 }
                 Ok(())
             }

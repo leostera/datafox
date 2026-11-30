@@ -577,6 +577,12 @@ impl Bits {
         }
     }
 
+    /// Whether bit `bit` is set.
+    #[inline]
+    fn is_set(&self, bit: usize) -> bool {
+        self.words[bit / 64].load(Ordering::Relaxed) & (1 << (bit % 64)) != 0
+    }
+
     /// Sets `row`'s bit: whether it wasn't set. `None` if `row` has no bit.
     ///
     /// Most rows a round finds are rows it has: a bit is read before it's set, so cores
@@ -736,6 +742,53 @@ impl Table {
         self.hashed = hashed;
     }
 
+    /// Whether it has `row`, or a core staged it this round and set its bit: it only
+    /// reads, so cores can ask at once.
+    #[inline]
+    pub(crate) fn has(&self, row: &[u32]) -> bool {
+        match &self.bits {
+            // Every row it has fits its bits.
+            Some(bits) => bits.bit(row).is_some_and(|bit| bits.is_set(bit)),
+            None => self.hashed.contains(&self.rows, hash_row(row), row),
+        }
+    }
+
+    /// How a round's rows of it are split into `count` parts that cores stage at once,
+    /// one each: see [`Parts`].
+    pub(crate) fn parts(&self, count: usize) -> Parts {
+        let words = self
+            .bits
+            .as_ref()
+            .map_or(0, |bits| bits.words.len().div_ceil(count).max(1));
+        let shared = self
+            .bits
+            .as_ref()
+            .is_some_and(|bits| bits.words.len() >= SHARED_WORDS);
+        Parts {
+            count,
+            words,
+            shared,
+        }
+    }
+
+    /// Finds `row`, which a core found this round, for `found`, its rows: unless the
+    /// relation has it, or a core found it first.
+    #[inline]
+    pub(crate) fn find(&self, parts: &Parts, found: &mut Candidates, row: &[u32]) {
+        if parts.shared
+            && let Some(bits) = &self.bits
+            && let Some(new) = bits.insert(row)
+        {
+            if new {
+                found.unique.push(row);
+            }
+            return;
+        }
+        if !self.has(row) {
+            found.push(parts.of(self, row), row);
+        }
+    }
+
     /// Adds `row`: whether it's new.
     pub(crate) fn insert(&mut self, row: &[u32]) -> bool {
         if let Some(bits) = &self.bits {
@@ -796,6 +849,81 @@ impl Table {
         self.chains = Vec::new();
         self.hashed = Hashed::new(self.rows.arity(), 0);
         self.bits = None;
+    }
+}
+
+/// How a round's rows of a relation are split into parts that cores stage at once, one
+/// each: a row its bits fit, by the range of words its bit is in, so no two cores set bits
+/// of the same word; any other, by its hash, so no two parts have the same row.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Parts {
+    count: usize,
+    /// How many words of its bits each part has: none, if it has no bits.
+    words: usize,
+    /// Whether cores set the bits of the rows they find as they find them: when the
+    /// relation's bits are many, so cores seldom set bits of the same word at once, and
+    /// a row found again this round is dropped when it is, not staged.
+    shared: bool,
+}
+
+/// The fewest words of bits whose rows cores set as they find them ([`Parts`]): 4 MiB.
+const SHARED_WORDS: usize = 1 << 19;
+
+impl Parts {
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The part `row` of `table` is in.
+    #[inline]
+    pub(crate) fn of(&self, table: &Table, row: &[u32]) -> usize {
+        if self.words > 0
+            && let Some(bits) = &table.bits
+            && let Some(bit) = bits.bit(row)
+        {
+            return (bit / 64 / self.words).min(self.count - 1);
+        }
+        // The high bits: the hash tables a part keeps place rows by the low ones.
+        usize::try_from(hash_row(row) >> 40).expect("24 bits fit") % self.count
+    }
+}
+
+/// The rows one core found in a round that their relation didn't have when the round
+/// began, by the part of the relation each is in: what [`Staged::stage_found`] stages.
+#[derive(Debug)]
+pub(crate) struct Candidates {
+    arity: usize,
+    /// Each part's rows, one after another, and how many.
+    parts: Vec<(Vec<u32>, usize)>,
+    /// The rows whose bits this core set: no other core found them first.
+    unique: Rows,
+}
+
+impl Candidates {
+    pub(crate) fn new(arity: usize, parts: usize) -> Self {
+        Self {
+            arity,
+            parts: vec![(Vec::new(), 0); parts],
+            unique: Rows::new(arity),
+        }
+    }
+
+    /// The rows whose bits this core set as it found them.
+    pub(crate) fn unique(&self) -> &Rows {
+        &self.unique
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, part: usize, row: &[u32]) {
+        let (numbers, len) = &mut self.parts[part];
+        numbers.extend_from_slice(row);
+        *len += 1;
+    }
+
+    /// The rows of part `part`, in the order found.
+    pub(crate) fn rows(&self, part: usize) -> Each<'_> {
+        let (numbers, len) = &self.parts[part];
+        Each::new(numbers, self.arity, *len)
     }
 }
 
@@ -911,6 +1039,68 @@ impl Staged {
         true
     }
 
+    /// Stages `row`, which `table` didn't have when the round began, as part of `staged`,
+    /// what the round staged before the run that found it, unless either has it: for one
+    /// part of the round's rows ([`Parts`]), which no other core stages.
+    #[inline]
+    pub(crate) fn stage_found(&mut self, table: &Table, staged: &Staged, row: &[u32]) {
+        if let Some(bits) = &table.bits {
+            if let Some(new) = bits.insert(row) {
+                if new {
+                    self.rows.push(row);
+                }
+                return;
+            }
+            self.overflowed = true;
+        }
+        if self.collect {
+            self.rows.push(row);
+            return;
+        }
+        let hash = hash_row(row);
+        if staged.hashed.contains(&staged.rows, hash, row)
+            || self.hashed.contains(&self.rows, hash, row)
+        {
+            return;
+        }
+        self.rows.push(row);
+        self.hashed
+            .insert_new(&self.rows, hash, self.rows.len() - 1);
+    }
+
+    /// Stages `rows`, new to its relation, whose bits a core set, after what it has.
+    pub(crate) fn extend_unique(&mut self, rows: &Rows) {
+        self.rows.extend(&rows.numbers, rows.len());
+    }
+
+    /// Stages what `part` staged of a part of the round's rows of `table`, after what it
+    /// has: none of them, as `part` checked.
+    pub(crate) fn absorb_part(&mut self, table: &Table, part: Self) {
+        self.overflowed |= part.overflowed;
+        if table.bits.is_some() && !part.overflowed || self.collect {
+            // No row of it is found by its hash: its rows, at once.
+            self.rows.extend(&part.rows.numbers, part.rows.len());
+            return;
+        }
+        self.rows.reserve(part.rows.len());
+        for row in part.rows.each(0..part.rows.len()) {
+            self.rows.push(row);
+            let hashed = table
+                .bits
+                .as_ref()
+                .is_none_or(|bits| bits.bit(row).is_none());
+            if hashed && !self.collect {
+                let at = self.rows.len() - 1;
+                self.hashed.insert_new(&self.rows, hash_row(row), at);
+            }
+        }
+    }
+
+    /// Whether it collects rows ([`Staged::collect`]).
+    pub(crate) fn collects(&self) -> bool {
+        self.collect
+    }
+
     /// Stages `row`, known to be new to its relation and to what it staged.
     pub(crate) fn push_new(&mut self, row: &[u32]) {
         self.rows.push(row);
@@ -946,33 +1136,6 @@ impl Staged {
         self.collect = false;
     }
 
-    /// Stages what `other` staged for `table` in the same round, after what it has: a row
-    /// both staged, once.
-    ///
-    /// A row `table`'s bits fit was staged by one of them only: whichever set its bit
-    /// first.
-    pub(crate) fn absorb(&mut self, table: &Table, other: Self) {
-        let collect = self.collect;
-        if self.rows.is_empty() {
-            let overflowed = self.overflowed;
-            *self = other;
-            self.overflowed |= overflowed;
-            self.collect = collect;
-            return;
-        }
-        self.overflowed |= other.overflowed;
-        self.rows.reserve(other.rows.len());
-        for row in other.rows.each(0..other.rows.len()) {
-            match &table.bits {
-                Some(bits) if bits.bit(row).is_some() => self.rows.push(row),
-                _ if collect => self.rows.push(row),
-                _ => {
-                    self.stage_hashed(table, row);
-                }
-            }
-        }
-    }
-
     /// Adds each row it has to `table`, which has none of them, in the order staged, and
     /// empties it: returns the positions the rows were added at.
     ///
@@ -985,11 +1148,23 @@ impl Staged {
             table.give_up_bits();
         }
         table.reserve(self.rows.len());
-        for row in self.rows.each(0..self.rows.len()) {
-            table.append(row);
-            if table.bits.is_none() {
-                let at = table.rows.len() - 1;
-                table.hashed.insert_new(&table.rows, hash_row(row), at);
+        table.rows.extend(&self.rows.numbers, self.rows.len());
+        let end = table.len();
+        let Table {
+            rows,
+            bits,
+            hashed,
+            chains,
+            ..
+        } = table;
+        for chains in chains {
+            for at in start..end {
+                chains.add(rows, u32::try_from(at).expect("fewer than 2^32 rows"));
+            }
+        }
+        if bits.is_none() {
+            for at in start..end {
+                hashed.insert_new(rows, hash_row(rows.row(at)), at);
             }
         }
         self.hashed = Hashed::new(self.rows.arity(), self.rows.len());
