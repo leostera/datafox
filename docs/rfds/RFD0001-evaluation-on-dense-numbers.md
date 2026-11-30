@@ -10,22 +10,42 @@
 
 ## Summary
 
+The goal is time to answer: from starting datafox on a program and its facts to having
+the answer, on any number of threads, 100× sooner than the fastest other engine. Today
+datafox is 1.6–7.8× later than that engine on `bench`'s workloads at size l.
+
 datafox evaluates a program over `Value`s: a 16-byte enum for each value, a heap `Vec`
 for each tuple, and for each lookup a hash of values and two pointer hops. On one thread,
-the fastest engine on each of `bench`'s workloads evaluates it 1.4–10× faster
-than datafox does, and a hand-written ceiling over dense numbers and bitsets evaluates it
-3.2–54× faster than that engine. This RFD proposes that datafox evaluate on
-dense numbers: each value an id from a dictionary, each relation kept in the shape its
-rules read it (a bitset, a bitset per row, rows grouped by key, or flat rows of ids), and
-a step that moves a whole row of bits when a variable only passes through a rule. The
-public API stays as it is. The target is the ceiling: evaluation within 2× of it on every
-workload, on one thread, before using more threads.
+the fastest engine on each workload evaluates it 1.4–10× faster than datafox does, and a
+hand-written ceiling over dense numbers and bitsets evaluates it 3.2–54× faster than that
+engine. This RFD proposes that datafox evaluate on dense numbers: each value an id from a
+dictionary, each relation kept in the shape its rules read it (a bitset, a bitset per
+row, rows grouped by key, or flat rows of ids), and a step that moves a whole row of bits
+when a variable only passes through a rule. Then that it read its facts straight into
+those numbers, and evaluate each round on every core. The public API stays as it is.
 
 ## Motivation
 
 ### Where datafox stands
 
-Evaluation in ms, by each engine's clock, median of 3 runs on mac_studio:
+Time to answer, wall clock in ms, median of 3 runs on mac_studio, every engine on one
+thread (see [How it's measured](#how-its-measured)):
+
+| Workload, size l | Input | datafox | Fastest engine | 100× sooner | Ceiling, one thread |
+|---|---:|---:|---|---:|---:|
+| tc-chain | 27 KB | 296.9 | 183.8 (Ascent) | 1.8 | 7.3 |
+| tc-random | 44 KB | 697.2 | 228.4 (Ascent) | 2.3 | 41.1 |
+| reach | 278 MB | 12,980 | 1,679.8 (datafrog) | 16.8 | 882.4 |
+| sg | 38 KB | 951.9 | 330.8 (datafrog) | 3.3 | 27.5 |
+| andersen | 504 KB | 12,520 | 1,904.8 (Ascent) | 19.0 | 214.9 |
+| unreachable | 154 MB | 7,610 | 977.0 (datafrog) | 9.8 | 537.6 |
+| degrees | 278 MB | 9,285 | 3,398.8 (Ascent) | 34.0 | 601.3 |
+| code | 160 MB | 14,072 | 3,223.6 (Ascent) | 32.2 | 2,001 |
+
+datafox's wall time here includes freeing what it built after printing its answer, up
+to 937 ms on code l; `bench`'s runners no longer do that (`85fdbeb`).
+
+Evaluation alone, in ms, by each engine's clock, median of 3 runs on mac_studio:
 
 | Workload, size l | datafox | Fastest engine | Ceiling | datafox ÷ fastest | Fastest ÷ ceiling |
 |---|---:|---|---:|---:|---:|
@@ -76,21 +96,31 @@ datafox. A datafrog relation is a sorted `Vec` of tuples, joined by galloping me
 (datafrog 2.0.1, `src/lib.rs:39`, `src/join.rs:114`). Both pay for each tuple, where the
 ceiling's set operations pay for each word of 64.
 
-### What "100× faster" can mean
+### What 100× means
 
-- **Evaluation, on one thread:** as fast as the ceiling, which is 3.2–54×
-  faster than the fastest engine today. Not 100× on these workloads.
-- **Wall time:** bound by reading text. The ceiling spends 535 of reach l's 882 ms
-  reading and parsing tab-separated files, by its own clock. 100× in wall time needs facts already
-  loaded (a server, a snapshot), or loading on every core.
-- **Less work:** 100× and more is real where datafox can do less work than the others.
-  An update that changes a few facts can be answered by maintaining the results instead
-  of computing them again: Soufflé, Ascent and datafrog have no incremental mode. A query
-  with bound arguments can be answered by demand (magic sets) instead of the whole
-  relation.
+Time to answer, on any number of threads: the wall clock from starting the program on its
+facts to having its answer, as `bench` measures every engine. It has three parts, and
+each needs its own change:
 
-This RFD is about the first: the ceiling on one thread. Threads, updates and demand build
-on it, in RFDs of their own.
+- **Reading the facts.** The ceiling spends 535 of reach l's 882 ms reading and parsing
+  278 MB of tab-separated text, by its own clock, on one thread: 0.5 GB/s. 100× sooner
+  than datafrog on reach l is 16.8 ms, which is 17 GB/s: about 1 GB/s on each of
+  mac_studio's 16 performance cores, for a parser that reads numbers straight into the
+  dictionary's ids. Where 100× is under what reading the input costs on every core, as it
+  may be on reach, degrees, unreachable and code, the goal is that floor.
+- **Evaluating.** On one thread, the ceiling is 3.2–54× ahead of the fastest engine. The
+  rest of 100× has to come from the cores: a round's new facts split across them.
+- **Everything else:** starting the process, planning, writing the answer. A few
+  milliseconds, which matter on tc and sg, where 100× sooner is 2–3 ms.
+
+The baselines get their threads too. Homebrew's Soufflé 2.5 isn't linked with OpenMP, so
+`-j` doesn't change its time (tc-random l: 1.67 s of user time at `-j1`, 1.68 s at
+`-j8`), and Ascent's parallel mode needs a runner of its own. Until `bench` runs each
+engine at its best thread count, a comparison with one-thread baselines says so.
+
+Less work is another way to answer sooner, and a larger one where it applies: an update
+answered by maintaining the results rather than computing them again, or a query with
+bound arguments answered by demand. Those are RFDs of their own, on this core.
 
 ## How it's measured
 
@@ -105,8 +135,11 @@ Numbers are from mac_studio (Apple M1 Ultra) unless they say they're from the la
 
 ## Goals
 
-- Evaluation within 2× of the ceiling on every workload of `bench`, sizes m and l, on one
-  thread.
+- Time to answer 100× sooner than the fastest other engine on every workload of `bench`
+  at size l, on mac_studio, with every engine at its best thread count; where reading the
+  input on every core takes longer than that, within 2× of reading it.
+- Evaluation within 2× of the ceiling on every workload, sizes m and l, on one thread:
+  the core the threads multiply.
 - The same answers: every test, `oracle`'s random programs against Soufflé, and anvil's
   checks (`fast_compare` answers differ 0 on every target).
 - No evaluation in anvil slower than today's. anvil runs thousands of small ones, where
@@ -115,10 +148,10 @@ Numbers are from mac_studio (Apple M1 Ultra) unless they say they're from the la
 
 ## Non-goals
 
-- More than one thread. Threads multiply what one thread does, so they come after.
 - Incremental maintenance, and evaluation by demand: RFDs of their own, on this core.
-- Parsing text faster. A way to load facts without a `Vec` for each is in scope; the
-  runners' parser isn't.
+- Faster answers from stores that don't number their facts. anvil's `FactIndex` keeps
+  today's evaluation until it does: numbering every value an evaluation reads would cost
+  more than anvil's evaluations take today, about 10 µs a rule on zod.
 - Generating native code. The ceiling's lead comes from its data structures, which a JIT
   wouldn't change.
 
@@ -238,6 +271,23 @@ decoded the first time they're asked for, and kept, so a caller that only asks f
 decodes nothing. `Layered` scans read the same tuples. `DatafoxClient::eval` hands its
 callback `&[&Value]` decoded from the dictionary, which outlives the call.
 
+### Threads
+
+A round's work is the rows of its delta. They're split into blocks, and each core runs the
+round's steps over the blocks it takes, staging what it finds in rows of its own; the
+round ends by adding each core's rows to the relations, each row once. A round with a
+small delta runs on one thread: below a few thousand rows, handing out blocks costs more
+than it saves. Relations are read-only while a round runs, so the cores share them
+without locks. A bit matrix's bits can be set by every core at once, each bit once, with
+an atomic OR: the core that sets a bit owns the row it stands for.
+
+### Loading
+
+`InMemoryStorage` gains a way to be built from columns of text, such as Soufflé's `.facts`
+files, that numbers each column straight into ids, on every core: a file is split at line
+breaks, each core numbers its part, and the parts' dictionaries are merged. A store built
+this way decodes its facts into `Value`s only if something scans it for them.
+
 ### Lifecycle and failure semantics
 
 An evaluation owns its dictionary and its relations, and drops them when it returns
@@ -269,15 +319,18 @@ relations fell back to `Rows`.
 
 ### Rollout and validation
 
-In slices, each on its own branch, merged once it's faster on mac_studio and answers the
-same everywhere:
+In slices, each merged into `main` once it's faster on mac_studio and answers the same
+everywhere:
 
-1. The dictionary, `Rows` for derived relations, and steps over ids; stores numbered as
-   they're scanned.
-2. `Grouped` for complete relations, and chained indexes for growing ones.
-3. `Bits`, `BitMatrix`, column dictionaries, and the `Row` step.
-4. `FactStore::numbered`: `InMemoryStorage` keeps its facts as numbers, and loads without
-   a `Vec` for each.
+1. The dictionary, `Rows` for derived relations, `Grouped` for complete ones, chained
+   indexes for growing ones, and steps over batches of ids, for stores that number their
+   facts (`FactStore::numbered`): `InMemoryStorage` numbers its facts the first time an
+   evaluation asks.
+2. `Bits`, `BitMatrix`, column dictionaries, and the `Row` step.
+3. Rounds on every core.
+4. Loading columns of text straight into ids, on every core.
+5. `bench`: every engine at its best thread count (Soufflé built with OpenMP, Ascent's
+   parallel mode).
 
 Each slice runs `cargo gc test`, `oracle --cases 2000`, anvil's `fast_compare` on its 7
 targets and its project rules (answers differ 0), `bench run` on mac_studio against the
@@ -337,16 +390,16 @@ datafox stays 1.4–10× behind the fastest engine, and 17–160× behind the ce
 
 ### Before acceptance
 
-1. **What "100×" is measured on.** (a) Evaluation on one thread, against the fastest
-   engine on each workload, bounded by the ceiling. (b) Wall time on every core. (c)
-   Updates, maintained incrementally. Recommended: (a) for this RFD, then (b) and (c) in
-   their own.
-2. **Where the dictionary lives.** (a) In each evaluation. (b) In the environment, across
+1. **Where the dictionary lives.** (a) In each evaluation. (b) In the environment, across
    evaluations: anvil numbers the same strings in thousands of evaluations. (c) In the
    store. Recommended: (a), with (c) through `FactStore::numbered`.
-3. **The order of a relation's tuples.** Today they're listed in the order found, which
+2. **The order of a relation's tuples.** Today they're listed in the order found, which
    isn't documented. A bitset lists its rows by id unless it keeps them in the order
    added, as proposed. Recommended: keep the order added, and document it as unspecified.
+
+### Decided
+
+- **What "100×" is measured on:** time to answer, on any number of threads (2026-11-30).
 
 ### During implementation
 
@@ -355,11 +408,10 @@ datafox stays 1.4–10× behind the fastest engine, and 17–160× behind the ce
 
 ### Out of scope
 
-- Threads, incremental maintenance, evaluation by demand, and faster parsing.
+- Incremental maintenance, and evaluation by demand.
 
 ## Future possibilities
 
-- Threads: a round's delta split across cores, each staging its own rows.
 - Incremental maintenance on the same shapes: counting, or DRed for deletions.
 - Magic sets, for queries with bound arguments.
 - A snapshot format: a store's numbers saved, and loaded by mapping the file.
