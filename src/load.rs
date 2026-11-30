@@ -1,0 +1,309 @@
+//! Facts read from text straight into numbers, on every core: what
+//! [`crate::InMemoryStorage::load_facts`] reads.
+//!
+//! The text is split into parts at line breaks, one or more for each core. A core reads a
+//! part's rows into numbers: an integer in `0..2^31` is its own number, and the part
+//! numbers any other value itself, from `2^31` up. Then the store's dictionary numbers
+//! the values every part found, on every core, and each part's rows read those numbers.
+
+use rayon::prelude::*;
+
+use crate::numbers::{Dictionary, Found, NUMBERED, Unnumbered};
+
+/// What a column of facts holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FactColumn {
+    /// An integer, as [`crate::Value::Integer`]: digits, after a `-` if it's negative.
+    Integer,
+    /// Text, as [`crate::Value::String`]: any but a tab or a line break.
+    Symbol,
+}
+
+/// Why facts couldn't be read from a text: what's wrong, and on which line.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("line {line}: {problem}")]
+pub struct LoadError {
+    /// The line, from 1.
+    pub line: usize,
+    pub problem: String,
+}
+
+/// The least a core reads at once: a smaller text is read by fewer cores.
+const PART: usize = 1 << 18;
+
+/// The rows of `text`'s lines, as numbers, the values that aren't their own numbered by
+/// `dictionary`: and one past the largest integer that is its own number.
+///
+/// # Errors
+/// If a line doesn't have a column for each of `columns`, separated by tabs, or a column
+/// of integers holds something else, or a column of symbols isn't UTF-8.
+pub(crate) fn rows(
+    dictionary: &mut Dictionary,
+    columns: &[FactColumn],
+    text: &[u8],
+) -> Result<(Vec<u32>, usize, u32), LoadError> {
+    let parts = parts(text);
+    let read: Vec<Part<'_>> = parts
+        .par_iter()
+        .map(|range| read(columns, &text[range.clone()]))
+        .collect::<Result<_, (usize, String)>>()
+        // The first error of the text, not of the part that failed first.
+        .or_else(|_| first_error(columns, text, &parts))?;
+    let mut found = Vec::with_capacity(read.len());
+    let mut numbered = Vec::with_capacity(read.len());
+    let (mut rows, mut bound, mut total) = (0, 0, 0);
+    for part in read {
+        rows += part.rows;
+        bound = bound.max(part.bound);
+        total += part.numbers.len();
+        found.push(part.found);
+        numbered.push(part.numbers);
+    }
+    let numbers = dictionary.number_found(&found);
+    numbered
+        .par_iter_mut()
+        .zip(&numbers)
+        .for_each(|(part, numbers)| {
+            for number in part {
+                if *number >= NUMBERED {
+                    *number = numbers[(*number - NUMBERED) as usize];
+                }
+            }
+        });
+    let mut all = Vec::with_capacity(total);
+    for numbers in numbered {
+        all.extend_from_slice(&numbers);
+    }
+    Ok((all, rows, bound))
+}
+
+/// The ranges of `text` its cores read: whole lines, at least [`PART`] bytes each but the
+/// last, a few for each core.
+fn parts(text: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let cores = rayon::current_num_threads();
+    let size = (text.len() / (cores * 4)).max(PART);
+    let mut parts = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + size).min(text.len());
+        if end < text.len() {
+            end = text[end..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(text.len(), |at| end + at + 1);
+        }
+        parts.push(start..end);
+        start = end;
+    }
+    parts
+}
+
+/// The line `at`, a position in `text`, is on, from 1.
+fn line_at(text: &[u8], at: usize) -> usize {
+    text[..at].iter().filter(|&&byte| byte == b'\n').count() + 1
+}
+
+/// The first error in `text`'s parts, which one of them has.
+fn first_error<T>(
+    columns: &[FactColumn],
+    text: &[u8],
+    parts: &[std::ops::Range<usize>],
+) -> Result<T, LoadError> {
+    for range in parts {
+        if let Err((at, problem)) = read(columns, &text[range.clone()]) {
+            return Err(LoadError {
+                line: line_at(text, range.start + at),
+                problem,
+            });
+        }
+    }
+    unreachable!("a part of the text has an error")
+}
+
+/// A part of a text, read.
+struct Part<'t> {
+    /// Its rows: a number below [`NUMBERED`] is the integer it is; one at or above it is
+    /// the value the part found at that position.
+    numbers: Vec<u32>,
+    rows: usize,
+    found: Found<'t>,
+    /// One past the largest integer that is its own number.
+    bound: u32,
+}
+
+/// The rows of `text`, whole lines: or where in it a line goes wrong, and how.
+fn read<'t>(columns: &[FactColumn], text: &'t [u8]) -> Result<Part<'t>, (usize, String)> {
+    let mut part = Part {
+        numbers: Vec::with_capacity(text.len() / 4),
+        rows: 0,
+        found: Found::new(),
+        bound: 0,
+    };
+    let mut at = 0;
+    while at < text.len() {
+        let line = at;
+        for (column, kind) in columns.iter().enumerate() {
+            let last = column + 1 == columns.len();
+            let number = match kind {
+                FactColumn::Integer => integer(text, &mut at, &mut part).ok_or_else(|| {
+                    (line, "a column of integers holds something else".to_owned())
+                })?,
+                FactColumn::Symbol => {
+                    let start = at;
+                    while at < text.len() && text[at] != b'\t' && text[at] != b'\n' {
+                        at += 1;
+                    }
+                    let mut end = at;
+                    if last && end > start && text[end - 1] == b'\r' {
+                        end -= 1;
+                    }
+                    let symbol = std::str::from_utf8(&text[start..end])
+                        .map_err(|_| (line, "a symbol isn't UTF-8".to_owned()))?;
+                    part.found.number(Unnumbered::Text(symbol))
+                }
+            };
+            part.numbers.push(number);
+            let separator = text.get(at).copied();
+            match (last, separator) {
+                (false, Some(b'\t')) => at += 1,
+                (true, None) => {}
+                (true, Some(b'\n')) => at += 1,
+                (true, Some(b'\r')) if text.get(at + 1) == Some(&b'\n') => at += 2,
+                (false, _) => return Err((line, too_few(columns.len(), column + 1))),
+                (true, Some(_)) => {
+                    return Err((line, format!("more than {} columns", columns.len())));
+                }
+            }
+        }
+        if columns.is_empty() {
+            at = text[at..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(text.len(), |end| at + end + 1);
+        }
+        part.rows += 1;
+    }
+    Ok(part)
+}
+
+fn too_few(expected: usize, found: usize) -> String {
+    format!("{found} columns, not {expected}")
+}
+
+/// Reads an integer at `at` of `text`: its number, which `part` gives it if it isn't its
+/// own. `None` if there's no integer at `at`, or one too large for 64 bits.
+#[inline]
+fn integer<'t>(text: &'t [u8], at: &mut usize, part: &mut Part<'t>) -> Option<u32> {
+    let negative = text.get(*at) == Some(&b'-');
+    if negative {
+        *at += 1;
+    }
+    let start = *at;
+    let mut value: u64 = 0;
+    while let Some(&byte) = text.get(*at) {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            break;
+        }
+        value = value.checked_mul(10)?.checked_add(u64::from(digit))?;
+        *at += 1;
+    }
+    if *at == start {
+        return None;
+    }
+    if !negative && value < u64::from(NUMBERED) {
+        // Below 2^31: fits.
+        #[allow(clippy::cast_possible_truncation)]
+        let own = value as u32;
+        part.bound = part.bound.max(own + 1);
+        return Some(own);
+    }
+    let integer = if negative {
+        0_i64.checked_sub_unsigned(value)?
+    } else {
+        i64::try_from(value).ok()?
+    };
+    Some(part.found.number(Unnumbered::Integer(integer)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Value;
+
+    fn load(columns: &[FactColumn], text: &str) -> Result<(Vec<Value>, usize), LoadError> {
+        let mut dictionary = Dictionary::default();
+        let (numbers, rows, bound) = rows(&mut dictionary, columns, text.as_bytes())?;
+        let values = numbers
+            .iter()
+            .map(|&number| {
+                if number < NUMBERED {
+                    assert!(number < bound, "below the bound");
+                    Value::integer(i64::from(number))
+                } else {
+                    dictionary.value(number).expect("numbered").clone()
+                }
+            })
+            .collect();
+        Ok((values, rows))
+    }
+
+    #[test]
+    fn each_line_is_a_row_of_its_columns() {
+        use FactColumn::{Integer, Symbol};
+        let (values, rows) = load(&[Integer, Symbol], "1\tone\n-2\ttwo words\r\n3\t\n").unwrap();
+        assert_eq!(rows, 3);
+        assert_eq!(
+            values,
+            [
+                Value::integer(1),
+                Value::string("one"),
+                Value::integer(-2),
+                Value::string("two words"),
+                Value::integer(3),
+                Value::string(""),
+            ]
+        );
+        let (values, _) = load(&[Integer], &format!("{}\n{}", i64::MAX, 1_u64 << 31)).unwrap();
+        assert_eq!(values, [Value::integer(i64::MAX), Value::integer(1 << 31)]);
+    }
+
+    #[test]
+    fn a_line_that_isnt_a_row_is_an_error_with_its_number() {
+        use FactColumn::{Integer, Symbol};
+        let error = |columns: &[FactColumn], text: &str| load(columns, text).unwrap_err();
+        assert_eq!(error(&[Integer, Integer], "1\t2\n3\n").line, 2);
+        assert_eq!(error(&[Integer], "1\n2\t3\n").line, 2);
+        assert_eq!(error(&[Integer], "1\nx\n").line, 2);
+        assert_eq!(
+            error(&[Integer], "1\n\n").line,
+            2,
+            "an empty line has no integer"
+        );
+        assert_eq!(error(&[Integer], "99999999999999999999\n").line, 1);
+        assert_eq!(error(&[Symbol, Integer], "a\t-\n").line, 1);
+    }
+
+    #[test]
+    fn a_text_read_by_every_core_is_read_as_one_would() {
+        use FactColumn::{Integer, Symbol};
+        let lines = 200_000;
+        let text: String = (0..lines)
+            .map(|n| format!("{}\tsym{}\t{}\n", n % 977, n % 5003, -(n as i64)))
+            .collect();
+        assert!(parts(text.as_bytes()).len() > 1, "read in parts");
+        let (values, rows) = load(&[Integer, Symbol, Integer], &text).unwrap();
+        assert_eq!(rows, lines);
+        for (n, row) in values.chunks(3).enumerate() {
+            let expected = [
+                Value::integer((n % 977) as i64),
+                Value::string(format!("sym{}", n % 5003)),
+                Value::integer(-(n as i64)),
+            ];
+            assert_eq!(row, expected, "line {}", n + 1);
+        }
+        let broken = text.replacen("sym4", "sym\t4", 1) + "1\tx\n";
+        let error = load(&[Integer, Symbol, Integer], &broken).unwrap_err();
+        assert_eq!(error.line, 5, "the first line that's wrong");
+    }
+}

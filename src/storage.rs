@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::numbers::{Dictionary, own_number};
+use crate::load::{FactColumn, LoadError};
+use crate::numbers::{Dictionary, NUMBERED, own_number};
 use crate::table::{Rows, Stored};
 use crate::{Result, Value};
 
@@ -240,7 +241,7 @@ pub trait FactStore: Send + Sync {
 /// A store's facts as numbers ([`FactStore::numbered`]): each relation's rows of numbers,
 /// the dictionary that numbers their values, and what evaluations built to find the rows,
 /// kept for the evaluations after them. Only datafox's stores build them, for now.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct NumberedFacts {
     dictionary: Arc<Dictionary>,
     /// Each predicate's rows, one relation for each arity its tuples have.
@@ -286,6 +287,59 @@ impl NumberedFacts {
         }
     }
 
+    /// Adds a row of `predicate` for each line of `text`: see
+    /// [`InMemoryStorage::load_facts`]. Returns how many it added.
+    fn load(
+        &mut self,
+        predicate: String,
+        columns: &[FactColumn],
+        text: &[u8],
+    ) -> std::result::Result<usize, LoadError> {
+        let dictionary = Arc::make_mut(&mut self.dictionary);
+        let (numbers, rows, bound) = crate::load::rows(dictionary, columns, text)?;
+        self.bound = self.bound.max(bound);
+        let relations = self.relations.entry(predicate).or_default();
+        let arity = columns.len();
+        match relations
+            .iter_mut()
+            .find(|stored| stored.rows().arity() == arity)
+        {
+            Some(stored) => Arc::make_mut(stored).extend(&numbers, rows),
+            None => relations.push(Arc::new(Stored::new(Rows::from_numbers(
+                arity, numbers, rows,
+            )))),
+        }
+        Ok(rows)
+    }
+
+    /// Its relations as tuples of values: a predicate's tuples of each arity after those
+    /// of the arity before.
+    fn decode(&self) -> BTreeMap<String, StoredRelation> {
+        let value = |number: u32| {
+            if number < NUMBERED {
+                Value::Integer(i64::from(number))
+            } else {
+                self.dictionary
+                    .value(number)
+                    .expect("the dictionary numbered every value of a row")
+                    .clone()
+            }
+        };
+        self.relations
+            .iter()
+            .map(|(predicate, by_arity)| {
+                let tuples = by_arity
+                    .iter()
+                    .flat_map(|stored| stored.rows().each(0..stored.rows().len()))
+                    .map(|row| row.iter().map(|&number| value(number)).collect())
+                    .collect();
+                let mut relation = StoredRelation::default();
+                relation.extend(tuples);
+                (predicate.clone(), relation)
+            })
+            .collect()
+    }
+
     /// One past the largest integer that is its own number in any of its rows.
     pub(crate) fn bound(&self) -> u32 {
         self.bound
@@ -310,11 +364,19 @@ impl NumberedFacts {
 /// A lookup that binds a column reads an index of the relation by that column, built the
 /// first time a lookup binds it: a relation is indexed only by the columns its lookups
 /// bind, and only when one first does.
+///
+/// It keeps its facts as tuples of values, as numbers, or both: whichever way they were
+/// added last, and the other once something reads them that way. Facts inserted as values
+/// are numbered the first time an evaluation asks; facts loaded as numbers
+/// ([`InMemoryStorage::load_facts`]) are decoded the first time something reads them as
+/// tuples.
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryStorage {
-    relations: BTreeMap<String, StoredRelation>,
-    /// Its facts as numbers, numbered the first time an evaluation asks, until a fact is
-    /// added.
+    /// Its facts as tuples of values, if they were inserted so or something has read them
+    /// so since they were loaded as numbers.
+    values: OnceLock<BTreeMap<String, StoredRelation>>,
+    /// Its facts as numbers, if they were loaded so or an evaluation has asked for them
+    /// since they were inserted as values. With `values`, neither means no facts.
     numbered: OnceLock<Arc<NumberedFacts>>,
 }
 
@@ -435,11 +497,11 @@ fn hash_value(value: &Value) -> u64 {
 
 impl PartialEq for InMemoryStorage {
     fn eq(&self, other: &Self) -> bool {
-        self.relations.len() == other.relations.len()
-            && self
-                .relations
+        let (relations, others) = (self.relations(), other.relations());
+        relations.len() == others.len()
+            && relations
                 .iter()
-                .zip(&other.relations)
+                .zip(others)
                 .all(|((a, left), (b, right))| a == b && left.tuples == right.tuples)
     }
 }
@@ -462,13 +524,13 @@ impl Serialize for InMemoryStorage {
     ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let facts: BTreeMap<&str, &Vec<FactTuple>> = self
-            .relations
+            .relations()
             .iter()
             .map(|(predicate, relation)| (predicate.as_str(), &relation.tuples))
             .collect();
         // Earlier versions read their indexes rather than build them: write them.
         let indexes: BTreeMap<&str, BTreeMap<(usize, &Value), Vec<usize>>> = self
-            .relations
+            .relations()
             .iter()
             .map(|(predicate, relation)| {
                 let mut index: BTreeMap<(usize, &Value), Vec<usize>> = BTreeMap::new();
@@ -503,22 +565,64 @@ impl InMemoryStorage {
 
     pub fn from_facts(facts: impl IntoIterator<Item = (String, Vec<FactTuple>)>) -> Self {
         let mut storage = Self::new();
+        let relations = storage.relations_mut();
         for (predicate, tuples) in facts {
-            storage
-                .relations
-                .entry(predicate)
-                .or_default()
-                .extend(tuples);
+            relations.entry(predicate).or_default().extend(tuples);
         }
         storage
     }
 
     pub fn insert(&mut self, predicate: impl Into<String>, tuple: FactTuple) {
-        self.numbered.take();
-        self.relations
+        self.relations_mut()
             .entry(predicate.into())
             .or_default()
             .push(tuple);
+    }
+
+    /// Adds a fact of `predicate` for each line of `text`, its columns separated by tabs,
+    /// as Soufflé's `.facts` files have them: `columns` says what each column holds.
+    /// The facts are numbered as they're read, on every core, so an evaluation reads them
+    /// without numbering them; something that reads them as tuples of values decodes them,
+    /// once. Returns how many facts it read.
+    ///
+    /// # Errors
+    /// If a line doesn't have a column for each of `columns`, a column of integers holds
+    /// something else, or a symbol isn't UTF-8: then it adds none of `text`'s facts.
+    pub fn load_facts(
+        &mut self,
+        predicate: impl Into<String>,
+        columns: &[FactColumn],
+        text: &[u8],
+    ) -> std::result::Result<usize, LoadError> {
+        let mut numbered = match self.numbered.take() {
+            Some(numbered) => Arc::unwrap_or_clone(numbered),
+            None => NumberedFacts::of(self.relations()),
+        };
+        let loaded = numbered.load(predicate.into(), columns, text);
+        // Its facts are these numbers now, whether or not the text was read.
+        self.values.take();
+        self.numbered = OnceLock::from(Arc::new(numbered));
+        loaded
+    }
+
+    /// Its facts as tuples of values, decoded from its numbers if they aren't yet.
+    fn relations(&self) -> &BTreeMap<String, StoredRelation> {
+        self.values.get_or_init(|| {
+            self.numbered
+                .get()
+                .map(|numbered| numbered.decode())
+                .unwrap_or_default()
+        })
+    }
+
+    /// Its facts as tuples of values, to change: its numbers are numbered again from them
+    /// when an evaluation next asks.
+    fn relations_mut(&mut self) -> &mut BTreeMap<String, StoredRelation> {
+        self.relations();
+        self.numbered.take();
+        self.values
+            .get_mut()
+            .expect("its facts as values were decoded just before")
     }
 
     pub fn facts_matching<'a>(
@@ -531,11 +635,25 @@ impl InMemoryStorage {
 
     /// Whether it has facts of `predicate`.
     pub(crate) fn has(&self, predicate: &str) -> bool {
-        self.relations.contains_key(predicate)
+        match (self.values.get(), self.numbered.get()) {
+            (Some(values), _) => values.contains_key(predicate),
+            (None, Some(numbered)) => numbered.relations.contains_key(predicate),
+            (None, None) => false,
+        }
     }
 
     pub fn predicates(&self) -> impl Iterator<Item = &str> {
-        self.relations.keys().map(String::as_str)
+        let values = self.values.get();
+        let numbered = values.is_none().then(|| self.numbered.get()).flatten();
+        values
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+            .chain(
+                numbered
+                    .into_iter()
+                    .flat_map(|numbered| numbered.relations.keys()),
+            )
+            .map(String::as_str)
     }
 }
 
@@ -635,6 +753,94 @@ mod scan_tests {
     }
 }
 
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+    use crate::{evaluate, parse_program};
+
+    fn edges() -> InMemoryStorage {
+        let mut storage = InMemoryStorage::new();
+        let columns = [FactColumn::Integer, FactColumn::Symbol];
+        let read = storage.load_facts("edge", &columns, b"1\ta\n2\tb\n-3\ta\n");
+        assert_eq!(read, Ok(3));
+        storage
+    }
+
+    fn tuple(number: i64, text: &str) -> FactTuple {
+        vec![Value::integer(number), Value::string(text)]
+    }
+
+    #[test]
+    fn facts_loaded_as_numbers_read_as_the_values_they_were() {
+        let storage = edges();
+        let inserted = InMemoryStorage::from_facts([(
+            "edge".to_owned(),
+            vec![tuple(1, "a"), tuple(2, "b"), tuple(-3, "a")],
+        )]);
+        assert_eq!(storage, inserted);
+        assert!(storage.has("edge"));
+        assert_eq!(storage.predicates().collect::<Vec<_>>(), ["edge"]);
+        let by_symbol = [None, Some(Value::string("a"))];
+        assert_eq!(
+            storage.facts_matching("edge", &by_symbol),
+            [&tuple(1, "a"), &tuple(-3, "a")]
+        );
+    }
+
+    #[test]
+    fn an_evaluation_over_loaded_facts_answers_as_over_inserted_ones() {
+        let program =
+            parse_program("same(X, Y) :- edge(X, S), edge(Y, S), X != Y.\nnamed(S) :- edge(_, S).")
+                .unwrap();
+        let loaded = evaluate(&program, &edges(), None).unwrap();
+        let inserted = InMemoryStorage::from_facts([(
+            "edge".to_owned(),
+            vec![tuple(1, "a"), tuple(2, "b"), tuple(-3, "a")],
+        )]);
+        let expected = evaluate(&program, &inserted, None).unwrap();
+        for predicate in ["same", "named"] {
+            assert_eq!(loaded.tuples(predicate), expected.tuples(predicate));
+        }
+        assert_eq!(loaded.len("same"), 2);
+    }
+
+    #[test]
+    fn facts_added_after_a_load_join_those_loaded() {
+        let mut storage = edges();
+        storage.insert("edge", tuple(4, "d"));
+        let columns = [FactColumn::Integer, FactColumn::Symbol];
+        assert_eq!(storage.load_facts("edge", &columns, b"5\te\n"), Ok(1));
+        assert_eq!(
+            storage.load_facts("node", &[FactColumn::Integer], b"7\n"),
+            Ok(1)
+        );
+        let all = [None, None];
+        assert_eq!(
+            storage.facts_matching("edge", &all),
+            [
+                &tuple(1, "a"),
+                &tuple(2, "b"),
+                &tuple(-3, "a"),
+                &tuple(4, "d"),
+                &tuple(5, "e")
+            ]
+        );
+        let program = parse_program("both(X) :- edge(X, _), node(Y), Y > X.").unwrap();
+        assert_eq!(evaluate(&program, &storage, None).unwrap().len("both"), 5);
+    }
+
+    #[test]
+    fn a_text_that_cant_be_read_adds_no_facts() {
+        let mut storage = edges();
+        let columns = [FactColumn::Integer, FactColumn::Symbol];
+        let error = storage
+            .load_facts("edge", &columns, b"8\th\nnine\ti\n")
+            .unwrap_err();
+        assert_eq!(error.line, 2);
+        assert_eq!(storage, edges());
+    }
+}
+
 impl<T> FactStore for &T
 where
     T: FactStore + ?Sized,
@@ -672,7 +878,7 @@ impl FactStore for InMemoryStorage {
         predicate: &str,
         pattern: &'pattern [Option<Value>],
     ) -> Self::Scan<'store, 'pattern> {
-        let Some(relation) = self.relations.get(predicate) else {
+        let Some(relation) = self.relations().get(predicate) else {
             return FactScan::Empty;
         };
         match best_index(relation, pattern) {
@@ -692,12 +898,12 @@ impl FactStore for InMemoryStorage {
     fn numbered(&self) -> Option<&NumberedFacts> {
         Some(
             self.numbered
-                .get_or_init(|| Arc::new(NumberedFacts::of(&self.relations))),
+                .get_or_init(|| Arc::new(NumberedFacts::of(self.relations()))),
         )
     }
 
     fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate {
-        let Some(relation) = self.relations.get(predicate) else {
+        let Some(relation) = self.relations().get(predicate) else {
             return FactEstimate::exact(0);
         };
         match best_index(relation, pattern) {

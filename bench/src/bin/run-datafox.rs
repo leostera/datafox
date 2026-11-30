@@ -1,14 +1,12 @@
-//! Runs a workload's program on datafox: loads the facts into an `InMemoryStorage`, then
-//! evaluates the program over it with `evaluate_in`.
+//! Runs a workload's program on datafox: loads the facts files into an `InMemoryStorage`
+//! with `load_facts`, then evaluates the program over it with `evaluate_in`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
-use datafox::{DatafoxEnvironment, FactTuple, InMemoryStorage, Value, evaluate_in, parse_program};
+use datafox::{DatafoxEnvironment, FactColumn, InMemoryStorage, Value, evaluate_in, parse_program};
 use datafox_bench::data;
 use datafox_bench::runner::{self, Report, timed};
 use datafox_bench::workload::{Column, Program};
-use rustc_hash::FxHashMap;
 
 fn main() {
     let Err(error) = run();
@@ -62,38 +60,24 @@ fn default_source(program: &Program) -> PathBuf {
         .join("program.dfx")
 }
 
-/// The program's inputs, as datafox values: a symbol's text is shared by every tuple that
-/// has it.
-fn load(dir: &Path, program: &Program) -> std::io::Result<InMemoryStorage> {
-    let mut texts: FxHashMap<String, Arc<str>> = FxHashMap::default();
-    let mut relations = Vec::with_capacity(program.inputs.len());
+/// The program's inputs, read from their facts files as datafox reads them.
+fn load(dir: &Path, program: &Program) -> Result<InMemoryStorage, Box<dyn std::error::Error>> {
+    let mut storage = InMemoryStorage::new();
     for input in program.inputs {
-        let text = data::read_rows(dir, input.name)?;
-        let mut tuples: Vec<FactTuple> = Vec::new();
-        for (line, columns) in data::rows(&text).enumerate() {
-            let tuple: Option<FactTuple> = columns
-                .zip(input.columns)
-                .map(|(column, kind)| match kind {
-                    Column::Number => column.parse().ok().map(Value::integer),
-                    Column::Symbol => {
-                        let shared = texts
-                            .entry(column.to_owned())
-                            .or_insert_with(|| Arc::from(column));
-                        Some(Value::String(Arc::clone(shared)))
-                    }
-                })
-                .collect();
-            let tuple = tuple.filter(|tuple| tuple.len() == input.columns.len());
-            tuples.push(tuple.ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{}.facts:{}: bad row", input.name, line + 1),
-                )
-            })?);
-        }
-        relations.push((input.name.to_owned(), tuples));
+        let text = std::fs::read(dir.join(format!("{}.facts", input.name)))?;
+        let columns: Vec<FactColumn> = input
+            .columns
+            .iter()
+            .map(|column| match column {
+                Column::Number => FactColumn::Integer,
+                Column::Symbol => FactColumn::Symbol,
+            })
+            .collect();
+        storage
+            .load_facts(input.name, &columns, &text)
+            .map_err(|error| format!("{}.facts: {error}", input.name))?;
     }
-    Ok(InMemoryStorage::from_facts(relations))
+    Ok(storage)
 }
 
 fn row(tuple: &[Value]) -> String {

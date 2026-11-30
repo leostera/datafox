@@ -10,6 +10,7 @@ use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use hashbrown::HashTable;
+use rayon::prelude::*;
 use rustc_hash::FxBuildHasher;
 
 use crate::Value;
@@ -26,9 +27,116 @@ pub(crate) fn own_number(value: &Value) -> Option<u32> {
     }
 }
 
+/// The hash of `value`: of an integer, or of a text as [`hash_text`] hashes it.
 fn hash(value: &Value) -> u64 {
-    FxBuildHasher.hash_one(value)
+    match value {
+        Value::Integer(integer) => hash_integer(*integer),
+        Value::String(text) => hash_text(text),
+    }
 }
+
+fn hash_text(text: &str) -> u64 {
+    FxBuildHasher.hash_one(text)
+}
+
+fn hash_integer(integer: i64) -> u64 {
+    FxBuildHasher.hash_one(integer)
+}
+
+/// How many parts a store's dictionary keeps its values in, by their hash: as many as
+/// cores could number values at once.
+const SHARDS: usize = 64;
+
+/// The part of a dictionary's values of `shards` parts that a value of `hash` is in.
+/// Bits 32 and up: the ones its hash tables don't use to place it.
+#[inline]
+fn shard(hash: u64, shards: usize) -> usize {
+    // A truncation, on purpose: the bits above 32 pick the part.
+    #[allow(clippy::cast_possible_truncation)]
+    let high = (hash >> 32) as usize;
+    high & (shards - 1)
+}
+
+/// A value read from text, not numbered yet: borrowed from the text it was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Unnumbered<'t> {
+    Text(&'t str),
+    /// An integer that isn't its own number.
+    Integer(i64),
+}
+
+impl Unnumbered<'_> {
+    fn hash(self) -> u64 {
+        match self {
+            Self::Text(text) => hash_text(text),
+            Self::Integer(integer) => hash_integer(integer),
+        }
+    }
+
+    fn is(self, value: &Value) -> bool {
+        match (self, value) {
+            (Self::Text(text), Value::String(other)) => text == &**other,
+            (Self::Integer(integer), Value::Integer(other)) => integer == *other,
+            _ => false,
+        }
+    }
+
+    fn value(self) -> Value {
+        match self {
+            Self::Text(text) => Value::String(Arc::from(text)),
+            Self::Integer(integer) => Value::Integer(integer),
+        }
+    }
+}
+
+/// The values one part of a text has that aren't their own numbers, each once, numbered
+/// from [`NUMBERED`] up in the order found: until [`Dictionary::number_found`] numbers
+/// them for good.
+#[derive(Debug)]
+pub(crate) struct Found<'t> {
+    values: Vec<Unnumbered<'t>>,
+    hashes: Vec<u64>,
+    positions: HashTable<u32>,
+}
+
+impl<'t> Found<'t> {
+    pub(crate) fn new() -> Self {
+        Self {
+            values: Vec::new(),
+            hashes: Vec::new(),
+            positions: HashTable::new(),
+        }
+    }
+
+    /// The number this part gives `value`: [`NUMBERED`] and up, in the order found.
+    #[inline]
+    pub(crate) fn number(&mut self, value: Unnumbered<'t>) -> u32 {
+        let hash = value.hash();
+        let values = &self.values;
+        let at = match self
+            .positions
+            .find(hash, |&at| values[at as usize] == value)
+        {
+            Some(&at) => at,
+            None => {
+                let at = u32::try_from(self.values.len()).expect("fewer than 2^31 values");
+                self.values.push(value);
+                self.hashes.push(hash);
+                let hashes = &self.hashes;
+                self.positions
+                    .insert_unique(hash, at, |&at| hashes[at as usize]);
+                at
+            }
+        };
+        NUMBERED + at
+    }
+}
+
+/// What one part of a dictionary numbered of the values parts of a text found: the values
+/// new to it, with their hashes, and for each part of the text, the number of each of the
+/// part's values in it, in the order found: the dictionary's, or the position among the
+/// new.
+type ShardNumbers<'t> = (Vec<(Unnumbered<'t>, u64)>, Vec<Vec<u32>>);
 
 /// Values that aren't their own numbers, numbered from where it starts up, each once, in
 /// the order they were numbered.
@@ -38,26 +146,33 @@ pub(crate) struct Dictionary {
     values: Vec<Value>,
     /// Each value's hash: growing `positions` reads these, not the values.
     hashes: Vec<u64>,
-    /// Each value's position in `values`, by its hash.
-    positions: HashTable<u32>,
+    /// Each value's position in `values`, by its hash, in parts by [`shard`]: a part
+    /// for each core that numbers values at once.
+    positions: Vec<HashTable<u32>>,
 }
 
 impl Default for Dictionary {
+    /// A store's: numbered from [`NUMBERED`] up, by as many cores as there are parts.
     fn default() -> Self {
-        Self::starting_at(NUMBERED)
+        Self::new(NUMBERED, SHARDS)
     }
 }
 
 impl Dictionary {
-    /// An empty dictionary whose first number is `first`: where the one it extends ends.
-    pub(crate) fn starting_at(first: u32) -> Self {
+    fn new(first: u32, shards: usize) -> Self {
         debug_assert!(first >= NUMBERED, "a dictionary numbers from 2^31 up");
+        debug_assert!(shards.is_power_of_two(), "a hash picks a part by its bits");
         Self {
             first,
             values: Vec::new(),
             hashes: Vec::new(),
-            positions: HashTable::new(),
+            positions: (0..shards).map(|_| HashTable::new()).collect(),
         }
+    }
+
+    /// An empty dictionary whose first number is `first`: where the one it extends ends.
+    pub(crate) fn starting_at(first: u32) -> Self {
+        Self::new(first, 1)
     }
 
     /// One past the last number it gave: where a dictionary that extends it starts.
@@ -67,7 +182,7 @@ impl Dictionary {
 
     fn find_hashed(&self, hash: u64, value: &Value) -> Option<u32> {
         let values = &self.values;
-        self.positions
+        self.positions[shard(hash, self.positions.len())]
             .find(hash, |&at| values[at as usize] == *value)
             .map(|&at| self.first + at)
     }
@@ -79,11 +194,154 @@ impl Dictionary {
         let number = self.end();
         assert!(number < u32::MAX, "fewer than 2^31 values are numbered");
         let hashes = &self.hashes;
-        self.positions
+        let shards = self.positions.len();
+        self.positions[shard(hash, shards)]
             .insert_unique(hash, number - self.first, |&at| hashes[at as usize]);
         self.values.push(value.clone());
         self.hashes.push(hash);
         number
+    }
+
+    /// Numbers the values each part of a text found, on every core: returns, for each part,
+    /// the number of each value it found, in the order found.
+    ///
+    /// A part of the dictionary's values is numbered by one core: it finds which of the
+    /// values whose hash puts them in it the dictionary has, and numbers the others, in
+    /// the order of the parts that found them. Then the values new to each part are
+    /// numbered after the last part's, and each part of the text reads its numbers.
+    pub(crate) fn number_found(&mut self, found: &[Found<'_>]) -> Vec<Vec<u32>> {
+        if found.iter().map(|part| part.values.len()).sum::<usize>() < 4096 {
+            return found
+                .iter()
+                .map(|part| {
+                    part.values
+                        .iter()
+                        .zip(&part.hashes)
+                        .map(|(value, &hash)| self.number_unnumbered(hash, *value))
+                        .collect()
+                })
+                .collect();
+        }
+        let shards = self.positions.len();
+        // Each part of the text's values, by the part of the dictionary they're in.
+        let by_shard: Vec<Vec<Vec<u32>>> = found
+            .par_iter()
+            .map(|part| {
+                let mut by_shard = vec![Vec::new(); shards];
+                for (at, &hash) in part.hashes.iter().enumerate() {
+                    let at = u32::try_from(at).expect("fewer than 2^31 values");
+                    by_shard[shard(hash, shards)].push(at);
+                }
+                by_shard
+            })
+            .collect();
+        let Self {
+            first,
+            values,
+            hashes,
+            positions,
+        } = self;
+        let (first, existing) = (*first, &*values);
+        let numbered: Vec<ShardNumbers<'_>> = positions
+            .par_iter()
+            .enumerate()
+            .map(|(at, table)| {
+                let mut new: Vec<(Unnumbered<'_>, u64)> = Vec::new();
+                let mut new_positions: HashTable<u32> = HashTable::new();
+                let numbers = found
+                    .iter()
+                    .zip(&by_shard)
+                    .map(|(part, by_shard)| {
+                        by_shard[at]
+                            .iter()
+                            .map(|&local| {
+                                let value = part.values[local as usize];
+                                let hash = part.hashes[local as usize];
+                                if let Some(&old) =
+                                    table.find(hash, |&old| value.is(&existing[old as usize]))
+                                {
+                                    return first + old;
+                                }
+                                let same = |&other: &u32| new[other as usize].0 == value;
+                                if let Some(&other) = new_positions.find(hash, same) {
+                                    return other;
+                                }
+                                let other = u32::try_from(new.len()).expect("fewer than 2^31");
+                                new.push((value, hash));
+                                new_positions
+                                    .insert_unique(hash, other, |&other| new[other as usize].1);
+                                other
+                            })
+                            .collect()
+                    })
+                    .collect();
+                (new, numbers)
+            })
+            .collect();
+        // Where each part's new values start among the dictionary's.
+        let mut starts = Vec::with_capacity(shards);
+        let mut next = values.len();
+        for (new, _) in &numbered {
+            starts.push(next);
+            next += new.len();
+        }
+        assert!(
+            u64::from(first) + next as u64 <= u64::from(u32::MAX),
+            "fewer than 2^31 values are numbered"
+        );
+        let made: Vec<Vec<Value>> = numbered
+            .par_iter()
+            .map(|(new, _)| new.iter().map(|(value, _)| value.value()).collect())
+            .collect();
+        values.reserve(next - values.len());
+        hashes.reserve(next - hashes.len());
+        for (made, (new, _)) in made.into_iter().zip(&numbered) {
+            values.extend(made);
+            hashes.extend(new.iter().map(|&(_, hash)| hash));
+        }
+        let hashes = &*hashes;
+        positions
+            .par_iter_mut()
+            .zip(&numbered)
+            .zip(&starts)
+            .for_each(|((table, (new, _)), &start)| {
+                table.reserve(new.len(), |&at| hashes[at as usize]);
+                for (offset, &(_, hash)) in new.iter().enumerate() {
+                    let at = u32::try_from(start + offset).expect("fewer than 2^31 values");
+                    table.insert_unique(hash, at, |&at| hashes[at as usize]);
+                }
+            });
+        found
+            .par_iter()
+            .zip(&by_shard)
+            .enumerate()
+            .map(|(part, (found, by_shard))| {
+                let mut numbers = vec![0; found.values.len()];
+                for (shard, locals) in by_shard.iter().enumerate() {
+                    let (_, of_parts) = &numbered[shard];
+                    for (&local, &number) in locals.iter().zip(&of_parts[part]) {
+                        numbers[local as usize] = if number >= NUMBERED {
+                            number
+                        } else {
+                            let at = starts[shard] + number as usize;
+                            first + u32::try_from(at).expect("fewer than 2^31 values")
+                        };
+                    }
+                }
+                numbers
+            })
+            .collect()
+    }
+
+    fn number_unnumbered(&mut self, hash: u64, value: Unnumbered<'_>) -> u32 {
+        let values = &self.values;
+        let shards = self.positions.len();
+        if let Some(&at) =
+            self.positions[shard(hash, shards)].find(hash, |&at| value.is(&values[at as usize]))
+        {
+            return self.first + at;
+        }
+        self.number_hashed(hash, &value.value())
     }
 
     /// The number of `value`, numbering it if it isn't yet. An integer that is its own
@@ -196,5 +454,86 @@ mod tests {
         );
         assert_eq!(numbering.find(&Value::string("absent")), None);
         assert_eq!(numbering.number(&big), numbers[4], "numbered once");
+    }
+
+    /// Numbers the values of `parts` of a text, as the parts of a load would find them.
+    fn number_parts(dictionary: &mut Dictionary, parts: &[Vec<Unnumbered<'_>>]) -> Vec<Vec<u32>> {
+        let found: Vec<Found<'_>> = parts
+            .iter()
+            .map(|values| {
+                let mut found = Found::new();
+                for &value in values {
+                    found.number(value);
+                }
+                found
+            })
+            .collect();
+        let numbers = dictionary.number_found(&found);
+        for (found, numbers) in found.iter().zip(&numbers) {
+            assert_eq!(found.values.len(), numbers.len());
+            for (value, &number) in found.values.iter().zip(numbers) {
+                assert_eq!(dictionary.value(number), Some(&value.value()));
+            }
+        }
+        numbers
+    }
+
+    #[test]
+    fn values_found_in_parts_of_a_text_have_one_number_each() {
+        // Enough values that the parts of the dictionary number them on every core.
+        let texts: Vec<String> = (0..20_000).map(|n| format!("symbol-{n}")).collect();
+        let mut dictionary = Dictionary::default();
+        let before = dictionary.number(&Value::string("symbol-7"));
+        let parts: Vec<Vec<Unnumbered<'_>>> = (0..5)
+            .map(|part| {
+                texts
+                    .iter()
+                    .skip(part * 3000)
+                    .take(8000)
+                    .map(|text| Unnumbered::Text(text))
+                    .chain([Unnumbered::Integer(-1), Unnumbered::Integer(1 << 40)])
+                    .collect()
+            })
+            .collect();
+        let numbers = number_parts(&mut dictionary, &parts);
+        let mut of: std::collections::HashMap<Unnumbered<'_>, u32> = Default::default();
+        for (values, numbers) in parts.iter().zip(&numbers) {
+            let mut seen = std::collections::HashSet::new();
+            let distinct = values.iter().filter(|value| seen.insert(**value));
+            for (value, &number) in distinct.zip(numbers) {
+                assert_eq!(*of.entry(*value).or_insert(number), number, "{value:?}");
+            }
+        }
+        assert_eq!(
+            of[&Unnumbered::Text("symbol-7")],
+            before,
+            "the number it had"
+        );
+        let distinct: std::collections::BTreeSet<u32> = of.values().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            of.len(),
+            "different values, different numbers"
+        );
+        assert_eq!(dictionary.end() - NUMBERED, 20_000 + 2);
+        assert_eq!(
+            dictionary.number(&Value::string("symbol-19999")),
+            of[&Unnumbered::Text("symbol-19999")],
+            "found as any value is"
+        );
+    }
+
+    #[test]
+    fn a_few_values_found_are_numbered_one_at_a_time() {
+        let mut dictionary = Dictionary::default();
+        let numbers = number_parts(
+            &mut dictionary,
+            &[
+                vec![Unnumbered::Text("a"), Unnumbered::Text("b")],
+                vec![Unnumbered::Text("b"), Unnumbered::Integer(-3)],
+            ],
+        );
+        assert_eq!(numbers[0][1], numbers[1][0], "`b` once");
+        assert_eq!(dictionary.end() - NUMBERED, 3);
     }
 }

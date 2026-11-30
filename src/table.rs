@@ -92,6 +92,23 @@ impl Rows {
         }
     }
 
+    /// The `len` rows of `arity` numbers in `numbers`, one after another.
+    pub(crate) fn from_numbers(arity: usize, numbers: Vec<u32>, len: usize) -> Self {
+        debug_assert_eq!(numbers.len(), arity * len, "rows of their arity");
+        Self {
+            arity,
+            numbers,
+            len,
+        }
+    }
+
+    /// Adds the `len` rows in `numbers`, one after another.
+    pub(crate) fn extend(&mut self, numbers: &[u32], len: usize) {
+        debug_assert_eq!(numbers.len(), self.arity * len, "rows of their arity");
+        self.numbers.extend_from_slice(numbers);
+        self.len += len;
+    }
+
     pub(crate) fn arity(&self) -> usize {
         self.arity
     }
@@ -705,12 +722,28 @@ pub(crate) struct Stored {
     groupings: Mutex<Vec<Arc<Grouped>>>,
 }
 
+impl Clone for Stored {
+    /// Its rows: the groupings evaluations built are built again for the copy.
+    fn clone(&self) -> Self {
+        Self::new(self.rows.clone())
+    }
+}
+
 impl Stored {
     pub(crate) fn new(rows: Rows) -> Self {
         Self {
             rows,
             groupings: Mutex::default(),
         }
+    }
+
+    /// Adds the `len` rows in `numbers`: groupings built before are built again.
+    pub(crate) fn extend(&mut self, numbers: &[u32], len: usize) {
+        self.rows.extend(numbers, len);
+        self.groupings
+            .get_mut()
+            .expect("groupings are never locked across a panic")
+            .clear();
     }
 
     pub(crate) fn rows(&self) -> &Rows {
