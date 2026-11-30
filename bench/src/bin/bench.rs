@@ -75,6 +75,9 @@ enum Engine {
     Datafrog,
     /// Nemo's `nmo`, from `$NMO` or the `PATH`: reads the program when it runs.
     Nemo,
+    /// Not an engine: each workload solved by hand with the data structures its values
+    /// allow, by the rounds an engine runs. How fast an engine could be.
+    Ceiling,
 }
 
 const ENGINES: &[Engine] = &[
@@ -85,6 +88,7 @@ const ENGINES: &[Engine] = &[
     Engine::Crepe,
     Engine::Datafrog,
     Engine::Nemo,
+    Engine::Ceiling,
 ];
 
 impl Engine {
@@ -97,6 +101,7 @@ impl Engine {
             Self::Crepe => "crepe",
             Self::Datafrog => "datafrog",
             Self::Nemo => "nemo",
+            Self::Ceiling => "ceiling",
         }
     }
 
@@ -126,6 +131,7 @@ impl Engine {
             Self::Ascent => "run-ascent",
             Self::Crepe => "run-crepe",
             Self::Datafrog => "run-datafrog",
+            Self::Ceiling => "run-ceiling",
             Self::Souffle | Self::SouffleCompiled | Self::Nemo => return None,
         };
         let me = std::env::current_exe().expect("the harness knows where it is");
@@ -997,6 +1003,7 @@ fn engine_versions(engines: &[Engine]) -> BTreeMap<String, String> {
             Engine::Ascent => locked("ascent"),
             Engine::Crepe => locked("crepe"),
             Engine::Datafrog => locked("datafrog"),
+            Engine::Ceiling => Some(format!("{} (by hand, in this repository)", git().commit)),
             Engine::Nemo => command_line(&nemo_binary().to_string_lossy(), &["--version"]),
         };
         versions.insert(

@@ -21,6 +21,8 @@ build.
 | `ascent` | `run-ascent`: the programs compiled in with `ascent!` | `Cargo.lock` |
 | `crepe` | `run-crepe`: the programs compiled in with `crepe!`; no aggregates | `Cargo.lock` |
 | `datafrog` | `run-datafrog`: the joins written by hand, for the recursive graph programs | `Cargo.lock` |
+| `nemo` | Nemo's `nmo`, from `$NMO` or the `PATH` | `nmo --version` |
+| `ceiling` | `run-ceiling`: not an engine, each workload by hand over dense numbers, bitsets and grouped arrays | this repository |
 
 Soufflé's interpreter is the oracle: every other engine's answers are compared with its.
 
@@ -110,5 +112,9 @@ literals and facts removed while it still fails) and saved under `oracle-failure
   Rust runners' loaders are part of this crate, and are part of the wall time.
 - Ascent, Crepe and datafrog compile their programs in; datafox and Soufflé's interpreter
   read them when they run, which is what datafox is for.
+- `ceiling` is what an engine could reach, not one: each workload solved by hand, by the
+  rounds of semi-naive evaluation, with the data structures its values allow (every value
+  a dense number, a set of them a bitset, a small binary relation a bitset per row). It
+  shares the other Rust runners' loader.
 - The datasets are synthetic. They're chosen to stress what each program stresses, not to
   look like any real input.
