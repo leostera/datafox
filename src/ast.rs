@@ -4,7 +4,7 @@ use crate::Term;
 use crate::error::{Error, Result};
 
 /// A predicate applied to a list of terms.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Atom {
     pub predicate: String,
     pub args: Vec<Term>,
@@ -44,7 +44,7 @@ impl std::fmt::Display for Atom {
 }
 
 /// One clause in a query body.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Clause {
     Atom(Atom),
     Negated(Atom),
@@ -76,7 +76,7 @@ impl Clause {
 }
 
 /// A read-only Datalog query.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Query {
     Single(Atom),
     Multi(Vec<Clause>),

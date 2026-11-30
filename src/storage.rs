@@ -271,6 +271,11 @@ impl InMemoryStorage {
         self.scan(predicate, pattern).collect()
     }
 
+    /// Whether it has facts of `predicate`.
+    pub(crate) fn has(&self, predicate: &str) -> bool {
+        self.facts.contains_key(predicate)
+    }
+
     pub fn predicates(&self) -> impl Iterator<Item = &str> {
         self.facts.keys().map(String::as_str)
     }

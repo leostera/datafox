@@ -40,7 +40,9 @@
 //! - [`atom!`], [`var!`], [`lit!`], and [`subst!`] for test and call-site ergonomics.
 
 mod ast;
+mod body;
 mod client;
+mod compiled;
 mod diagnostic;
 pub mod error;
 mod evaluator;
@@ -50,6 +52,7 @@ mod plan;
 mod prelude;
 mod pretty;
 mod program;
+mod relation;
 mod storage;
 mod substitution;
 mod term;

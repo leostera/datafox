@@ -3,17 +3,20 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde::{Deserialize, Serialize};
 
+use crate::compiled::{Compiled, CompiledProgram};
 use crate::evaluator::{Answer, Evaluator, eval_plan_streaming, stream_plan};
 use crate::{
     Error, Evaluation, EvaluationStrategy, FactStore, InMemoryStorage,
-    PREPARED_QUERY_FORMAT_VERSION, Plan, Planner, Prelude, PreparedQuery, Query, Result, Storage,
-    Value,
+    PREPARED_QUERY_FORMAT_VERSION, Plan, Planner, Prelude, PreparedQuery, Program, Query, Result,
+    Storage, Value,
 };
 
 #[derive(Clone, Default)]
 pub struct DatafoxEnvironment {
     prelude: Prelude,
     prepared_query_storage: Option<Arc<dyn PreparedQueryStorage>>,
+    /// The programs it compiled, with a planning cache: each is compiled once.
+    compiled: Option<Arc<Compiled>>,
 }
 
 impl DatafoxEnvironment {
@@ -53,6 +56,19 @@ impl DatafoxEnvironment {
         &self.prelude
     }
 
+    /// `program`, compiled: once, with a planning cache.
+    pub(crate) fn compiled(&self, program: &Program) -> Result<Arc<CompiledProgram>> {
+        match &self.compiled {
+            Some(compiled) => compiled.get(self, program),
+            None => Ok(Arc::new(CompiledProgram::new(self, program)?)),
+        }
+    }
+
+    fn set_prepared_query_storage(&mut self, storage: Arc<dyn PreparedQueryStorage>) {
+        self.prepared_query_storage = Some(storage);
+        self.compiled = Some(Arc::default());
+    }
+
     fn prepare_uncached(&self, query: &Query) -> Result<PreparedQuery> {
         Planner::for_prelude(&self.prelude).plan(query)
     }
@@ -73,7 +89,8 @@ impl DatafoxEnvironmentBuilder {
     where
         S: PreparedQueryStorage + 'static,
     {
-        self.environment.prepared_query_storage = Some(Arc::new(storage));
+        self.environment
+            .set_prepared_query_storage(Arc::new(storage));
         self
     }
 
@@ -195,7 +212,8 @@ impl<'store, S: ?Sized> DatafoxConfig<'store, S> {
     where
         P: PreparedQueryStorage + 'static,
     {
-        self.environment.prepared_query_storage = Some(Arc::new(storage));
+        self.environment
+            .set_prepared_query_storage(Arc::new(storage));
         self
     }
 

@@ -7,24 +7,20 @@
 //! previous round added.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{BuildHasher, Hash};
-
-use rustc_hash::{FxBuildHasher, FxHashMap};
-use std::slice;
-use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
 use async_trait::async_trait;
 
+use crate::relation::{Relation, RelationScan, Relations};
 use crate::{
     Atom, Clause, DatafoxClient, DatafoxConfig, DatafoxEnvironment, Error, FactEstimate,
-    FactRequest, FactRequestMode, FactStore, FactTuple, Query, Result, Storage, Substitution,
-    TaggedTupleStream, Term, TupleStream, Value, finished_stream, matches_pattern,
+    FactRequest, FactRequestMode, FactStore, FactTuple, Query, Result, Storage, TaggedTupleStream,
+    Term, TupleStream, Value, finished_stream,
 };
 
 /// A program: facts, rules, and the queries to answer over them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Program {
     /// Ground atoms.
     pub facts: Vec<Atom>,
@@ -33,20 +29,20 @@ pub struct Program {
 }
 
 /// `head :- body.`
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Rule {
     pub head: Head,
     pub body: Vec<Clause>,
 }
 
 /// A rule's head: an atom whose terms may aggregate a body variable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Head {
     pub predicate: String,
     pub args: Vec<HeadTerm>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HeadTerm {
     Term(Term),
     /// `count(X)`: over the body's distinct solutions (its named variables' bindings; `_`
@@ -58,7 +54,7 @@ pub enum HeadTerm {
 }
 
 /// What an aggregate computes over a group's distinct solutions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Aggregate {
     /// How many distinct values the variable takes.
     Count,
@@ -384,169 +380,6 @@ fn tarjan(edges: &[Vec<(usize, bool)>]) -> Vec<Vec<usize>> {
     state.components
 }
 
-/// Derived relations are hashed only to find tuples, never to resist an adversary, so with
-/// a fast hasher.
-fn hash_of(value: &impl Hash) -> u64 {
-    FxBuildHasher.hash_one(value)
-}
-
-type Index = FxHashMap<u64, Vec<u32>>;
-
-/// One derived relation: its tuples, each once, and an index per column from a value's
-/// hash to the tuples with that value there, built the first time a scan binds the column
-/// and kept up to date as tuples are added. Every scan checks each tuple against the whole
-/// pattern, so a collision costs a comparison, never a wrong answer.
-#[derive(Debug, Default)]
-struct Relation {
-    tuples: Vec<FactTuple>,
-    /// Tuples by their hash.
-    members: Index,
-    columns: Vec<OnceLock<Index>>,
-}
-
-impl Relation {
-    /// Adds `tuple`; returns whether it's new.
-    fn insert(&mut self, tuple: FactTuple) -> bool {
-        let hash = hash_of(&tuple);
-        let same = self.members.entry(hash).or_default();
-        if same.iter().any(|&ix| self.tuples[ix as usize] == tuple) {
-            return false;
-        }
-        let ix = u32::try_from(self.tuples.len()).expect("fewer than 2^32 tuples in a relation");
-        same.push(ix);
-        if self.columns.len() < tuple.len() {
-            self.columns.resize_with(tuple.len(), OnceLock::new);
-        }
-        for (column, value) in tuple.iter().enumerate() {
-            if let Some(index) = self.columns[column].get_mut() {
-                index.entry(hash_of(value)).or_default().push(ix);
-            }
-        }
-        self.tuples.push(tuple);
-        true
-    }
-
-    fn is_empty(&self) -> bool {
-        self.tuples.is_empty()
-    }
-
-    fn column(&self, column: usize) -> Option<&Index> {
-        let index = self.columns.get(column)?;
-        Some(index.get_or_init(|| {
-            let mut index = Index::default();
-            for (ix, tuple) in self.tuples.iter().enumerate() {
-                if let Some(value) = tuple.get(column) {
-                    let ix = u32::try_from(ix).expect("fewer than 2^32 tuples in a relation");
-                    index.entry(hash_of(value)).or_default().push(ix);
-                }
-            }
-            index
-        }))
-    }
-
-    /// The tuples that can match `pattern`: those with the rarest of its bound values, or
-    /// every tuple (`Some(None)`) if it binds nothing; `None` if a bound value is in no
-    /// tuple.
-    fn candidates(&self, pattern: &[Option<Value>]) -> Option<Option<&[u32]>> {
-        let mut best: Option<&[u32]> = None;
-        for (column, value) in pattern.iter().enumerate() {
-            let Some(value) = value else { continue };
-            let ixs = self.column(column)?.get(&hash_of(value))?;
-            if best.is_none_or(|best| ixs.len() < best.len()) {
-                best = Some(ixs);
-            }
-        }
-        Some(best)
-    }
-
-    fn scan<'store, 'pattern>(
-        &'store self,
-        pattern: &'pattern [Option<Value>],
-    ) -> RelationScan<'store, 'pattern> {
-        match self.candidates(pattern) {
-            None => RelationScan::Empty,
-            Some(None) => RelationScan::All {
-                tuples: self.tuples.iter(),
-                pattern,
-            },
-            Some(Some(ixs)) => RelationScan::Indexed {
-                tuples: &self.tuples,
-                ixs: ixs.iter(),
-                pattern,
-            },
-        }
-    }
-
-    fn estimate(&self, pattern: &[Option<Value>]) -> FactEstimate {
-        match self.candidates(pattern) {
-            None => FactEstimate::exact(0),
-            Some(None) => FactEstimate::upper_bound(self.tuples.len()),
-            Some(Some(ixs)) => FactEstimate::upper_bound(ixs.len()),
-        }
-    }
-}
-
-/// The tuples of a derived relation that match a pattern.
-pub enum RelationScan<'store, 'pattern> {
-    Empty,
-    All {
-        tuples: slice::Iter<'store, FactTuple>,
-        pattern: &'pattern [Option<Value>],
-    },
-    Indexed {
-        tuples: &'store [FactTuple],
-        ixs: slice::Iter<'store, u32>,
-        pattern: &'pattern [Option<Value>],
-    },
-}
-
-impl<'store> Iterator for RelationScan<'store, '_> {
-    type Item = &'store FactTuple;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Empty => None,
-            Self::All { tuples, pattern } => tuples.find(|tuple| matches_pattern(pattern, tuple)),
-            Self::Indexed {
-                tuples,
-                ixs,
-                pattern,
-            } => ixs.find_map(|&ix| {
-                let tuple = &tuples[ix as usize];
-                matches_pattern(pattern, tuple).then_some(tuple)
-            }),
-        }
-    }
-}
-
-/// Derived relations by name.
-#[derive(Debug, Default)]
-struct Relations(FxHashMap<String, Relation>);
-
-impl Relations {
-    fn scan<'store, 'pattern>(
-        &'store self,
-        predicate: &str,
-        pattern: &'pattern [Option<Value>],
-    ) -> RelationScan<'store, 'pattern> {
-        self.0
-            .get(predicate)
-            .map_or(RelationScan::Empty, |relation| relation.scan(pattern))
-    }
-
-    fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate {
-        self.0
-            .get(predicate)
-            .map_or(FactEstimate::exact(0), |relation| {
-                relation.estimate(pattern)
-            })
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.values().all(Relation::is_empty)
-    }
-}
-
 /// The relations a program derived, over the store it was evaluated on.
 #[derive(Debug, Default)]
 pub struct Derived {
@@ -562,17 +395,40 @@ fn delta_name(predicate: &str) -> String {
 }
 
 impl Derived {
+    /// What a compiled program derives: `relations` relations, empty, numbered as it
+    /// numbers them, each defined once it's [`Derived::name`]d.
+    pub(crate) fn numbered(relations: usize) -> Self {
+        Self {
+            relations: Relations::numbered(relations),
+            delta: Relations::default(),
+        }
+    }
+
+    /// Defines `predicate` as the relation numbered `number`.
+    pub(crate) fn name(&mut self, number: usize, predicate: &str) {
+        self.relations.name(number, predicate);
+    }
+
+    pub(crate) fn relations(&self) -> &Relations {
+        &self.relations
+    }
+
+    pub(crate) fn relation(&self, number: usize) -> &Relation {
+        self.relations.by_number(number)
+    }
+
+    pub(crate) fn relation_mut(&mut self, number: usize) -> &mut Relation {
+        self.relations.by_number_mut(number)
+    }
+
     /// Whether the program defines `predicate`.
     pub fn defines(&self, predicate: &str) -> bool {
-        self.relations.0.contains_key(predicate)
+        self.relations.number(predicate).is_some()
     }
 
     /// The tuples of `predicate`, if the program defines it.
     pub fn tuples(&self, predicate: &str) -> &[FactTuple] {
-        self.relations
-            .0
-            .get(predicate)
-            .map_or(&[], |relation| relation.tuples.as_slice())
+        self.relations.get(predicate).map_or(&[], Relation::tuples)
     }
 
     /// How many tuples `predicate` has.
@@ -581,7 +437,7 @@ impl Derived {
     }
 
     fn define(&mut self, predicate: &str) {
-        self.relations.0.entry(predicate.to_owned()).or_default();
+        self.relations.define(predicate);
     }
 
     /// Defines the relations of `stratum`, with the program's facts of them.
@@ -606,11 +462,7 @@ impl Derived {
 
     /// Adds `tuple` to `predicate`; returns whether it's new.
     fn insert(&mut self, predicate: &str, tuple: FactTuple) -> bool {
-        self.relations
-            .0
-            .entry(predicate.to_owned())
-            .or_default()
-            .insert(tuple)
+        self.relations.entry(predicate).insert(tuple)
     }
 }
 
@@ -796,56 +648,9 @@ pub fn evaluate_in<S: FactStore + ?Sized>(
     store: &S,
     wanted: Option<&[&str]>,
 ) -> Result<Derived> {
-    let strata = program.strata()?;
-    let needed = wanted.map(|wanted| program.needed(wanted.iter().copied()));
-    let mut derived = Derived::default();
-    for stratum in strata {
-        if needed
-            .as_ref()
-            .is_some_and(|needed| !stratum.iter().any(|p| needed.contains(p)))
-        {
-            continue;
-        }
-        derived.start(program, &stratum);
-        evaluate_stratum(environment, program, store, &stratum, &mut derived)?;
-    }
-    Ok(derived)
-}
-
-fn evaluate_stratum<S: FactStore + ?Sized>(
-    environment: &DatafoxEnvironment,
-    program: &Program,
-    store: &S,
-    stratum: &[String],
-    derived: &mut Derived,
-) -> Result<()> {
-    let rules = stratum_rules(program, stratum);
-    // The first round reads every relation whole.
-    let mut added: Vec<(&str, Vec<FactTuple>)> = Vec::new();
-    for rule in &rules {
-        added.push((
-            rule.head.predicate.as_str(),
-            solve(environment, rule, &rule.body, store, derived)?,
-        ));
-    }
-    let mut delta = commit(derived, added);
-    while !delta.is_empty() {
-        derived.delta = delta;
-        let mut added = Vec::new();
-        let layered = Layered::new(store, derived);
-        let bodies = delta_bodies(&rules, stratum, &|delta, atom| {
-            smaller(&layered, delta, atom)
-        });
-        for (rule, body) in bodies {
-            added.push((
-                rule.head.predicate.as_str(),
-                solve(environment, rule, &body, store, derived)?,
-            ));
-        }
-        delta = commit(derived, added);
-    }
-    derived.delta = Relations::default();
-    Ok(())
+    environment
+        .compiled(program)?
+        .evaluate(program, store, wanted)
 }
 
 /// [`evaluate`], over a [`Storage`]: the store's relations are asked for by what each
@@ -948,17 +753,6 @@ fn delta_bodies<'p>(
     bodies
 }
 
-/// Whether the last round added fewer tuples to `delta` than `atom` matches in `store`.
-fn smaller<S: FactStore + ?Sized>(store: &Layered<'_, S>, delta: &str, atom: &Atom) -> bool {
-    let pattern: Vec<Option<Value>> = atom
-        .args
-        .iter()
-        .map(|term| term.const_value().cloned())
-        .collect();
-    let new = store.estimate(delta, &vec![None; atom.args.len()]).rows;
-    new < store.estimate(&atom.predicate, &pattern).rows
-}
-
 /// Adds tuples to what was derived; returns the ones that were new, under their delta names.
 fn commit(derived: &mut Derived, added: Vec<(&str, Vec<FactTuple>)>) -> Relations {
     let mut delta = Relations::default();
@@ -966,32 +760,15 @@ fn commit(derived: &mut Derived, added: Vec<(&str, Vec<FactTuple>)>) -> Relation
         let name = delta_name(predicate);
         for tuple in tuples {
             if derived.insert(predicate, tuple.clone()) {
-                delta.0.entry(name.clone()).or_default().insert(tuple);
+                delta.entry(&name).insert(tuple);
             }
         }
     }
     delta
 }
 
-/// The head tuples `body` gives `rule`, aggregated if its head aggregates.
-fn solve<S: FactStore + ?Sized>(
-    environment: &DatafoxEnvironment,
-    rule: &Rule,
-    body: &[Clause],
-    store: &S,
-    derived: &Derived,
-) -> Result<Vec<FactTuple>> {
-    let layered = Layered::new(store, derived);
-    let config = DatafoxConfig::new(&layered).with_environment(environment.clone());
-    let client = DatafoxClient::new(config.serial())?;
-    let mut heads = Heads::new(rule);
-    for solution in client.eval(&body_query(body)?)? {
-        heads.add(&solution);
-    }
-    heads.finish()
-}
-
-/// [`solve`], over a [`Storage`]: the body's solutions are streamed into the heads.
+/// The head tuples `body` gives `rule` over a [`Storage`]: the body's solutions are
+/// streamed into the heads.
 async fn solve_streaming<S: Storage + ?Sized>(
     rule: &Rule,
     body: &[Clause],
@@ -1003,14 +780,19 @@ async fn solve_streaming<S: Storage + ?Sized>(
     let mut heads = Heads::new(rule);
     client
         .stream(&body_query(body)?, &mut |solution| {
-            heads.add(&solution);
+            heads.add(&|variable| {
+                solution
+                    .lookup(variable)
+                    .cloned()
+                    .expect("a safe rule binds its head")
+            });
             Ok(())
         })
         .await?;
     heads.finish()
 }
 
-fn body_query(body: &[Clause]) -> Result<Query> {
+pub(crate) fn body_query(body: &[Clause]) -> Result<Query> {
     match body {
         [Clause::Atom(atom)] => Ok(Query::single(atom.clone())),
         _ => Query::multi(body.to_vec()),
@@ -1020,7 +802,7 @@ fn body_query(body: &[Clause]) -> Result<Query> {
 /// A rule's head tuples, from its body's solutions one at a time. An aggregating head
 /// groups the body's distinct solutions by the head's other terms; each aggregate gets its
 /// variable's value in every solution of the group.
-struct Heads<'r> {
+pub(crate) struct Heads<'r> {
     rule: &'r Rule,
     /// The variables of the body's positive atoms: what makes two solutions distinct.
     variables: Vec<&'r str>,
@@ -1030,7 +812,7 @@ struct Heads<'r> {
 }
 
 impl<'r> Heads<'r> {
-    fn new(rule: &'r Rule) -> Self {
+    pub(crate) fn new(rule: &'r Rule) -> Self {
         let variables: BTreeSet<&str> = rule.positive_atoms().flat_map(Atom::variables).collect();
         Self {
             rule,
@@ -1041,13 +823,8 @@ impl<'r> Heads<'r> {
         }
     }
 
-    fn add(&mut self, solution: &Substitution) {
-        let bound = |variable: &str| {
-            solution
-                .lookup(variable)
-                .cloned()
-                .expect("a safe rule binds its head")
-        };
+    /// Adds a solution: the value it binds `variable` to is `bound(variable)`.
+    pub(crate) fn add(&mut self, bound: &dyn Fn(&str) -> Value) {
         if !self.rule.head.is_aggregate() {
             let tuple = self
                 .rule
@@ -1087,7 +864,7 @@ impl<'r> Heads<'r> {
         }
     }
 
-    fn finish(self) -> Result<Vec<FactTuple>> {
+    pub(crate) fn finish(self) -> Result<Vec<FactTuple>> {
         if !self.rule.head.is_aggregate() {
             return Ok(self.tuples);
         }

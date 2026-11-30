@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 #[cfg(test)]
 use tracing::debug;
 
+use crate::body::{Body, Keep, Reader, Source, run};
 use crate::lookups::{Answering, Lookups};
 use crate::plan::{
     ExecutablePlan, PlannedAtom, PlannedClause, PlannedRelation, PlannedTerm, VariableId,
@@ -222,32 +223,50 @@ impl<'store, S: FactStore + ?Sized> Evaluator<'store, S> {
 
     pub(crate) fn eval_plan(&self, plan: &Plan) -> Result<Evaluation> {
         let executable = plan.bind(&self.prelude)?;
-        let seeds = match self.strategy {
-            EvaluationStrategy::Serial => {
-                Self::evaluate_plan_serial(self.storage, &self.prelude, &executable)?
-            }
-            EvaluationStrategy::Parallel { seed_threshold } => {
-                let Some(pool) = &self.pool else {
-                    return Err(Error::EvaluatorBuild {
-                        message: "parallel strategy was configured without a worker pool"
-                            .to_string(),
-                    });
-                };
-                pool.install(|| {
-                    Self::evaluate_plan_parallel(
-                        self.storage,
-                        &self.prelude,
-                        &executable,
-                        seed_threshold,
-                    )
-                })?
-            }
+        let EvaluationStrategy::Parallel { seed_threshold } = self.strategy else {
+            return self.eval_compiled(&executable);
         };
-
+        let Some(pool) = &self.pool else {
+            return Err(Error::EvaluatorBuild {
+                message: "parallel strategy was configured without a worker pool".to_string(),
+            });
+        };
+        let seeds = pool.install(|| {
+            Self::evaluate_plan_parallel(self.storage, &self.prelude, &executable, seed_threshold)
+        })?;
         let substitutions = seeds
             .into_iter()
             .map(|seed| seed.into_substitution(&executable))
             .collect();
+        Ok(Evaluation::new(substitutions))
+    }
+
+    /// Evaluates `executable` compiled to steps, on this thread: every solution, each with
+    /// every variable it binds.
+    fn eval_compiled(&self, executable: &ExecutablePlan<'_>) -> Result<Evaluation> {
+        let body = Body::lower(executable, &|_| Source::Store);
+        let (storage, prelude) = (self.storage, &self.prelude);
+        let mut estimate = |predicate: &str, _: &Source, _: bool, pattern: &[Option<Value>]| {
+            storage.estimate(predicate, pattern).rows
+                + prelude.facts().estimate(predicate, pattern).rows
+        };
+        let plan = body.plan(None, Keep::All, prelude, &mut estimate)?;
+        let reader = Reader {
+            store: storage,
+            prelude: prelude.facts(),
+            derived: None,
+            delta: 0..0,
+        };
+        let names = body.names();
+        let mut substitutions = Vec::new();
+        run(&plan, &reader, &mut |frame| {
+            let bindings = names
+                .iter()
+                .cloned()
+                .zip(frame.iter().map(|&value| value.clone()));
+            substitutions.push(Substitution::from_bindings(bindings));
+            Ok(())
+        })?;
         Ok(Evaluation::new(substitutions))
     }
 
@@ -371,50 +390,6 @@ impl<'store, S: FactStore + ?Sized> Evaluator<'store, S> {
             }
             debug!(seed_count = next_seeds.len(), predicate = %atom.predicate, "advanced clause evaluation");
             seeds = next_seeds;
-        }
-
-        Ok(seeds)
-    }
-
-    fn evaluate_plan_serial(
-        storage: &(impl FactStore + ?Sized),
-        prelude: &Prelude,
-        plan: &ExecutablePlan<'_>,
-    ) -> Result<Vec<PlanSeed>> {
-        let mut seeds = vec![PlanSeed::new(plan.variable_count())];
-
-        for clause in plan.clauses() {
-            match clause {
-                PlannedClause::Atom(atom) => {
-                    let mut next_seeds = Vec::new();
-                    for seed in seeds {
-                        next_seeds.extend(Self::query_planned_atom_matches(
-                            storage, prelude, plan, atom, &seed,
-                        )?);
-                    }
-                    seeds = next_seeds;
-                }
-                PlannedClause::Negated(atom) => {
-                    let mut next_seeds = Vec::new();
-                    for seed in seeds {
-                        let matches =
-                            Self::query_planned_atom_matches(storage, prelude, plan, atom, &seed)?;
-                        if matches.is_empty() {
-                            next_seeds.push(seed);
-                        }
-                    }
-                    seeds = next_seeds;
-                }
-                PlannedClause::Relation(relation) => {
-                    let mut next_seeds = Vec::new();
-                    for seed in seeds {
-                        if evaluate_planned_relation(relation, &seed, plan)? {
-                            next_seeds.push(seed);
-                        }
-                    }
-                    seeds = next_seeds;
-                }
-            }
         }
 
         Ok(seeds)

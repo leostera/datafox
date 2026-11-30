@@ -45,6 +45,9 @@ impl OperatorOutcome {
 pub struct BinaryRelation {
     name: String,
     relation: Arc<BinaryRelationFn>,
+    /// Whether it holds exactly when its arguments are the same value: the default `=`
+    /// and `eq`, which a body may look an atom up by instead of testing after it.
+    equality: bool,
 }
 
 impl BinaryRelation {
@@ -55,7 +58,20 @@ impl BinaryRelation {
         Self {
             name: name.into(),
             relation: Arc::new(relation),
+            equality: false,
         }
+    }
+
+    /// Equality: holds exactly when its arguments are the same value.
+    fn equality(name: &str) -> Self {
+        Self {
+            equality: true,
+            ..Self::from_bool(name, |left, right| left == right)
+        }
+    }
+
+    pub(crate) fn is_equality(&self) -> bool {
+        self.equality
     }
 
     pub fn from_bool(
@@ -198,6 +214,11 @@ impl Prelude {
         self
     }
 
+    /// Whether `other` is this prelude, not a copy that may have changed.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(crate) fn facts(&self) -> &InMemoryStorage {
         &self.0.facts
     }
@@ -219,8 +240,8 @@ impl Default for Prelude {
 
 fn default_relations() -> Vec<BinaryRelation> {
     vec![
-        BinaryRelation::from_bool("=", |left, right| left == right),
-        BinaryRelation::from_bool("eq", |left, right| left == right),
+        BinaryRelation::equality("="),
+        BinaryRelation::equality("eq"),
         BinaryRelation::from_bool("!=", |left, right| left != right),
         BinaryRelation::from_bool("<", |left, right| {
             values_are_ordered_compatibly(left, right) && left < right
@@ -350,9 +371,10 @@ thread_local! {
 fn regex_is_match(haystack: &str, pattern: &str) -> bool {
     REGEX_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        cache
-            .entry(pattern.to_string())
-            .or_insert_with(|| Regex::new(pattern).ok())
+        if !cache.contains_key(pattern) {
+            cache.insert(pattern.to_owned(), Regex::new(pattern).ok());
+        }
+        cache[pattern]
             .as_ref()
             .is_some_and(|regex| regex.is_match(haystack))
     })
