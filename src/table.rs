@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hashbrown::HashTable;
+use rayon::prelude::*;
 
 /// The end of a chain: no row.
 const NONE: u32 = u32::MAX;
@@ -382,12 +383,19 @@ impl Grouped {
         let all = rows.each(0..rows.len());
         let dense = match columns[..] {
             [column] => {
-                let (first, last) = all
-                    .clone()
-                    .map(|row| row[column])
-                    .fold((u32::MAX, 0), |(first, last), n| {
-                        (first.min(n), last.max(n))
-                    });
+                let span = |(first, last): (u32, u32), n: u32| (first.min(n), last.max(n));
+                let (first, last) = if rows.len() < PARALLEL_GROUPING {
+                    all.clone().map(|row| row[column]).fold((u32::MAX, 0), span)
+                } else {
+                    rows.numbers(0..rows.len())
+                        .par_chunks(arity * PARALLEL_GROUPING)
+                        .map(|part| {
+                            part.chunks_exact(arity)
+                                .map(|row| row[column])
+                                .fold((u32::MAX, 0), span)
+                        })
+                        .reduce(|| (u32::MAX, 0), |a, b| span(span(a, b.0), b.1))
+                };
                 if rows.is_empty() {
                     Some((0, 0))
                 } else {
@@ -397,43 +405,42 @@ impl Grouped {
             }
             _ => None,
         };
+        if let Some((first, groups)) = dense {
+            let (starts, grouped) = group_by_number(rows, columns[0], first, groups);
+            return Self {
+                arity,
+                columns,
+                by: By::Number { first },
+                starts,
+                rows: grouped,
+            };
+        }
         // The group of each row, and how many rows each group has.
         let mut group_of: Vec<u32> = Vec::with_capacity(rows.len());
-        let (by, counts) = if let Some((first, groups)) = dense {
-            let mut counts = vec![0_u32; groups];
-            for row in all {
-                let group = row[columns[0]] - first;
-                counts[group as usize] += 1;
-                group_of.push(group);
-            }
-            (By::Number { first }, counts)
-        } else {
-            let mut groups = HashTable::new();
-            let mut keys: Vec<u32> = Vec::new();
-            let mut counts: Vec<u32> = Vec::new();
-            let width = columns.len();
-            for row in all {
-                let hash = hash_columns(row, &columns);
-                let same = |&group: &u32| {
-                    let key = &keys[group as usize * width..][..width];
-                    has_key(row, &columns, key)
-                };
-                let group = if let Some(&group) = groups.find(hash, same) {
-                    group
-                } else {
-                    let group = u32::try_from(counts.len()).expect("fewer than 2^32 groups");
-                    keys.extend(columns.iter().map(|&column| row[column]));
-                    counts.push(0);
-                    groups.insert_unique(hash, group, |&group| {
-                        hash_row(&keys[group as usize * width..][..width])
-                    });
-                    group
-                };
-                counts[group as usize] += 1;
-                group_of.push(group);
-            }
-            (By::Hash { groups, keys }, counts)
-        };
+        let mut groups = HashTable::new();
+        let mut keys: Vec<u32> = Vec::new();
+        let mut counts: Vec<u32> = Vec::new();
+        let width = columns.len();
+        for row in all {
+            let hash = hash_columns(row, &columns);
+            let same = |&group: &u32| {
+                let key = &keys[group as usize * width..][..width];
+                has_key(row, &columns, key)
+            };
+            let group = if let Some(&group) = groups.find(hash, same) {
+                group
+            } else {
+                let group = u32::try_from(counts.len()).expect("fewer than 2^32 groups");
+                keys.extend(columns.iter().map(|&column| row[column]));
+                counts.push(0);
+                groups.insert_unique(hash, group, |&group| {
+                    hash_row(&keys[group as usize * width..][..width])
+                });
+                group
+            };
+            counts[group as usize] += 1;
+            group_of.push(group);
+        }
         let mut starts = Vec::with_capacity(counts.len() + 1);
         let mut total = 0_u32;
         for count in counts {
@@ -451,7 +458,7 @@ impl Grouped {
         Self {
             arity,
             columns,
-            by,
+            by: By::Hash { groups, keys },
             starts,
             rows: grouped,
         }
@@ -492,6 +499,148 @@ impl Grouped {
     /// How many rows have `key`.
     pub(crate) fn count(&self, key: &[u32]) -> usize {
         self.lookup(key).len() / self.arity.max(1)
+    }
+}
+
+/// The fewest rows grouped on more than one core: fewer, and one core groups them sooner.
+const PARALLEL_GROUPING: usize = 1 << 16;
+
+/// The fewest groups a range of them has, `1 << GROUP_RANGE_SHIFT`, of a grouping on more
+/// than one core: where they start, four bytes each, stays in the cache.
+const GROUP_RANGE_SHIFT: u32 = 14;
+
+/// The most ranges of groups a grouping on more than one core puts rows by.
+const MOST_GROUP_RANGES: usize = 4096;
+
+/// `rows` grouped by `column`, whose numbers are `groups` from `first` up: where each
+/// group starts, and then the rows' numbers by group, each group's in the order added.
+///
+/// Many rows are grouped on every core: each block of rows is put by the range of groups
+/// each row is in, ranges in order and each range's rows in the order added, then each
+/// range is grouped on its own, in the cache.
+fn group_by_number(rows: &Rows, column: usize, first: u32, groups: usize) -> (Vec<u32>, Vec<u32>) {
+    let arity = rows.arity();
+    let group_of = |row: &[u32]| (row[column] - first) as usize;
+    let cores = rayon::current_num_threads();
+    let mut starts = vec![0_u32; groups + 1];
+    let mut grouped = vec![0_u32; rows.len() * arity];
+    if cores < 2 || rows.len() < PARALLEL_GROUPING {
+        group_rows(
+            rows.numbers(0..rows.len()),
+            arity,
+            0,
+            &mut starts[..groups],
+            &mut grouped,
+            group_of,
+        );
+        starts[groups] = u32::try_from(rows.len()).expect("fewer than 2^32 rows");
+        return (starts, grouped);
+    }
+    let mut shift = GROUP_RANGE_SHIFT;
+    while groups.div_ceil(1 << shift) > MOST_GROUP_RANGES {
+        shift += 1;
+    }
+    let ranges = groups.div_ceil(1 << shift);
+    let range_of = |row: &[u32]| group_of(row) >> shift;
+    let size = rows.len().div_ceil(cores * 4);
+    let blocks: Vec<Range<usize>> = (0..rows.len())
+        .step_by(size)
+        .map(|start| start..(start + size).min(rows.len()))
+        .collect();
+    // How many rows of each block each range has.
+    let counts: Vec<Vec<usize>> = blocks
+        .par_iter()
+        .map(|block| {
+            let mut counts = vec![0; ranges];
+            for row in rows.each(block.clone()) {
+                counts[range_of(row)] += 1;
+            }
+            counts
+        })
+        .collect();
+    // Each range's rows start after the ranges before, its blocks' rows one after another.
+    let mut range_starts = Vec::with_capacity(ranges + 1);
+    let mut total = 0;
+    for range in 0..ranges {
+        range_starts.push(total);
+        total += counts.iter().map(|counts| counts[range]).sum::<usize>();
+    }
+    range_starts.push(total);
+    let mut by_range = vec![0_u32; rows.len() * arity];
+    {
+        let mut parts: Vec<Vec<&mut [u32]>> =
+            blocks.iter().map(|_| Vec::with_capacity(ranges)).collect();
+        let mut rest: &mut [u32] = &mut by_range;
+        for range in 0..ranges {
+            for (parts, counts) in parts.iter_mut().zip(&counts) {
+                let (part, after) = std::mem::take(&mut rest).split_at_mut(counts[range] * arity);
+                parts.push(part);
+                rest = after;
+            }
+        }
+        parts
+            .into_par_iter()
+            .zip(&blocks)
+            .for_each(|(mut parts, block)| {
+                let mut filled = vec![0; ranges];
+                for row in rows.each(block.clone()) {
+                    let range = range_of(row);
+                    let at = filled[range];
+                    parts[range][at..at + arity].copy_from_slice(row);
+                    filled[range] = at + arity;
+                }
+            });
+    }
+    let mut outs: Vec<&mut [u32]> = Vec::with_capacity(ranges);
+    let mut rest: &mut [u32] = &mut grouped;
+    for range in 0..ranges {
+        let len = range_starts[range + 1] - range_starts[range];
+        let (out, after) = std::mem::take(&mut rest).split_at_mut(len * arity);
+        outs.push(out);
+        rest = after;
+    }
+    starts[..groups]
+        .par_chunks_mut(1 << shift)
+        .zip(outs)
+        .enumerate()
+        .for_each(|(range, (starts, out))| {
+            let input = &by_range[range_starts[range] * arity..range_starts[range + 1] * arity];
+            let base = range << shift;
+            let offset = u32::try_from(range_starts[range]).expect("fewer than 2^32 rows");
+            group_rows(input, arity, offset, starts, out, |row| {
+                group_of(row) - base
+            });
+        });
+    starts[groups] = u32::try_from(rows.len()).expect("fewer than 2^32 rows");
+    (starts, grouped)
+}
+
+/// Groups the rows of `numbers`, each `arity` wide, into `out`, by `group_of` each, below
+/// `starts.len()`: `starts` is where each group starts, from `offset` up, and `out` is
+/// each group's rows in the order in `numbers`.
+fn group_rows(
+    numbers: &[u32],
+    arity: usize,
+    offset: u32,
+    starts: &mut [u32],
+    out: &mut [u32],
+    group_of: impl Fn(&[u32]) -> usize,
+) {
+    for row in numbers.chunks_exact(arity) {
+        starts[group_of(row)] += 1;
+    }
+    let mut total = offset;
+    for start in starts.iter_mut() {
+        let count = *start;
+        *start = total;
+        total += count;
+    }
+    let mut next = starts.to_vec();
+    for row in numbers.chunks_exact(arity) {
+        let at = &mut next[group_of(row)];
+        let local = (*at - offset) as usize;
+        out[local * arity..][..arity].copy_from_slice(row);
+        *at += 1;
     }
 }
 
@@ -1009,12 +1158,31 @@ impl Stored {
     }
 
     /// Its rows grouped by `columns`: built the first time an evaluation asks.
+    ///
+    /// It's built without the lock: building it may wait for other cores, which may take
+    /// up an evaluation that asks for it in the meantime.
     pub(crate) fn grouped(&self, columns: &[usize]) -> Arc<Grouped> {
-        let mut groupings = self
-            .groupings
-            .lock()
-            .expect("groupings are never locked across a panic");
-        grouping(&mut groupings, &self.rows, columns)
+        let lock = || {
+            self.groupings
+                .lock()
+                .expect("groupings are never locked across a panic")
+        };
+        let found = |groupings: &[Arc<Grouped>]| {
+            groupings
+                .iter()
+                .find(|grouped| grouped.columns() == columns)
+                .map(Arc::clone)
+        };
+        if let Some(grouped) = found(&lock()) {
+            return grouped;
+        }
+        let built = Arc::new(Grouped::new(&self.rows, columns.to_vec()));
+        let mut groupings = lock();
+        if let Some(grouped) = found(&groupings) {
+            return grouped;
+        }
+        groupings.push(Arc::clone(&built));
+        built
     }
 }
 
@@ -1389,6 +1557,35 @@ mod tests {
             assert_eq!(walk(2, 0..5), [4, 1], "limit {limit}");
             assert!(walk(9, 0..5).is_empty(), "limit {limit}");
         }
+    }
+
+    #[test]
+    fn many_rows_grouped_on_every_core_keep_each_groups_rows_in_the_order_added() {
+        let mut numbers = Vec::new();
+        let mut state = 11_u64;
+        for at in 0..(3 * PARALLEL_GROUPING as u32) {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let key = 100 + u32::try_from(state >> 47).expect("17 bits") % 70_000;
+            numbers.extend([at, key]);
+        }
+        let len = numbers.len() / 2;
+        let rows = Rows::from_numbers(2, numbers, len);
+        let by_key = Grouped::new(&rows, vec![1]);
+        assert!(matches!(by_key.by, By::Number { first: 100.. }));
+        let mut expected: std::collections::BTreeMap<u32, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        for row in rows.each(0..rows.len()) {
+            expected.entry(row[1]).or_default().extend_from_slice(row);
+        }
+        for (key, numbers) in &expected {
+            assert_eq!(by_key.lookup(&[*key]), numbers.as_slice(), "key {key}");
+        }
+        assert!(by_key.lookup(&[99]).is_empty());
+        assert!(by_key.lookup(&[70_100]).is_empty());
+        let total: usize = expected.keys().map(|&key| by_key.count(&[key])).sum();
+        assert_eq!(total, rows.len());
     }
 
     #[test]
