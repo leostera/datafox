@@ -289,6 +289,22 @@ impl Distinct {
     pub(crate) fn into_tuples(self) -> Vec<(u64, FactTuple)> {
         self.tuples
     }
+
+    /// How many tuples it has.
+    pub(crate) fn len(&self) -> usize {
+        self.tuples.len()
+    }
+
+    /// Takes each tuple, with its hash, in the order they were first inserted, leaving it
+    /// empty with room for as many again.
+    ///
+    /// The next round of a fixpoint stages about as many tuples as this one did: a table
+    /// that size grows little, and stays as near the cache as this round's, where the
+    /// largest round's table, kept, wouldn't for the smaller rounds after it.
+    pub(crate) fn drain(&mut self) -> std::vec::Drain<'_, (u64, FactTuple)> {
+        self.members = HashTable::with_capacity(self.tuples.len());
+        self.tuples.drain(..)
+    }
 }
 
 /// Relations by name, each with a number: what a compiled body reads it by.

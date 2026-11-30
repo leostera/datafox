@@ -429,11 +429,11 @@ impl<S: FactStore + ?Sized> Fixpoint<'_, S> {
             .relations
             .iter()
             .map(|&(_, number)| {
-                let staged = std::mem::take(&mut self.staged[number]).into_tuples();
+                let staged = &mut self.staged[number];
                 let relation = self.derived.relation_mut(number);
                 let start = relation.len();
                 relation.reserve(staged.len());
-                for (hash, tuple) in staged {
+                for (hash, tuple) in staged.drain() {
                     relation.push_new(hash, tuple);
                 }
                 (number, start..relation.len())
