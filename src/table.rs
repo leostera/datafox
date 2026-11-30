@@ -213,16 +213,32 @@ impl<'r> Iterator for Each<'r> {
 #[derive(Debug, Clone)]
 pub(crate) struct Chains {
     columns: Vec<usize>,
-    /// The newest row of each key.
+    /// Of a key of one number below `limit`, the newest row of each number, found by
+    /// indexing, or [`NONE`]: as long as the largest number seen.
+    direct: Vec<u32>,
+    /// What a key of one number is below to be found by indexing: 0 for a key of more.
+    limit: u32,
+    /// The newest row of each other key.
     newest: HashTable<u32>,
     /// Each row's previous row of the same key, or [`NONE`].
     previous: Vec<u32>,
 }
 
+/// The most numbers [`Chains`] index a key by: what indexing them takes, four bytes each.
+const MOST_INDEXED: u32 = 1 << 24;
+
 impl Chains {
-    fn new(columns: Vec<usize>, rows: &Rows) -> Self {
+    /// `rows` by `columns`: a key of one number below `limit` found by indexing.
+    fn new(columns: Vec<usize>, rows: &Rows, limit: u32) -> Self {
+        let limit = if columns.len() == 1 {
+            limit.min(MOST_INDEXED)
+        } else {
+            0
+        };
         let mut chains = Self {
             columns,
+            direct: Vec::new(),
+            limit,
             newest: HashTable::new(),
             previous: Vec::with_capacity(rows.len()),
         };
@@ -237,13 +253,28 @@ impl Chains {
     }
 
     /// Adds the row at `at` of `rows`, the newest.
+    #[inline]
     fn add(&mut self, rows: &Rows, at: u32) {
         let Self {
             columns,
+            direct,
+            limit,
             newest,
             previous,
         } = self;
         let row = rows.row(at as usize);
+        if let [column] = **columns
+            && row[column] < *limit
+        {
+            let number = row[column] as usize;
+            if number >= direct.len() {
+                let len = (number + 1).max(direct.len() * 2).min(*limit as usize);
+                direct.resize(len, NONE);
+            }
+            previous.push(direct[number]);
+            direct[number] = at;
+            return;
+        }
         let hash = hash_columns(row, columns);
         let same = |&other: &u32| {
             let other = rows.row(other as usize);
@@ -264,13 +295,18 @@ impl Chains {
     #[inline]
     pub(crate) fn walk<'c>(&'c self, rows: &Rows, key: &[u32], range: Range<usize>) -> Walk<'c> {
         let columns = &self.columns;
-        let next = self
-            .newest
-            .find(hash_row(key), |&at| {
-                has_key(rows.row(at as usize), columns, key)
-            })
-            .copied()
-            .unwrap_or(NONE);
+        let next = match *key {
+            [number] if number < self.limit => {
+                self.direct.get(number as usize).copied().unwrap_or(NONE)
+            }
+            _ => self
+                .newest
+                .find(hash_row(key), |&at| {
+                    has_key(rows.row(at as usize), columns, key)
+                })
+                .copied()
+                .unwrap_or(NONE),
+        };
         Walk {
             previous: &self.previous,
             next,
@@ -829,7 +865,9 @@ impl Table {
 
     /// The index of the chains by `columns`, built if there are none yet: what
     /// [`Table::chains`] reads.
-    pub(crate) fn chained(&mut self, columns: &[usize]) -> usize {
+    /// The position of its chains by `columns`, made if it has none: a key of one number
+    /// below `limit` found by indexing.
+    pub(crate) fn chained(&mut self, columns: &[usize], limit: u32) -> usize {
         if let Some(at) = self
             .chains
             .iter()
@@ -837,7 +875,8 @@ impl Table {
         {
             return at;
         }
-        self.chains.push(Chains::new(columns.to_vec(), &self.rows));
+        self.chains
+            .push(Chains::new(columns.to_vec(), &self.rows, limit));
         self.chains.len() - 1
     }
 
@@ -1331,18 +1370,25 @@ mod tests {
 
     #[test]
     fn chains_find_a_keys_rows_in_a_range_newest_first() {
-        let mut table = Table::new(2, None);
-        table.insert(&[1, 10]);
-        table.insert(&[2, 20]);
-        let chains = table.chained(&[0]);
-        table.insert(&[1, 11]);
-        table.insert(&[1, 12]);
-        let rows = table.rows();
-        let walk = |range| -> Vec<usize> { table.chains(chains).walk(rows, &[1], range).collect() };
-        assert_eq!(walk(0..4), [3, 2, 0]);
-        assert_eq!(walk(1..3), [2]);
-        assert_eq!(walk(3..4), [3]);
-        assert!(table.chains(chains).walk(rows, &[9], 0..4).next().is_none());
+        // Keys found by indexing, by hash past the limit, and by hash only.
+        for limit in [16, 2, 0] {
+            let mut table = Table::new(2, None);
+            table.insert(&[1, 10]);
+            table.insert(&[2, 20]);
+            let chains = table.chained(&[0], limit);
+            table.insert(&[1, 11]);
+            table.insert(&[1, 12]);
+            table.insert(&[2, 21]);
+            let rows = table.rows();
+            let walk = |key, range| -> Vec<usize> {
+                table.chains(chains).walk(rows, &[key], range).collect()
+            };
+            assert_eq!(walk(1, 0..5), [3, 2, 0], "limit {limit}");
+            assert_eq!(walk(1, 1..3), [2], "limit {limit}");
+            assert_eq!(walk(1, 3..4), [3], "limit {limit}");
+            assert_eq!(walk(2, 0..5), [4, 1], "limit {limit}");
+            assert!(walk(9, 0..5).is_empty(), "limit {limit}");
+        }
     }
 
     #[test]

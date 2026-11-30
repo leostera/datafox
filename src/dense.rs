@@ -985,6 +985,8 @@ struct Resolver<'r, 'e> {
     tables: &'r mut [Table],
     numbering: &'r mut Numbering,
     growing: &'r [bool],
+    /// What every integer that is its own number in the evaluation is below.
+    bound: u32,
 }
 
 impl Relations for Resolver<'_, '_> {
@@ -1014,7 +1016,7 @@ impl Relations for Resolver<'_, '_> {
     }
 
     fn chained(&mut self, number: usize, columns: &[usize]) -> usize {
-        self.tables[number].chained(columns)
+        self.tables[number].chained(columns, self.bound)
     }
 }
 
@@ -1315,6 +1317,7 @@ impl Evaluation<'_> {
             tables: &mut self.tables,
             numbering: &mut self.numbering,
             growing: &self.growing,
+            bound: self.bound,
         };
         let pipeline = Pipeline::new(plan, &sink_slots(&rule.made), &mut resolver);
         let sink = match &rule.made {
