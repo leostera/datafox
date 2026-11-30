@@ -1,0 +1,7 @@
+% Same generation: nodes as far from a common ancestor as each other.
+@import parent :- tsv{resource = "parent.facts", format = (int, int)}.
+
+sg(?X, ?Y) :- parent(?P, ?X), parent(?P, ?Y), ?X != ?Y.
+sg(?X, ?Y) :- parent(?A, ?X), sg(?A, ?B), parent(?B, ?Y).
+
+@export sg :- tsv{resource = "sg.csv"}.

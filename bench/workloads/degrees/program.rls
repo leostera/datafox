@@ -1,0 +1,8 @@
+% Each node's out-degree, and the largest: aggregates.
+@import edge :- tsv{resource = "edge.facts", format = (int, int)}.
+
+outdeg(?X, #count(?Y)) :- edge(?X, ?Y).
+maxout(#max(?N)) :- outdeg(?X, ?N).
+
+@export outdeg :- tsv{resource = "outdeg.csv"}.
+@export maxout :- tsv{resource = "maxout.csv"}.

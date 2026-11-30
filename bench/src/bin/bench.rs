@@ -75,6 +75,8 @@ enum Engine {
     Ascent,
     Crepe,
     Datafrog,
+    /// Nemo's `nmo`, from `$NMO` or the `PATH`: reads the program when it runs.
+    Nemo,
 }
 
 const ENGINES: &[Engine] = &[
@@ -84,6 +86,7 @@ const ENGINES: &[Engine] = &[
     Engine::Ascent,
     Engine::Crepe,
     Engine::Datafrog,
+    Engine::Nemo,
 ];
 
 impl Engine {
@@ -95,6 +98,7 @@ impl Engine {
             Self::Ascent => "ascent",
             Self::Crepe => "crepe",
             Self::Datafrog => "datafrog",
+            Self::Nemo => "nemo",
         }
     }
 
@@ -124,7 +128,7 @@ impl Engine {
             Self::Ascent => "run-ascent",
             Self::Crepe => "run-crepe",
             Self::Datafrog => "run-datafrog",
-            Self::Souffle | Self::SouffleCompiled => return None,
+            Self::Souffle | Self::SouffleCompiled | Self::Nemo => return None,
         };
         let me = std::env::current_exe().expect("the harness knows where it is");
         Some(me.with_file_name(name))
@@ -290,6 +294,16 @@ fn command(
     match engine {
         Engine::Souffle => soufflé(None),
         Engine::SouffleCompiled => soufflé(prepared.verify.as_deref()),
+        Engine::Nemo => {
+            let mut command = Command::new(nemo_binary());
+            command.arg("-I").arg(facts);
+            match out {
+                Some(out) => command.arg("-D").arg(out).arg("-o"),
+                None => command.arg("-e").arg("none"),
+            };
+            command.arg(source_path(program, "rls"));
+            command
+        }
         _ => {
             let mut command = Command::new(engine.runner().expect("a runner"));
             command
@@ -309,10 +323,27 @@ fn command(
     }
 }
 
-/// The output sizes and phases an engine's run printed: a runner's [`Report`], or
-/// Soufflé's `.printsize` lines.
+fn nemo_binary() -> PathBuf {
+    std::env::var_os("NMO").map_or_else(|| PathBuf::from("nmo"), PathBuf::from)
+}
+
+/// The output sizes and phases an engine's run printed: a runner's [`Report`], Soufflé's
+/// `.printsize` lines, or Nemo's summary (its phases, but not each output's size).
 fn parse_output(engine: Engine, stdout: &str) -> Option<Report> {
     match engine {
+        Engine::Nemo => {
+            let phase = |name: &str| {
+                stdout.lines().find_map(|line| {
+                    let rest = line.trim().strip_prefix(name)?.trim();
+                    rest.strip_suffix("ms")?.trim().parse::<f64>().ok()
+                })
+            };
+            Some(Report {
+                load_ms: phase("Data import:")?,
+                eval_ms: phase("Reasoning:")?,
+                ..Report::default()
+            })
+        }
         Engine::Souffle | Engine::SouffleCompiled => {
             let mut report = Report::default();
             for line in stdout.lines() {
@@ -629,9 +660,9 @@ fn run(options: Options) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether an engine wrote its answers.
+/// Whether an engine wrote its answers: if it did, how many rows each output has.
 enum Answers {
-    Written,
+    Written(BTreeMap<String, u64>),
     Failed(String),
 }
 
@@ -655,7 +686,14 @@ fn answers(
     fs::create_dir_all(out)?;
     let measured = measure(command(engine, ready, program, facts, Some(out)), timeout)?;
     Ok(match measured.exit {
-        Exit::Success => Answers::Written,
+        Exit::Success => {
+            let mut sizes = BTreeMap::new();
+            for output in program.outputs {
+                let rows = tuples(&out.join(format!("{}.csv", output.name)))?.len();
+                sizes.insert(output.name.to_owned(), rows as u64);
+            }
+            Answers::Written(sizes)
+        }
         Exit::TimedOut => Answers::Failed("timed out".into()),
         Exit::Failed(message) => Answers::Failed(message),
     })
@@ -717,11 +755,14 @@ fn measure_point(
     let engine_dir = point_dir.join(engine.name());
     if engine == ORACLE {
         point.verification = Verification::Oracle;
-        if let Answers::Failed(message) = oracle {
-            point.status = Status::Failed {
-                message: message.clone(),
-            };
-            return Ok(point);
+        match oracle {
+            Answers::Failed(message) => {
+                point.status = Status::Failed {
+                    message: message.clone(),
+                };
+                return Ok(point);
+            }
+            Answers::Written(sizes) => point.sizes = sizes.clone(),
         }
     } else {
         match answers(
@@ -741,9 +782,10 @@ fn measure_point(
                 point.status = Status::Failed { message };
                 return Ok(point);
             }
-            Answers::Written => {
+            Answers::Written(sizes) => {
+                point.sizes = sizes;
                 point.verification = match oracle {
-                    Answers::Written => {
+                    Answers::Written(_) => {
                         compare(program, &point_dir.join(ORACLE.name()), &engine_dir)?
                     }
                     Answers::Failed(why) => Verification::NotChecked {
@@ -782,7 +824,9 @@ fn measure_point(
                 run.load_ms = Some(report.load_ms);
                 run.eval_ms = Some(report.eval_ms);
             }
-            point.sizes = report.sizes;
+            if !report.sizes.is_empty() {
+                point.sizes = report.sizes;
+            }
         }
         point.runs.push(run);
     }
@@ -955,6 +999,7 @@ fn engine_versions(engines: &[Engine]) -> BTreeMap<String, String> {
             Engine::Ascent => locked("ascent"),
             Engine::Crepe => locked("crepe"),
             Engine::Datafrog => locked("datafrog"),
+            Engine::Nemo => command_line(&nemo_binary().to_string_lossy(), &["--version"]),
         };
         versions.insert(
             engine.name().to_owned(),

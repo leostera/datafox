@@ -1,0 +1,14 @@
+% Joins over symbols, shaped like a code analysis: unused definitions, test names, and
+% uses across files.
+@import defined :- tsv{resource = "defined.facts", format = (string, string)}.
+@import uses :- tsv{resource = "uses.facts", format = (string, string)}.
+@import name :- tsv{resource = "name.facts", format = (string, string)}.
+
+used(?S) :- uses(?F, ?S).
+unused(?S, ?F) :- defined(?S, ?F), ~used(?S).
+testName(?S) :- name(?S, ?T), STRSTARTS(?T, "test_").
+crossFile(?S, ?F, ?G) :- uses(?G, ?S), defined(?S, ?F), ?F != ?G.
+
+@export unused :- tsv{resource = "unused.csv"}.
+@export testName :- tsv{resource = "testName.csv"}.
+@export crossFile :- tsv{resource = "crossFile.csv"}.

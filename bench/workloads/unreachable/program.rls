@@ -1,0 +1,11 @@
+% Reachability, then the nodes it doesn't reach: stratified negation.
+@import node :- tsv{resource = "node.facts", format = (int)}.
+@import edge :- tsv{resource = "edge.facts", format = (int, int)}.
+@import source :- tsv{resource = "source.facts", format = (int)}.
+
+reach(?X) :- source(?X).
+reach(?Y) :- reach(?X), edge(?X, ?Y).
+unreachable(?X) :- node(?X), ~reach(?X).
+
+@export reach :- tsv{resource = "reach.csv"}.
+@export unreachable :- tsv{resource = "unreachable.csv"}.

@@ -1,0 +1,7 @@
+% Transitive closure: every path in a graph.
+@import edge :- tsv{resource = "edge.facts", format = (int, int)}.
+
+path(?X, ?Y) :- edge(?X, ?Y).
+path(?X, ?Z) :- path(?X, ?Y), edge(?Y, ?Z).
+
+@export path :- tsv{resource = "path.csv"}.

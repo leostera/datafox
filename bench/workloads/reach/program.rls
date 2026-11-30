@@ -1,0 +1,8 @@
+% The nodes reachable from a source.
+@import edge :- tsv{resource = "edge.facts", format = (int, int)}.
+@import source :- tsv{resource = "source.facts", format = (int)}.
+
+reach(?X) :- source(?X).
+reach(?Y) :- reach(?X), edge(?X, ?Y).
+
+@export reach :- tsv{resource = "reach.csv"}.
