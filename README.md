@@ -144,6 +144,41 @@ Implement `PreparedQueryStorage` to persist prepared plans in another backend. T
 storage key includes the prepared-query format version and the source query, while
 the prepared query remains pure serializable data.
 
+An environment with prepared query storage also keeps what it compiled: each program
+`evaluate_in` evaluates, and each query `eval` answers, is compiled once, however many
+stores it's evaluated over. Keep one environment for as long as its programs and
+queries are.
+
+When only some variables matter, `eval_distinct` answers with each distinct binding of
+them, and is faster: only their values are copied, and a clause whose bindings neither
+they nor a later clause read stops at its first match.
+
+```rust
+let query = parse_query("defined(Symbol, File), calls(Symbol, _)")?;
+for values in datafox.eval_distinct(&query, &["File"])? {
+    println!("{:?}", values[0]);
+}
+```
+
+## How evaluation runs
+
+Over a `FactStore`, a query's or a rule's body is compiled to steps over numbered
+slots and run depth first: a solution binds references into one frame, so finding one
+allocates nothing, and an answer or a new tuple copies only what it keeps. Each
+evaluation orders a body by the store it reads:
+
+- a builtin or a negated atom runs as soon as its variables are bound;
+- a body starts from the atom the store estimates smallest, then goes on with atoms
+  that join what's bound, the most bound first, then the smallest;
+- `(Above + 1) = Line`, where `Line` is first bound by the next atom, becomes a column
+  that atom is looked up by;
+- in a rule, or in `eval_distinct`, an atom whose bindings nothing after it reads
+  stops at its first match.
+
+Rules are evaluated semi-naively by strata. Derived relations are append-only: a round's
+new tuples are a range of them, and they're indexed by the columns a body knows when it
+reads them.
+
 Add a prelude when the evaluator should see ambient facts, custom relations, or custom expression operators:
 
 ```rust

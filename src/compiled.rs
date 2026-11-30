@@ -13,12 +13,12 @@ use std::sync::{Arc, Mutex};
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use crate::body::{Body, Keep, Reader, Source, run};
+use crate::body::{Body, Keep, Plan, Reader, Source, run};
 use crate::program::{Derived, Heads, body_query};
-use crate::relation::{Distinct, hash_values};
+use crate::relation::{Distinct, Relation, hash_values};
 use crate::{
-    DatafoxEnvironment, FactStore, FactTuple, HeadTerm, Prelude, Program, Query, Result, Term,
-    Value,
+    DatafoxEnvironment, FactStore, FactTuple, HeadTerm, Prelude, Program, Query, Result, Rule,
+    Term, Value,
 };
 
 /// A program, compiled.
@@ -192,21 +192,21 @@ impl CompiledProgram {
             for (number, tuple) in &stratum.facts {
                 derived.relation_mut(*number).insert(tuple.clone());
             }
-            let mut round = Round {
+            let mut fixpoint = Fixpoint {
                 program,
                 prelude: &self.prelude,
                 store,
                 derived: &mut derived,
                 staged: &mut staged,
             };
-            round.evaluate(stratum)?;
+            fixpoint.evaluate(stratum)?;
         }
         Ok(derived)
     }
 }
 
-/// One stratum's evaluation.
-struct Round<'r, S: FactStore + ?Sized> {
+/// A stratum evaluated to its fixpoint.
+struct Fixpoint<'r, S: FactStore + ?Sized> {
     program: &'r Program,
     prelude: &'r Prelude,
     store: &'r S,
@@ -214,7 +214,7 @@ struct Round<'r, S: FactStore + ?Sized> {
     staged: &'r mut [Distinct],
 }
 
-impl<S: FactStore + ?Sized> Round<'_, S> {
+impl<S: FactStore + ?Sized> Fixpoint<'_, S> {
     fn evaluate(&mut self, stratum: &Stratum) -> Result<()> {
         for rule in &stratum.rules {
             self.solve(rule, None)?;
@@ -240,23 +240,7 @@ impl<S: FactStore + ?Sized> Round<'_, S> {
     /// Stages the head tuples `rule`'s body gives, with the atom at `delta` reading only
     /// that range of its relation's tuples.
     fn solve(&mut self, rule: &CompiledRule, delta: Option<(usize, Range<usize>)>) -> Result<()> {
-        let plan = {
-            let (store, derived, prelude) = (self.store, &*self.derived, self.prelude);
-            let delta_rows = delta.as_ref().map_or(0, |(_, range)| range.len());
-            let mut estimate =
-                |predicate: &str, source: &Source, delta: bool, pattern: &[Option<Value>]| {
-                    match source {
-                        Source::Derived(_) if delta => delta_rows,
-                        Source::Derived(number) => derived.relation(*number).len(),
-                        Source::Store => {
-                            store.estimate(predicate, pattern).rows
-                                + prelude.facts().estimate(predicate, pattern).rows
-                        }
-                    }
-                };
-            rule.body
-                .plan(delta.as_ref().map(|(at, _)| *at), prelude, &mut estimate)?
-        };
+        let plan = self.plan(rule, delta.as_ref())?;
         for (number, columns) in plan.indexes() {
             self.derived.relation_mut(number).prepare(columns);
         }
@@ -267,45 +251,36 @@ impl<S: FactStore + ?Sized> Round<'_, S> {
             derived: Some(derived.relations()),
             delta: delta.map_or(0..0, |(_, range)| range),
         };
-        let relation = derived.relation(rule.head);
-        let staged = &mut self.staged[rule.head];
+        let head = Head {
+            relation: derived.relation(rule.head),
+            staged: &mut self.staged[rule.head],
+        };
         match &rule.projection {
-            Some(projection) => {
-                let mut values: Vec<&Value> = Vec::with_capacity(projection.len());
-                run(&plan, &reader, &mut |frame| {
-                    values.clear();
-                    values.extend(projection.iter().map(|term| match term {
-                        Projected::Slot(slot) => frame[*slot],
-                        Projected::Const(value) => value,
-                    }));
-                    let hash = hash_values(values.iter().copied());
-                    if !relation.contains(hash, &values) {
-                        staged.insert(hash, &values);
-                    }
-                    Ok(())
-                })
-            }
-            None => {
-                let rule_ast = &self.program.rules[rule.rule];
-                let mut heads = Heads::new(rule_ast);
-                let body = &rule.body;
-                run(&plan, &reader, &mut |frame| {
-                    heads.add(&|variable| {
-                        let slot = body.slot(variable).expect("a safe rule binds its head");
-                        frame[slot].clone()
-                    });
-                    Ok(())
-                })?;
-                for tuple in heads.finish()? {
-                    let values: Vec<&Value> = tuple.iter().collect();
-                    let hash = hash_values(values.iter().copied());
-                    if !relation.contains(hash, &values) {
-                        staged.insert(hash, &values);
-                    }
-                }
-                Ok(())
-            }
+            Some(projection) => head.project(&plan, &reader, projection),
+            None => head.aggregate(&plan, &reader, &self.program.rules[rule.rule], &rule.body),
         }
+    }
+
+    /// `rule`'s plan for this round, ordered by what the store and the relations hold.
+    fn plan(
+        &self,
+        rule: &CompiledRule,
+        delta: Option<&(usize, Range<usize>)>,
+    ) -> Result<Arc<Plan>> {
+        let (store, derived, prelude) = (self.store, &*self.derived, self.prelude);
+        let delta_rows = delta.map_or(0, |(_, range)| range.len());
+        let mut estimate =
+            |predicate: &str, source: &Source, delta: bool, pattern: &[Option<Value>]| match source
+            {
+                Source::Derived(_) if delta => delta_rows,
+                Source::Derived(number) => derived.relation(*number).len(),
+                Source::Store => {
+                    store.estimate(predicate, pattern).rows
+                        + prelude.facts().estimate(predicate, pattern).rows
+                }
+            };
+        rule.body
+            .plan(delta.map(|(at, _)| *at), prelude, &mut estimate)
     }
 
     /// Adds what was staged to each relation of `stratum`: returns the tuples each was
@@ -324,6 +299,64 @@ impl<S: FactStore + ?Sized> Round<'_, S> {
                 (number, start..relation.len())
             })
             .collect()
+    }
+}
+
+/// A rule's head relation, as a round finds its tuples: those it doesn't have are staged.
+struct Head<'h> {
+    relation: &'h Relation,
+    staged: &'h mut Distinct,
+}
+
+impl Head<'_> {
+    /// Stages a tuple of `projection` from each solution of `plan`.
+    fn project<'a, S: FactStore + ?Sized>(
+        mut self,
+        plan: &'a Plan,
+        reader: &Reader<'a, S>,
+        projection: &'a [Projected],
+    ) -> Result<()> {
+        let mut values: Vec<&Value> = Vec::with_capacity(projection.len());
+        run(plan, reader, &mut |frame| {
+            values.clear();
+            values.extend(projection.iter().map(|term| match term {
+                Projected::Slot(slot) => frame[*slot],
+                Projected::Const(value) => value,
+            }));
+            self.stage(&values);
+            Ok(())
+        })
+    }
+
+    /// Stages the tuples `rule`'s aggregating head gives `plan`'s solutions.
+    fn aggregate<S: FactStore + ?Sized>(
+        mut self,
+        plan: &Plan,
+        reader: &Reader<'_, S>,
+        rule: &Rule,
+        body: &Body,
+    ) -> Result<()> {
+        let mut heads = Heads::new(rule);
+        run(plan, reader, &mut |frame| {
+            heads.add(&|variable| {
+                let slot = body.slot(variable).expect("a safe rule binds its head");
+                frame[slot].clone()
+            });
+            Ok(())
+        })?;
+        for tuple in heads.finish()? {
+            let values: Vec<&Value> = tuple.iter().collect();
+            self.stage(&values);
+        }
+        Ok(())
+    }
+
+    /// Stages `values`, unless the relation has them.
+    fn stage(&mut self, values: &[&Value]) {
+        let hash = hash_values(values.iter().copied());
+        if !self.relation.contains(hash, values) {
+            self.staged.insert(hash, values);
+        }
     }
 }
 
