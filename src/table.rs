@@ -490,7 +490,7 @@ impl Bits {
 
     /// The bit of `row`, if it has one.
     #[inline]
-    fn bit(&self, row: &[u32]) -> Option<usize> {
+    pub(crate) fn bit(&self, row: &[u32]) -> Option<usize> {
         let bound = self.bound;
         match *row {
             [] => Some(0),
@@ -501,11 +501,18 @@ impl Bits {
     }
 
     /// Sets `row`'s bit: whether it wasn't set. `None` if `row` has no bit.
+    ///
+    /// Most rows a round finds are rows it has: a bit is read before it's set, so cores
+    /// that find those only read the words other cores set.
     #[inline]
     fn insert(&self, row: &[u32]) -> Option<bool> {
         let bit = self.bit(row)?;
         let mask = 1 << (bit % 64);
-        Some(self.words[bit / 64].fetch_or(mask, Ordering::Relaxed) & mask == 0)
+        let word = &self.words[bit / 64];
+        if word.load(Ordering::Relaxed) & mask != 0 {
+            return Some(false);
+        }
+        Some(word.fetch_or(mask, Ordering::Relaxed) & mask == 0)
     }
 }
 
@@ -793,6 +800,11 @@ impl Staged {
             // Every row the table has fits its bits: this one isn't among them.
             self.overflowed = true;
         }
+        self.stage_hashed(table, row)
+    }
+
+    /// Stages `row`, which `table`'s bits don't fit if it has any, unless either has it.
+    fn stage_hashed(&mut self, table: &Table, row: &[u32]) -> bool {
         let hash = hash_row(row);
         if table.bits.is_none() && table.hashed.contains(&table.rows, hash, row) {
             return false;
@@ -804,6 +816,30 @@ impl Staged {
         self.hashed
             .insert_new(&self.rows, hash, self.rows.len() - 1);
         true
+    }
+
+    /// Stages what `other` staged for `table` in the same round, after what it has: a row
+    /// both staged, once.
+    ///
+    /// A row `table`'s bits fit was staged by one of them only: whichever set its bit
+    /// first.
+    pub(crate) fn absorb(&mut self, table: &Table, other: Self) {
+        if self.rows.is_empty() {
+            let overflowed = self.overflowed;
+            *self = other;
+            self.overflowed |= overflowed;
+            return;
+        }
+        self.overflowed |= other.overflowed;
+        self.rows.reserve(other.rows.len());
+        for row in other.rows.each(0..other.rows.len()) {
+            match &table.bits {
+                Some(bits) if bits.bit(row).is_some() => self.rows.push(row),
+                _ => {
+                    self.stage_hashed(table, row);
+                }
+            }
+        }
     }
 
     /// Adds each row it has to `table`, which has none of them, in the order staged, and

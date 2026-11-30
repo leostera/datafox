@@ -12,6 +12,7 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::body::{self, Source};
@@ -183,6 +184,35 @@ impl StoreRelations<'_> {
             .push((arity, position));
         position
     }
+}
+
+/// The fewest rows a run reads first, or rows the last round added that it reads, for it
+/// to run on more than one core: fewer, and one core finds their solutions sooner than
+/// cores could share them out.
+const PARALLEL_ROWS: usize = 4096;
+
+/// The fewest rows a core reads at once, of a run that more than one shares.
+const BLOCK_ROWS: usize = 8;
+
+/// The blocks of `first`, the rows a run reads first, that cores read at once, several for
+/// each core: `None` if neither those nor the `delta` rows the last round added that the
+/// run reads are enough for more than one core to find the solutions sooner.
+///
+/// A run may read few rows first, of a relation smaller than the last round's rows, and
+/// find many solutions for each: blocks are small enough that every core gets some.
+fn blocks(first: Range<usize>, delta: usize) -> Option<Vec<Range<usize>>> {
+    let cores = rayon::current_num_threads();
+    if cores < 2 || first.len().max(delta) < PARALLEL_ROWS || first.len() < 2 * BLOCK_ROWS {
+        return None;
+    }
+    let count = (cores * 8).min(first.len() / BLOCK_ROWS);
+    let size = first.len().div_ceil(count);
+    Some(
+        (first.start..first.end)
+            .step_by(size)
+            .map(|start| start..(start + size).min(first.end))
+            .collect(),
+    )
 }
 
 /// A number of a head's row: at a position of a solution's row, or a constant's.
@@ -573,15 +603,46 @@ impl Evaluation<'_> {
         let staged = &mut self.staged[rule.head];
         match sink {
             Sink::Project(head) => {
-                let mut row = Vec::with_capacity(head.len());
-                pipeline.run(&context, &mut |batch| {
+                let project = |batch: &Batch, staged: &mut Staged, row: &mut Vec<u32>| {
                     for solution in batch.rows() {
                         row.clear();
                         row.extend(head.iter().map(|number| number.of(solution)));
-                        staged.stage(table, &row);
+                        staged.stage(table, row);
                     }
-                    Ok(())
-                })
+                };
+                let mut row = Vec::with_capacity(head.len());
+                let delta = context.delta.len();
+                let parts = pipeline.first_scan(&context);
+                let Some(blocks) = parts.and_then(|first| blocks(first, delta)) else {
+                    return pipeline.run(&context, &mut |batch| {
+                        project(batch, staged, &mut row);
+                        Ok(())
+                    });
+                };
+                // Each core stages what the blocks it reads, one after another, find; then
+                // what each core staged is staged in the order of their blocks.
+                let found = blocks
+                    .into_par_iter()
+                    .fold(
+                        || {
+                            let found = Staged::new(head.len());
+                            Ok((found, pipeline.batches(), Vec::with_capacity(head.len())))
+                        },
+                        |state: Result<_>, block| {
+                            let (mut found, mut batches, mut row) = state?;
+                            pipeline.run_part(&context, block, &mut batches, &mut |batch| {
+                                project(batch, &mut found, &mut row);
+                                Ok(())
+                            })?;
+                            Ok((found, batches, row))
+                        },
+                    )
+                    .map(|state| state.map(|(found, _, _)| found))
+                    .collect::<Result<Vec<_>>>()?;
+                for found in found {
+                    staged.absorb(table, found);
+                }
+                Ok(())
             }
             Sink::Aggregate(aggregating) => {
                 let predicate = &compiled.predicates[rule.head];
@@ -621,5 +682,76 @@ impl Evaluation<'_> {
             )),
         };
         (pipeline, sink)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use crate::{
+        FactEstimate, FactScan, FactStore, FactTuple, InMemoryStorage, Value, evaluate,
+        parse_program,
+    };
+
+    /// A store that doesn't number its facts: an evaluation over it reads values.
+    struct Values(InMemoryStorage);
+
+    impl FactStore for Values {
+        type Scan<'store, 'pattern>
+            = FactScan<'store, 'pattern>
+        where
+            Self: 'store;
+
+        fn scan<'store, 'pattern>(
+            &'store self,
+            predicate: &str,
+            pattern: &'pattern [Option<Value>],
+        ) -> Self::Scan<'store, 'pattern> {
+            self.0.scan(predicate, pattern)
+        }
+
+        fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate {
+            self.0.estimate(predicate, pattern)
+        }
+    }
+
+    #[test]
+    fn rounds_read_on_every_core_derive_what_one_core_does() {
+        let nodes = 60_000_i64;
+        let name = |node: i64| Value::string(format!("n{node}"));
+        let mut edges: Vec<FactTuple> = Vec::new();
+        let mut named: Vec<FactTuple> = Vec::new();
+        for node in 0..nodes {
+            for next in [(node * 7 + 1) % nodes, (node * 13 + 5) % nodes] {
+                edges.push(vec![Value::integer(node), Value::integer(next)]);
+                named.push(vec![name(node), name(next)]);
+            }
+        }
+        let storage = InMemoryStorage::from_facts([
+            ("edge".to_owned(), edges),
+            ("named".to_owned(), named),
+            ("source".to_owned(), vec![vec![Value::integer(0)]]),
+        ]);
+        let program = parse_program(
+            "reach(X) :- source(X).\n\
+             reach(Y) :- reach(X), edge(X, Y).\n\
+             two(X, Z) :- named(X, Y), named(Y, Z), X != Z.\n\
+             back(X, Y) :- edge(X, Y), reach(Y), Y < X.",
+        )
+        .unwrap();
+        let numbered = evaluate(&program, &storage, None).unwrap();
+        let values = evaluate(&program, &Values(storage), None).unwrap();
+        for predicate in ["reach", "two", "back"] {
+            let tuples = numbered.tuples(predicate);
+            let distinct: BTreeSet<&FactTuple> = tuples.iter().collect();
+            assert_eq!(distinct.len(), tuples.len(), "{predicate}: each tuple once");
+            let expected: BTreeSet<&FactTuple> = values.tuples(predicate).iter().collect();
+            assert_eq!(distinct, expected, "{predicate}");
+        }
+        assert!(
+            numbered.len("reach") > 10_000,
+            "rounds large enough to split"
+        );
     }
 }

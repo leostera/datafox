@@ -15,7 +15,7 @@ use std::sync::Arc;
 use crate::body::{self, Arg, Plan, Step};
 use crate::numbers::Numbering;
 use crate::prelude::Known;
-use crate::table::{Each, Grouped, Stored, Table};
+use crate::table::{Each, Grouped, Rows, Stored, Table};
 use crate::{BinaryOperator, BinaryRelation, Error, OperatorOutcome, Result, Value};
 
 /// How many numbers a batch holds: its rows fit the nearest cache.
@@ -106,6 +106,10 @@ impl Batch {
         self.len = 0;
     }
 }
+
+/// A batch for each operation of a pipeline, empty between runs: reused by the runs of one
+/// core.
+pub(crate) struct Batches(Vec<Batch>);
 
 /// Hands a full batch on: to the next operation, or to the sink.
 type Flush<'f> = dyn FnMut(&Batch) -> Result<()> + 'f;
@@ -282,6 +286,31 @@ impl Read {
         Ok(())
     }
 
+    /// The rows it reads, if it reads them in order, whatever the key: a relation's, or a
+    /// range of a growing one's.
+    fn scan<'a>(&self, context: &Context<'a>) -> Option<(&'a Rows, Range<usize>)> {
+        match self {
+            Self::Store(at) => {
+                let rows = context.store[*at].rows();
+                Some((rows, 0..rows.len()))
+            }
+            Self::Complete(number) => {
+                let rows = context.tables[*number].rows();
+                Some((rows, 0..rows.len()))
+            }
+            Self::Growing { number, delta } => {
+                let table = &context.tables[*number];
+                let range = if *delta {
+                    context.delta.clone()
+                } else {
+                    0..table.len()
+                };
+                Some((table.rows(), range))
+            }
+            Self::Nothing | Self::Grouped(_) | Self::Chained { .. } => None,
+        }
+    }
+
     /// Whether a row has `key`.
     fn any(&self, key: &[u32], context: &Context<'_>) -> Result<bool> {
         let mut found = false;
@@ -337,6 +366,39 @@ impl Join {
                 }
                 Ok(self.exists)
             })?;
+        }
+        if out.len() > 0 {
+            flush(out)?;
+            out.clear();
+        }
+        Ok(())
+    }
+
+    /// The rows of `rows` in `range` that agree with it, as the first operation, which
+    /// reads one row of no slots: a part of what it reads, for one core.
+    fn scan(
+        &self,
+        rows: &Rows,
+        range: Range<usize>,
+        out: &mut Batch,
+        flush: &mut Flush<'_>,
+    ) -> Result<()> {
+        for read in rows.each(range) {
+            if !self
+                .same
+                .iter()
+                .all(|&(at, earlier)| read[at] == read[earlier])
+            {
+                continue;
+            }
+            out.push(&[], &[], read, &self.take);
+            if out.is_full() {
+                flush(out)?;
+                out.clear();
+            }
+            if self.exists {
+                break;
+            }
         }
         if out.len() > 0 {
             flush(out)?;
@@ -802,6 +864,50 @@ impl Pipeline {
     pub(crate) fn run(&self, context: &Context<'_>, sink: &mut Flush<'_>) -> Result<()> {
         let mut batches: Vec<Batch> = self.widths.iter().map(|&width| Batch::new(width)).collect();
         push(&self.ops, &mut batches, context, sink, &Batch::unit())
+    }
+
+    /// The rows its first operation reads, if it reads them in order whatever it's
+    /// handed: then cores can read parts of them at once ([`Pipeline::run_part`]).
+    pub(crate) fn first_scan(&self, context: &Context<'_>) -> Option<Range<usize>> {
+        match self.ops.first()? {
+            Op::Join(join) if join.key.is_empty() && !join.exists => {
+                join.read.scan(context).map(|(_, range)| range)
+            }
+            _ => None,
+        }
+    }
+
+    /// A batch for each of its operations: what [`Pipeline::run_part`] writes into.
+    pub(crate) fn batches(&self) -> Batches {
+        Batches(self.widths.iter().map(|&width| Batch::new(width)).collect())
+    }
+
+    /// Runs the pipeline over the rows in `part` of those its first operation reads, part
+    /// of [`Pipeline::first_scan`]'s, writing into `batches`, the pipeline's, and handing
+    /// `sink` each batch of their solutions.
+    ///
+    /// # Errors
+    /// If a builtin reads `_`, or `sink` fails.
+    pub(crate) fn run_part(
+        &self,
+        context: &Context<'_>,
+        part: Range<usize>,
+        batches: &mut Batches,
+        sink: &mut Flush<'_>,
+    ) -> Result<()> {
+        let Some((Op::Join(first), ops)) = self.ops.split_first() else {
+            unreachable!("a pipeline that reads in parts starts with a join");
+        };
+        let (rows, _) = first
+            .read
+            .scan(context)
+            .expect("a pipeline that reads in parts reads its first relation in order");
+        let (out, batches) = batches
+            .0
+            .split_first_mut()
+            .expect("a batch for each operation");
+        let mut flush = |full: &Batch| push(ops, batches, context, sink, full);
+        first.scan(rows, part, out, &mut flush)
     }
 }
 
