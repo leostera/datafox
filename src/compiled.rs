@@ -364,14 +364,11 @@ impl Head<'_> {
 /// from, and the prelude it was compiled with.
 type ByHash<K, V> = FxHashMap<u64, Vec<(K, Prelude, Arc<V>)>>;
 
-/// A query, and the variables its answers read (every one, if `None`).
-type QueryKey = (Query, Option<Vec<String>>);
-
 /// The programs and queries an environment compiled.
 #[derive(Default)]
 pub(crate) struct Compiled {
     programs: Mutex<ByHash<Program, CompiledProgram>>,
-    queries: Mutex<ByHash<QueryKey, Body>>,
+    queries: Mutex<ByHash<Query, Body>>,
 }
 
 /// What `compiled` has with `prelude` of the key that hashes to `hash` and `is` says it
@@ -427,8 +424,7 @@ impl Compiled {
         )
     }
 
-    /// `query`'s body, its answers reading `variables` (every one, if `None`), compiled in
-    /// `environment`, compiling it if it wasn't yet.
+    /// `query`'s body, compiled in `environment`, compiling it if it wasn't yet.
     ///
     /// # Errors
     /// If it can't be planned.
@@ -436,51 +432,27 @@ impl Compiled {
         &self,
         environment: &DatafoxEnvironment,
         query: &Query,
-        variables: Option<&[&str]>,
     ) -> Result<Arc<Body>> {
-        let is = |(known, read): &QueryKey| {
-            let same_variables = match (read, variables) {
-                (None, None) => true,
-                (Some(read), Some(variables)) => read.iter().eq(variables.iter()),
-                _ => false,
-            };
-            same_variables && known == query
-        };
-        let key = || {
-            let read = variables.map(|read| read.iter().map(|&name| name.to_owned()).collect());
-            (query.clone(), read)
-        };
         cached(
             &self.queries,
-            FxBuildHasher.hash_one((query, variables)),
-            is,
-            key,
+            FxBuildHasher.hash_one(query),
+            |known| known == query,
+            || query.clone(),
             environment.prelude(),
-            || compile_query(environment, query, variables),
+            || compile_query(environment, query),
         )
     }
 }
 
-/// `query`'s body, every atom reading the store, its answers reading `variables` (every
-/// one, if `None`).
+/// `query`'s body, every atom reading the store, every solution an answer.
 ///
 /// # Errors
 /// If it can't be planned.
-pub(crate) fn compile_query(
-    environment: &DatafoxEnvironment,
-    query: &Query,
-    variables: Option<&[&str]>,
-) -> Result<Body> {
+pub(crate) fn compile_query(environment: &DatafoxEnvironment, query: &Query) -> Result<Body> {
     let prepared = environment.prepare(query)?;
-    let body = Body::lower(&prepared.bind(environment.prelude())?, &|_| Source::Store);
-    let Some(variables) = variables else {
-        return Ok(body);
-    };
-    let slots = variables
-        .iter()
-        .filter_map(|name| body.slot(name))
-        .collect();
-    Ok(body.keeping(Keep::Slots(slots)))
+    Ok(Body::lower(&prepared.bind(environment.prelude())?, &|_| {
+        Source::Store
+    }))
 }
 
 #[cfg(test)]
@@ -570,29 +542,18 @@ mod tests {
     }
 
     #[test]
-    fn distinct_answers_read_only_their_variables() -> Result<()> {
-        let b = (1..=3)
-            .flat_map(|x| (0..10).map(move |y| ints(&[x, y])))
-            .collect();
-        let store = Counting::new([("a", vec![ints(&[1]), ints(&[2]), ints(&[3])]), ("b", b)]);
-        let environment = DatafoxEnvironment::builder()
-            .with_planning_cache(crate::PlanningCache::unbounded())
-            .build();
-        let client = DatafoxClient::new(DatafoxConfig::new(&store).with_environment(environment))?;
-        let query = crate::parse_query("a(X), b(X, Y)")?;
-        let found = client.eval_distinct(&query, &["X", "Z"])?;
-        let expected: Vec<Vec<Option<Value>>> = (1..=3)
-            .map(|x| vec![Some(Value::integer(x)), None])
-            .collect();
-        assert_eq!(found, expected, "each `X` once, and `Z` isn't the query's");
-        assert_eq!(store.read(), 3 + 3, "one `b` for each `X`: `Y` isn't read");
-        let pairs = client.eval_distinct(&query, &["Y", "X"])?;
+    fn a_query_answers_every_solution_even_those_that_bind_the_same() -> Result<()> {
+        let store = InMemoryStorage::from_facts([
+            ("node".to_owned(), vec![ints(&[1])]),
+            ("edge".to_owned(), vec![ints(&[1, 2]), ints(&[1, 3])]),
+        ]);
+        let query = crate::parse_query("node(X), edge(X, _)")?;
+        let answers = DatafoxClient::new(DatafoxConfig::new(&store))?.eval(&query)?;
         assert_eq!(
-            pairs.len(),
-            30,
-            "a body is compiled for what its answers read"
+            answers.count(),
+            2,
+            "one for each edge, as `eval` always answered"
         );
-        assert_eq!(pairs[0].len(), 2);
         Ok(())
     }
 

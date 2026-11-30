@@ -268,29 +268,6 @@ impl Distinct {
         true
     }
 
-    /// Adds the tuple of the values at `slots` of `frame`, unless it's in already: returns
-    /// whether it's new. Only a new tuple is copied.
-    pub(crate) fn insert_projected(&mut self, frame: &[&Value], slots: &[usize]) -> bool {
-        let hash = hash_values(slots.iter().map(|&slot| frame[slot]));
-        let tuples = &self.tuples;
-        let same = |&at: &u32| {
-            let (_, tuple) = &tuples[at as usize];
-            tuple
-                .iter()
-                .zip(slots)
-                .all(|(value, &slot)| value == frame[slot])
-        };
-        if self.members.find(hash, same).is_some() {
-            return false;
-        }
-        let at = u32::try_from(self.tuples.len()).expect("fewer than 2^32 distinct tuples");
-        self.members
-            .insert_unique(hash, at, |&at| tuples[at as usize].0);
-        let tuple = slots.iter().map(|&slot| frame[slot].clone()).collect();
-        self.tuples.push((hash, tuple));
-        true
-    }
-
     /// Each tuple, with its hash.
     pub(crate) fn into_tuples(self) -> Vec<(u64, FactTuple)> {
         self.tuples

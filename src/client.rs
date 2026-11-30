@@ -65,16 +65,11 @@ impl DatafoxEnvironment {
         }
     }
 
-    /// `query`'s body, its answers reading `variables` (every one, if `None`), compiled:
-    /// once, with a planning cache.
-    pub(crate) fn compiled_query(
-        &self,
-        query: &Query,
-        variables: Option<&[&str]>,
-    ) -> Result<Arc<Body>> {
+    /// `query`'s body, compiled: once, with a planning cache.
+    pub(crate) fn compiled_query(&self, query: &Query) -> Result<Arc<Body>> {
         match &self.compiled {
-            Some(compiled) => compiled.query(self, query, variables),
-            None => Ok(Arc::new(compile_query(self, query, variables)?)),
+            Some(compiled) => compiled.query(self, query),
+            None => Ok(Arc::new(compile_query(self, query)?)),
         }
     }
 
@@ -297,46 +292,11 @@ impl<'store, S: ?Sized> DatafoxClient<'store, S> {
         S: FactStore,
     {
         if self.strategy == EvaluationStrategy::Serial {
-            let body = self.environment.compiled_query(query, None)?;
+            let body = self.environment.compiled_query(query)?;
             return self.evaluator()?.eval_body(&body);
         }
         let prepared = self.prepare(query)?;
         self.eval_prepared(&prepared)
-    }
-
-    /// Each distinct binding of `variables` that answers `query`, in the order found, each
-    /// as the values of `variables` in order: `None` for one the query doesn't have.
-    ///
-    /// [`DatafoxClient::eval`] with only `variables` read, and faster: only their values
-    /// are copied, and an atom none of whose bindings they or a later clause read stops at
-    /// its first match.
-    ///
-    /// # Errors
-    /// As [`DatafoxClient::eval`].
-    pub fn eval_distinct(
-        &self,
-        query: &Query,
-        variables: &[&str],
-    ) -> Result<Vec<Vec<Option<Value>>>>
-    where
-        S: FactStore,
-    {
-        if self.strategy == EvaluationStrategy::Serial {
-            let body = self.environment.compiled_query(query, Some(variables))?;
-            return self.evaluator()?.eval_distinct(&body, variables);
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut found = Vec::new();
-        for answer in self.eval(query)? {
-            let values: Vec<Option<Value>> = variables
-                .iter()
-                .map(|variable| answer.lookup(variable).cloned())
-                .collect();
-            if seen.insert(values.clone()) {
-                found.push(values);
-            }
-        }
-        Ok(found)
     }
 
     fn evaluator(&self) -> Result<Evaluator<'store, S>>

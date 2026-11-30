@@ -149,17 +149,6 @@ An environment with prepared query storage also keeps what it compiled: each pro
 stores it's evaluated over. Keep one environment for as long as its programs and
 queries are.
 
-When only some variables matter, `eval_distinct` answers with each distinct binding of
-them, and is faster: only their values are copied, and a clause whose bindings neither
-they nor a later clause read stops at its first match.
-
-```rust
-let query = parse_query("defined(Symbol, File), calls(Symbol, _)")?;
-for values in datafox.eval_distinct(&query, &["File"])? {
-    println!("{:?}", values[0]);
-}
-```
-
 ## How evaluation runs
 
 Over a `FactStore`, a query's or a rule's body is compiled to steps over numbered
@@ -172,8 +161,8 @@ evaluation orders a body by the store it reads:
   that join what's bound, the most bound first, then the smallest;
 - `(Above + 1) = Line`, where `Line` is first bound by the next atom, becomes a column
   that atom is looked up by;
-- in a rule, or in `eval_distinct`, an atom whose bindings nothing after it reads
-  stops at its first match.
+- in a rule, an atom whose bindings nothing after it, nor the head, reads stops at its
+  first match. A query's answers are every solution, so a query's atoms don't.
 
 Rules are evaluated semi-naively by strata. Derived relations are append-only: a round's
 new tuples are a range of them, and they're indexed by the columns a body knows when it

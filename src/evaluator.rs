@@ -13,7 +13,6 @@ use crate::lookups::{Answering, Lookups};
 use crate::plan::{
     ExecutablePlan, PlannedAtom, PlannedClause, PlannedRelation, PlannedTerm, VariableId,
 };
-use crate::relation::Distinct;
 use crate::{
     AtomRole, Error, FactRequest, FactRequestMode, FactStore, FactTuple, OperatorOutcome, Plan,
     Prelude, Result, Storage, Substitution, Value,
@@ -240,30 +239,6 @@ impl<'store, S: FactStore + ?Sized> Evaluator<'store, S> {
             .map(|seed| seed.into_substitution(&executable))
             .collect();
         Ok(Evaluation::new(substitutions))
-    }
-
-    /// The distinct bindings of `variables` that answer `body`, on this thread, each as the
-    /// values of `variables` in order: `None` for one `body` doesn't have.
-    pub(crate) fn eval_distinct(
-        &self,
-        body: &Body,
-        variables: &[&str],
-    ) -> Result<Vec<Vec<Option<Value>>>> {
-        let slots: Vec<Option<usize>> = variables.iter().map(|name| body.slot(name)).collect();
-        let kept: Vec<usize> = slots.iter().flatten().copied().collect();
-        let mut distinct = Distinct::default();
-        self.run_body(body, &mut |frame| {
-            distinct.insert_projected(frame, &kept);
-            Ok(())
-        })?;
-        let answers = distinct.into_tuples().into_iter().map(|(_, tuple)| {
-            let mut tuple = tuple.into_iter();
-            slots
-                .iter()
-                .map(|slot| slot.and_then(|_| tuple.next()))
-                .collect()
-        });
-        Ok(answers.collect())
     }
 
     /// Evaluates `body`, on this thread: every solution, each with every variable it binds.
