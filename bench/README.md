@@ -110,6 +110,8 @@ literals and facts removed while it still fails) and saved under `oracle-failure
   named in the results file.
 - Every engine reads the same tab-separated files, but each with its own loader: the
   Rust runners' loaders are part of this crate, and are part of the wall time.
+- A Rust runner is as fast as the compiler that built it: each one's version in a results
+  file names that compiler, and runs built by different compilers don't compare.
 - Ascent, Crepe and datafrog compile their programs in; datafox and Soufflé's interpreter
   read them when they run, which is what datafox is for.
 - `ceiling` is what an engine could reach, not one: each workload solved by hand, by the

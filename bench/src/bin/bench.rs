@@ -988,10 +988,14 @@ fn engine_versions(engines: &[Engine]) -> BTreeMap<String, String> {
         text.lines()
             .find_map(|line| line.trim().strip_prefix("Version: ").map(str::to_owned))
     });
+    // A Rust runner is as fast as the compiler that built it.
+    let built = |version: Option<String>| {
+        version.map(|version| format!("{version}, built by {}", env!("BENCH_RUSTC")))
+    };
     let mut versions = BTreeMap::new();
     for &engine in engines.iter().chain([&ORACLE]) {
         let version = match engine {
-            Engine::Datafox => Some(format!("{} (this repository)", git().commit)),
+            Engine::Datafox => built(Some(format!("{} (this repository)", git().commit))),
             Engine::Souffle => souffle.clone(),
             Engine::SouffleCompiled => {
                 let compiler = command_line("c++", &["--version"])
@@ -1000,10 +1004,13 @@ fn engine_versions(engines: &[Engine]) -> BTreeMap<String, String> {
                     .clone()
                     .map(|v| format!("{v}, {}", compiler.unwrap_or_default()))
             }
-            Engine::Ascent => locked("ascent"),
-            Engine::Crepe => locked("crepe"),
-            Engine::Datafrog => locked("datafrog"),
-            Engine::Ceiling => Some(format!("{} (by hand, in this repository)", git().commit)),
+            Engine::Ascent => built(locked("ascent")),
+            Engine::Crepe => built(locked("crepe")),
+            Engine::Datafrog => built(locked("datafrog")),
+            Engine::Ceiling => built(Some(format!(
+                "{} (by hand, in this repository)",
+                git().commit
+            ))),
             Engine::Nemo => command_line(&nemo_binary().to_string_lossy(), &["--version"]),
         };
         versions.insert(
