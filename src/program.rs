@@ -1173,10 +1173,8 @@ mod tests {
 
     #[test]
     fn a_sum_of_a_string_is_an_error() {
-        let store = InMemoryStorage::from_facts([(
-            "name".to_owned(),
-            vec![vec![Value::string("a")]],
-        )]);
+        let store =
+            InMemoryStorage::from_facts([("name".to_owned(), vec![vec![Value::string("a")]])]);
         let program = parse_program("total(sum(N)) :- name(N).\ntotal(T)").unwrap();
         let failed = evaluate(&program, &store, None);
         assert!(

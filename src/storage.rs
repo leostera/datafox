@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::slice;
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
+use hashbrown::HashTable;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -226,10 +228,192 @@ pub trait FactStore: Send + Sync {
     fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate;
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Facts by predicate, each predicate's tuples in the order they were inserted.
+///
+/// A lookup that binds a column reads an index of the relation by that column, built the
+/// first time a lookup binds it: a relation is indexed only by the columns its lookups
+/// bind, and only when one first does.
+#[derive(Debug, Clone, Default)]
 pub struct InMemoryStorage {
+    relations: BTreeMap<String, StoredRelation>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StoredRelation {
+    tuples: Vec<FactTuple>,
+    /// By each column, built the first time a lookup binds it.
+    columns: Vec<OnceLock<ColumnIndex>>,
+}
+
+impl StoredRelation {
+    /// The index by `column`, built if it isn't yet.
+    fn column(&self, column: usize) -> Option<&ColumnIndex> {
+        let index = self.columns.get(column)?;
+        Some(index.get_or_init(|| ColumnIndex::new(&self.tuples, column)))
+    }
+
+    fn push(&mut self, tuple: FactTuple) {
+        if self.columns.len() < tuple.len() {
+            self.columns.resize_with(tuple.len(), OnceLock::new);
+        }
+        // An index has every tuple or isn't built: the next lookup builds it again.
+        for index in &mut self.columns {
+            index.take();
+        }
+        self.tuples.push(tuple);
+    }
+
+    fn extend(&mut self, tuples: Vec<FactTuple>) {
+        let widest = tuples.iter().map(Vec::len).max().unwrap_or(0);
+        if self.columns.len() < widest {
+            self.columns.resize_with(widest, OnceLock::new);
+        }
+        for index in &mut self.columns {
+            index.take();
+        }
+        self.tuples.extend(tuples);
+    }
+}
+
+/// A relation's tuples grouped by the value of one column: group `g` is the positions
+/// `positions[starts[g]..starts[g + 1]]`, ascending.
+#[derive(Debug, Clone)]
+struct ColumnIndex {
+    column: usize,
+    /// Each group, by the hash of its value.
+    groups: HashTable<u32>,
+    /// A tuple of each group, whose value a lookup compares with, and that value's hash.
+    first: Vec<(usize, u64)>,
+    starts: Vec<usize>,
+    positions: Vec<usize>,
+}
+
+impl ColumnIndex {
+    fn new(tuples: &[FactTuple], column: usize) -> Self {
+        let mut groups = HashTable::new();
+        let mut first: Vec<(usize, u64)> = Vec::new();
+        let mut counts: Vec<usize> = Vec::new();
+        // The group of each tuple; a tuple too short to have the column is in none.
+        let mut group_of: Vec<u32> = Vec::with_capacity(tuples.len());
+        for (position, tuple) in tuples.iter().enumerate() {
+            let Some(value) = tuple.get(column) else {
+                group_of.push(u32::MAX);
+                continue;
+            };
+            let hash = hash_value(value);
+            let same = |&group: &u32| tuples[first[group as usize].0][column] == *value;
+            let group = match groups.find(hash, same) {
+                Some(&group) => group,
+                None => {
+                    let group = u32::try_from(first.len()).expect("fewer than 2^32 values");
+                    first.push((position, hash));
+                    counts.push(0);
+                    groups.insert_unique(hash, group, |&group| first[group as usize].1);
+                    group
+                }
+            };
+            counts[group as usize] += 1;
+            group_of.push(group);
+        }
+        let mut starts = Vec::with_capacity(counts.len() + 1);
+        let mut total = 0;
+        for count in counts {
+            starts.push(total);
+            total += count;
+        }
+        starts.push(total);
+        let mut next = starts.clone();
+        let mut positions = vec![0; total];
+        for (position, &group) in group_of.iter().enumerate() {
+            if group != u32::MAX {
+                let at = &mut next[group as usize];
+                positions[*at] = position;
+                *at += 1;
+            }
+        }
+        Self {
+            column,
+            groups,
+            first,
+            starts,
+            positions,
+        }
+    }
+
+    /// The positions of the tuples whose column is `value`: `None` if none is.
+    fn lookup<'a>(&'a self, tuples: &[FactTuple], value: &Value) -> Option<&'a [usize]> {
+        let same = |&group: &u32| tuples[self.first[group as usize].0][self.column] == *value;
+        let &group = self.groups.find(hash_value(value), same)?;
+        let group = group as usize;
+        Some(&self.positions[self.starts[group]..self.starts[group + 1]])
+    }
+}
+
+fn hash_value(value: &Value) -> u64 {
+    crate::relation::hash_values([value])
+}
+
+impl PartialEq for InMemoryStorage {
+    fn eq(&self, other: &Self) -> bool {
+        self.relations.len() == other.relations.len()
+            && self
+                .relations
+                .iter()
+                .zip(&other.relations)
+                .all(|((a, left), (b, right))| a == b && left.tuples == right.tuples)
+    }
+}
+
+impl Eq for InMemoryStorage {}
+
+/// The format storage is serialized in, which earlier versions wrote and read: the facts
+/// and every index of each column's values, which those versions kept.
+#[derive(Deserialize)]
+struct Serialized {
     facts: BTreeMap<String, Vec<FactTuple>>,
-    indexes: BTreeMap<String, BTreeMap<(usize, Value), Vec<usize>>>,
+    #[serde(rename = "indexes")]
+    _indexes: BTreeMap<String, BTreeMap<(usize, Value), Vec<usize>>>,
+}
+
+impl Serialize for InMemoryStorage {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let facts: BTreeMap<&str, &Vec<FactTuple>> = self
+            .relations
+            .iter()
+            .map(|(predicate, relation)| (predicate.as_str(), &relation.tuples))
+            .collect();
+        // Earlier versions read their indexes rather than build them: write them.
+        let indexes: BTreeMap<&str, BTreeMap<(usize, &Value), Vec<usize>>> = self
+            .relations
+            .iter()
+            .map(|(predicate, relation)| {
+                let mut index: BTreeMap<(usize, &Value), Vec<usize>> = BTreeMap::new();
+                for (position, tuple) in relation.tuples.iter().enumerate() {
+                    for (column, value) in tuple.iter().enumerate() {
+                        index.entry((column, value)).or_default().push(position);
+                    }
+                }
+                (predicate.as_str(), index)
+            })
+            .collect();
+        let mut state = serializer.serialize_struct("InMemoryStorage", 2)?;
+        state.serialize_field("facts", &facts)?;
+        state.serialize_field("indexes", &indexes)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for InMemoryStorage {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let serialized = Serialized::deserialize(deserializer)?;
+        Ok(Self::from_facts(serialized.facts))
+    }
 }
 
 impl InMemoryStorage {
@@ -240,27 +424,20 @@ impl InMemoryStorage {
     pub fn from_facts(facts: impl IntoIterator<Item = (String, Vec<FactTuple>)>) -> Self {
         let mut storage = Self::new();
         for (predicate, tuples) in facts {
-            for tuple in tuples {
-                storage.insert(predicate.clone(), tuple);
-            }
+            storage
+                .relations
+                .entry(predicate)
+                .or_default()
+                .extend(tuples);
         }
         storage
     }
 
     pub fn insert(&mut self, predicate: impl Into<String>, tuple: FactTuple) {
-        let predicate = predicate.into();
-        let tuple_index = self.facts.get(&predicate).map_or(0, Vec::len);
-
-        for (value_index, value) in tuple.iter().cloned().enumerate() {
-            self.indexes
-                .entry(predicate.clone())
-                .or_default()
-                .entry((value_index, value))
-                .or_default()
-                .push(tuple_index);
-        }
-
-        self.facts.entry(predicate).or_default().push(tuple);
+        self.relations
+            .entry(predicate.into())
+            .or_default()
+            .push(tuple);
     }
 
     pub fn facts_matching<'a>(
@@ -273,11 +450,11 @@ impl InMemoryStorage {
 
     /// Whether it has facts of `predicate`.
     pub(crate) fn has(&self, predicate: &str) -> bool {
-        self.facts.contains_key(predicate)
+        self.relations.contains_key(predicate)
     }
 
     pub fn predicates(&self) -> impl Iterator<Item = &str> {
-        self.facts.keys().map(String::as_str)
+        self.relations.keys().map(String::as_str)
     }
 }
 
@@ -319,6 +496,46 @@ impl<'store> Iterator for FactScan<'store, '_> {
 #[cfg(test)]
 mod scan_tests {
     use super::*;
+
+    fn ints(values: &[i64]) -> FactTuple {
+        values.iter().copied().map(Value::integer).collect()
+    }
+
+    #[test]
+    fn a_lookup_finds_the_tuples_with_each_bound_value_in_order() {
+        let storage = InMemoryStorage::from_facts([(
+            "edge".to_owned(),
+            vec![ints(&[1, 2]), ints(&[2, 3]), ints(&[1, 3]), ints(&[3, 3])],
+        )]);
+        let by_first = [Some(Value::integer(1)), None];
+        assert_eq!(
+            storage.facts_matching("edge", &by_first),
+            [&ints(&[1, 2]), &ints(&[1, 3])]
+        );
+        let by_second = [None, Some(Value::integer(3))];
+        assert_eq!(storage.scan("edge", &by_second).count(), 3);
+        let both = [Some(Value::integer(1)), Some(Value::integer(3))];
+        assert_eq!(storage.facts_matching("edge", &both), [&ints(&[1, 3])]);
+        assert_eq!(
+            storage.estimate("edge", &both),
+            FactEstimate::upper_bound(2)
+        );
+        let wider = [None, None, Some(Value::integer(1))];
+        assert_eq!(
+            storage.scan("edge", &wider).count(),
+            0,
+            "no tuple has a third column"
+        );
+    }
+
+    #[test]
+    fn a_tuple_inserted_after_a_lookup_is_found_by_the_next() {
+        let mut storage = InMemoryStorage::from_facts([("edge".to_owned(), vec![ints(&[1, 2])])]);
+        let pattern = [Some(Value::integer(4)), None];
+        assert_eq!(storage.scan("edge", &pattern).count(), 0);
+        storage.insert("edge", ints(&[4, 5]));
+        assert_eq!(storage.facts_matching("edge", &pattern), [&ints(&[4, 5])]);
+    }
 
     #[test]
     fn a_bound_value_in_no_tuple_matches_nothing_without_a_scan() {
@@ -370,18 +587,17 @@ impl FactStore for InMemoryStorage {
         predicate: &str,
         pattern: &'pattern [Option<Value>],
     ) -> Self::Scan<'store, 'pattern> {
-        let Some(facts) = self.facts.get(predicate) else {
+        let Some(relation) = self.relations.get(predicate) else {
             return FactScan::Empty;
         };
-
-        match best_index(self, predicate, pattern) {
+        match best_index(relation, pattern) {
             BestIndex::Unbound => FactScan::All {
-                iter: facts.iter(),
+                iter: relation.tuples.iter(),
                 pattern,
             },
             BestIndex::Absent => FactScan::Empty,
             BestIndex::Tuples(tuple_indexes) => FactScan::Indexed {
-                facts,
+                facts: &relation.tuples,
                 tuple_indexes: tuple_indexes.iter(),
                 pattern,
             },
@@ -389,12 +605,11 @@ impl FactStore for InMemoryStorage {
     }
 
     fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate {
-        let Some(facts) = self.facts.get(predicate) else {
+        let Some(relation) = self.relations.get(predicate) else {
             return FactEstimate::exact(0);
         };
-
-        match best_index(self, predicate, pattern) {
-            BestIndex::Unbound => FactEstimate::upper_bound(facts.len()),
+        match best_index(relation, pattern) {
+            BestIndex::Unbound => FactEstimate::upper_bound(relation.tuples.len()),
             BestIndex::Absent => FactEstimate::exact(0),
             BestIndex::Tuples(tuple_indexes) => FactEstimate::upper_bound(tuple_indexes.len()),
         }
@@ -408,21 +623,16 @@ enum BestIndex<'a> {
     /// A bound value is in no tuple: none can match.
     Absent,
     /// The tuples with the rarest of the bound values.
-    Tuples(&'a Vec<usize>),
+    Tuples(&'a [usize]),
 }
 
-fn best_index<'a>(
-    storage: &'a InMemoryStorage,
-    predicate: &str,
-    pattern: &[Option<Value>],
-) -> BestIndex<'a> {
+fn best_index<'a>(relation: &'a StoredRelation, pattern: &[Option<Value>]) -> BestIndex<'a> {
     let mut best = BestIndex::Unbound;
-    for (value_index, value) in pattern.iter().enumerate() {
+    for (column, value) in pattern.iter().enumerate() {
         let Some(value) = value else { continue };
-        let Some(tuple_indexes) = storage
-            .indexes
-            .get(predicate)
-            .and_then(|indexes| indexes.get(&(value_index, value.clone())))
+        let Some(tuple_indexes) = relation
+            .column(column)
+            .and_then(|index| index.lookup(&relation.tuples, value))
         else {
             return BestIndex::Absent;
         };
@@ -536,6 +746,46 @@ mod tests {
 
         assert_eq!(tuples, vec![&vec![Value::integer(2), Value::integer(3)]]);
         assert_eq!(storage.estimate("edge", &pattern).rows, 1);
+    }
+
+    /// The format earlier versions wrote and read.
+    #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+    struct Earlier {
+        facts: std::collections::BTreeMap<String, Vec<Vec<Value>>>,
+        indexes: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<(usize, Value), Vec<usize>>,
+        >,
+    }
+
+    #[test]
+    fn storage_reads_and_writes_the_format_earlier_versions_did() {
+        let facts = vec![
+            vec![Value::integer(1), Value::string("a")],
+            vec![Value::integer(2), Value::string("a")],
+        ];
+        let mut indexes = std::collections::BTreeMap::new();
+        indexes.insert((0, Value::integer(1)), vec![0]);
+        indexes.insert((0, Value::integer(2)), vec![1]);
+        indexes.insert((1, Value::string("a")), vec![0, 1]);
+        let earlier = Earlier {
+            facts: [("edge".to_owned(), facts.clone())].into(),
+            indexes: [("edge".to_owned(), indexes)].into(),
+        };
+        let config = bincode::config::legacy();
+        let written = bincode::serde::encode_to_vec(&earlier, config).expect("encoded");
+        let (read, _): (InMemoryStorage, usize) =
+            bincode::serde::decode_from_slice(&written, config)
+                .expect("an earlier version's storage");
+        assert_eq!(
+            read,
+            InMemoryStorage::from_facts([("edge".to_owned(), facts)])
+        );
+
+        let rewritten = bincode::serde::encode_to_vec(&read, config).expect("encoded");
+        let (reread, _): (Earlier, usize) = bincode::serde::decode_from_slice(&rewritten, config)
+            .expect("what an earlier version reads");
+        assert_eq!(reread, earlier);
     }
 
     #[test]
