@@ -1,0 +1,2605 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-11-30T13:12:41Z",
+  "git": {
+    "commit": "2e042492627e4551ecde921e83aa58dee1833e35",
+    "dirty": false
+  },
+  "machine": {
+    "label": "mac_studio",
+    "os": "macOS 26.5",
+    "cpu": "Apple M1 Ultra",
+    "cores": 20,
+    "memoryBytes": 137438953472
+  },
+  "engines": {
+    "ceiling": "2e042492627e4551ecde921e83aa58dee1833e35 (by hand, in this repository), built by rustc 1.100.0 (0ef1bc386 2026-11-09) (Homebrew)",
+    "datafox": "2e042492627e4551ecde921e83aa58dee1833e35 (this repository), built by rustc 1.100.0 (0ef1bc386 2026-11-09) (Homebrew)",
+    "souffle": "2.5"
+  },
+  "config": {
+    "workloads": [
+      "tc-chain",
+      "tc-random",
+      "reach",
+      "sg",
+      "andersen",
+      "unreachable",
+      "degrees",
+      "code"
+    ],
+    "sizes": [
+      "s",
+      "m",
+      "l"
+    ],
+    "engines": [
+      "datafox",
+      "ceiling"
+    ],
+    "runs": 3,
+    "warmup": 1,
+    "threads": 1,
+    "timeoutS": 300,
+    "oracle": "souffle"
+  },
+  "notes": [
+    "Each run is one process: the engine reads the dataset's facts, evaluates the program, and prints each output's size. Wall time is from spawning it to reaping it, by the harness's monotonic clock; CPU time and peak RSS come from wait4.",
+    "Engines run on one thread: Soufflé with -j1, the Rust engines with their sequential evaluators.",
+    "Before a point is timed, the engine writes its outputs once, and they're compared, as sets of rows, with the oracle's (Soufflé's interpreter).",
+    "loadMs and evalMs are the Rust runners' own clocks around reading the facts and evaluating; Soufflé reports neither, so its wall time includes reading the program.",
+    "souffle-compiled's compileMs is compiling the program to a binary (souffle -o), done once and not part of its runs."
+  ],
+  "points": [
+    {
+      "workload": "tc-chain",
+      "size": "s",
+      "dataset": {
+        "kind": "chain",
+        "nodes": 500
+      },
+      "inputRows": {
+        "edge": 499,
+        "node": 500,
+        "source": 10
+      },
+      "datasetFingerprint": "91690684e8c9b49f",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "path": 124750
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 18.43,
+          "userMs": 15.971,
+          "sysMs": 1.574,
+          "maxRssBytes": 14024704,
+          "loadMs": 0.066291,
+          "evalMs": 13.702709
+        },
+        {
+          "wallMs": 18.871833000000002,
+          "userMs": 16.338,
+          "sysMs": 1.619,
+          "maxRssBytes": 14041088,
+          "loadMs": 0.061666000000000006,
+          "evalMs": 14.145125
+        },
+        {
+          "wallMs": 18.887708,
+          "userMs": 16.075,
+          "sysMs": 1.842,
+          "maxRssBytes": 14057472,
+          "loadMs": 0.058916,
+          "evalMs": 14.071417
+        }
+      ]
+    },
+    {
+      "workload": "tc-chain",
+      "size": "s",
+      "dataset": {
+        "kind": "chain",
+        "nodes": 500
+      },
+      "inputRows": {
+        "edge": 499,
+        "node": 500,
+        "source": 10
+      },
+      "datasetFingerprint": "91690684e8c9b49f",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "path": 124750
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 2.546208,
+          "userMs": 1.217,
+          "sysMs": 0.728,
+          "maxRssBytes": 1949696,
+          "loadMs": 0.037834,
+          "evalMs": 0.261708
+        },
+        {
+          "wallMs": 2.4699999999999998,
+          "userMs": 1.19,
+          "sysMs": 0.715,
+          "maxRssBytes": 1949696,
+          "loadMs": 0.037042000000000005,
+          "evalMs": 0.267125
+        },
+        {
+          "wallMs": 2.466667,
+          "userMs": 1.167,
+          "sysMs": 0.736,
+          "maxRssBytes": 1949696,
+          "loadMs": 0.045625,
+          "evalMs": 0.264208
+        }
+      ]
+    },
+    {
+      "workload": "tc-chain",
+      "size": "m",
+      "dataset": {
+        "kind": "chain",
+        "nodes": 1000
+      },
+      "inputRows": {
+        "edge": 999,
+        "node": 1000,
+        "source": 10
+      },
+      "datasetFingerprint": "fb3b26dc3ef7915d",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "path": 499500
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 68.890958,
+          "userMs": 62.657,
+          "sysMs": 4.805,
+          "maxRssBytes": 51298304,
+          "loadMs": 0.092208,
+          "evalMs": 57.794625
+        },
+        {
+          "wallMs": 70.442083,
+          "userMs": 64.339,
+          "sysMs": 4.748,
+          "maxRssBytes": 51331072,
+          "loadMs": 0.08775000000000001,
+          "evalMs": 59.409583000000005
+        },
+        {
+          "wallMs": 72.229083,
+          "userMs": 65.801,
+          "sysMs": 5.694,
+          "maxRssBytes": 51347456,
+          "loadMs": 0.098458,
+          "evalMs": 60.989041
+        }
+      ]
+    },
+    {
+      "workload": "tc-chain",
+      "size": "m",
+      "dataset": {
+        "kind": "chain",
+        "nodes": 1000
+      },
+      "inputRows": {
+        "edge": 999,
+        "node": 1000,
+        "source": 10
+      },
+      "datasetFingerprint": "fb3b26dc3ef7915d",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "path": 499500
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 3.8474160000000004,
+          "userMs": 2.035,
+          "sysMs": 0.895,
+          "maxRssBytes": 2113536,
+          "loadMs": 0.054583,
+          "evalMs": 1.044084
+        },
+        {
+          "wallMs": 3.800625,
+          "userMs": 2.043,
+          "sysMs": 0.937,
+          "maxRssBytes": 2113536,
+          "loadMs": 0.055666,
+          "evalMs": 1.061916
+        },
+        {
+          "wallMs": 3.685,
+          "userMs": 2.024,
+          "sysMs": 0.819,
+          "maxRssBytes": 2113536,
+          "loadMs": 0.061041,
+          "evalMs": 1.038875
+        }
+      ]
+    },
+    {
+      "workload": "tc-chain",
+      "size": "l",
+      "dataset": {
+        "kind": "chain",
+        "nodes": 2000
+      },
+      "inputRows": {
+        "edge": 1999,
+        "node": 2000,
+        "source": 10
+      },
+      "datasetFingerprint": "dd3af0ee9e2393e0",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "path": 1999000
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 301.636917,
+          "userMs": 272.82,
+          "sysMs": 25.021,
+          "maxRssBytes": 187121664,
+          "loadMs": 0.167291,
+          "evalMs": 262.51437500000003
+        },
+        {
+          "wallMs": 288.640708,
+          "userMs": 263.489,
+          "sysMs": 22.428,
+          "maxRssBytes": 187154432,
+          "loadMs": 0.166166,
+          "evalMs": 249.728792
+        },
+        {
+          "wallMs": 296.878541,
+          "userMs": 272.993,
+          "sysMs": 21.902,
+          "maxRssBytes": 187121664,
+          "loadMs": 0.170542,
+          "evalMs": 257.671208
+        }
+      ]
+    },
+    {
+      "workload": "tc-chain",
+      "size": "l",
+      "dataset": {
+        "kind": "chain",
+        "nodes": 2000
+      },
+      "inputRows": {
+        "edge": 1999,
+        "node": 2000,
+        "source": 10
+      },
+      "datasetFingerprint": "dd3af0ee9e2393e0",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "path": 1999000
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 7.282584,
+          "userMs": 5.533,
+          "sysMs": 0.932,
+          "maxRssBytes": 2572288,
+          "loadMs": 0.089,
+          "evalMs": 4.694625
+        },
+        {
+          "wallMs": 7.255375,
+          "userMs": 5.483,
+          "sysMs": 0.965,
+          "maxRssBytes": 2555904,
+          "loadMs": 0.079792,
+          "evalMs": 4.6395
+        },
+        {
+          "wallMs": 7.137042,
+          "userMs": 5.504,
+          "sysMs": 0.811,
+          "maxRssBytes": 2555904,
+          "loadMs": 0.078209,
+          "evalMs": 4.619624999999999
+        }
+      ]
+    },
+    {
+      "workload": "tc-random",
+      "size": "s",
+      "dataset": {
+        "edges": 1000,
+        "kind": "random",
+        "nodes": 500,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 1000,
+        "node": 500,
+        "source": 10
+      },
+      "datasetFingerprint": "2e98680306646b9f",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "path": 154763
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 26.047082999999997,
+          "userMs": 22.416,
+          "sysMs": 2.557,
+          "maxRssBytes": 18333696,
+          "loadMs": 0.105,
+          "evalMs": 20.595875
+        },
+        {
+          "wallMs": 25.135,
+          "userMs": 21.762,
+          "sysMs": 2.254,
+          "maxRssBytes": 18300928,
+          "loadMs": 0.102875,
+          "evalMs": 19.786875
+        },
+        {
+          "wallMs": 25.45025,
+          "userMs": 22.207,
+          "sysMs": 2.061,
+          "maxRssBytes": 18317312,
+          "loadMs": 0.103125,
+          "evalMs": 19.915542
+        }
+      ]
+    },
+    {
+      "workload": "tc-random",
+      "size": "s",
+      "dataset": {
+        "edges": 1000,
+        "kind": "random",
+        "nodes": 500,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 1000,
+        "node": 500,
+        "source": 10
+      },
+      "datasetFingerprint": "2e98680306646b9f",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "path": 154763
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 4.796167,
+          "userMs": 3.01,
+          "sysMs": 1.039,
+          "maxRssBytes": 2686976,
+          "loadMs": 0.056833,
+          "evalMs": 2.050834
+        },
+        {
+          "wallMs": 4.812708,
+          "userMs": 3.01,
+          "sysMs": 0.942,
+          "maxRssBytes": 2686976,
+          "loadMs": 0.061333000000000006,
+          "evalMs": 2.047834
+        },
+        {
+          "wallMs": 5.025625,
+          "userMs": 3.126,
+          "sysMs": 1.016,
+          "maxRssBytes": 2686976,
+          "loadMs": 0.073125,
+          "evalMs": 2.184666
+        }
+      ]
+    },
+    {
+      "workload": "tc-random",
+      "size": "m",
+      "dataset": {
+        "edges": 2000,
+        "kind": "random",
+        "nodes": 1000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 2000,
+        "node": 1000,
+        "source": 10
+      },
+      "datasetFingerprint": "efccf6889d596764",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "path": 611862
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 130.119542,
+          "userMs": 118.182,
+          "sysMs": 9.641,
+          "maxRssBytes": 73252864,
+          "loadMs": 0.199667,
+          "evalMs": 115.047542
+        },
+        {
+          "wallMs": 130.674208,
+          "userMs": 119.821,
+          "sysMs": 8.77,
+          "maxRssBytes": 73351168,
+          "loadMs": 0.16129100000000002,
+          "evalMs": 116.179083
+        },
+        {
+          "wallMs": 120.014167,
+          "userMs": 109.421,
+          "sysMs": 8.737,
+          "maxRssBytes": 72679424,
+          "loadMs": 0.163375,
+          "evalMs": 105.893292
+        }
+      ]
+    },
+    {
+      "workload": "tc-random",
+      "size": "m",
+      "dataset": {
+        "edges": 2000,
+        "kind": "random",
+        "nodes": 1000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 2000,
+        "node": 1000,
+        "source": 10
+      },
+      "datasetFingerprint": "efccf6889d596764",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "path": 611862
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 11.435209,
+          "userMs": 9.508,
+          "sysMs": 0.981,
+          "maxRssBytes": 4751360,
+          "loadMs": 0.08662500000000001,
+          "evalMs": 8.596834
+        },
+        {
+          "wallMs": 11.409625,
+          "userMs": 9.452,
+          "sysMs": 1.029,
+          "maxRssBytes": 4751360,
+          "loadMs": 0.078583,
+          "evalMs": 8.703416
+        },
+        {
+          "wallMs": 11.924000000000001,
+          "userMs": 9.69,
+          "sysMs": 1.278,
+          "maxRssBytes": 4767744,
+          "loadMs": 0.099666,
+          "evalMs": 8.907667
+        }
+      ]
+    },
+    {
+      "workload": "tc-random",
+      "size": "l",
+      "dataset": {
+        "edges": 4000,
+        "kind": "random",
+        "nodes": 2000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 4000,
+        "node": 2000,
+        "source": 10
+      },
+      "datasetFingerprint": "347ec4f0347f94a1",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "path": 2537886
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 674.769083,
+          "userMs": 632.952,
+          "sysMs": 38.207,
+          "maxRssBytes": 289554432,
+          "loadMs": 0.331708,
+          "evalMs": 626.5356250000001
+        },
+        {
+          "wallMs": 697.2282909999999,
+          "userMs": 650.78,
+          "sysMs": 42.894,
+          "maxRssBytes": 283803648,
+          "loadMs": 0.382583,
+          "evalMs": 649.687542
+        },
+        {
+          "wallMs": 708.7131250000001,
+          "userMs": 660.957,
+          "sysMs": 41.033,
+          "maxRssBytes": 285229056,
+          "loadMs": 0.364833,
+          "evalMs": 660.145542
+        }
+      ]
+    },
+    {
+      "workload": "tc-random",
+      "size": "l",
+      "dataset": {
+        "edges": 4000,
+        "kind": "random",
+        "nodes": 2000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 4000,
+        "node": 2000,
+        "source": 10
+      },
+      "datasetFingerprint": "347ec4f0347f94a1",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "path": 2537886
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 41.305583999999996,
+          "userMs": 37.869,
+          "sysMs": 2.179,
+          "maxRssBytes": 14008320,
+          "loadMs": 0.176083,
+          "evalMs": 38.106708000000005
+        },
+        {
+          "wallMs": 41.145542,
+          "userMs": 37.66,
+          "sysMs": 2.237,
+          "maxRssBytes": 14008320,
+          "loadMs": 0.171167,
+          "evalMs": 37.81
+        },
+        {
+          "wallMs": 41.056625,
+          "userMs": 37.57,
+          "sysMs": 2.2,
+          "maxRssBytes": 14008320,
+          "loadMs": 0.17325000000000002,
+          "evalMs": 37.705709
+        }
+      ]
+    },
+    {
+      "workload": "reach",
+      "size": "s",
+      "dataset": {
+        "edges": 400000,
+        "kind": "random",
+        "nodes": 100000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 400000,
+        "node": 100000,
+        "source": 10
+      },
+      "datasetFingerprint": "b7c13ad2f8d592b0",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 98071
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 143.784042,
+          "userMs": 134.014,
+          "sysMs": 8.314,
+          "maxRssBytes": 67469312,
+          "loadMs": 23.907417,
+          "evalMs": 108.427125
+        },
+        {
+          "wallMs": 145.84050000000002,
+          "userMs": 136.996,
+          "sysMs": 7.298,
+          "maxRssBytes": 67403776,
+          "loadMs": 23.940541999999997,
+          "evalMs": 110.773666
+        },
+        {
+          "wallMs": 145.33558399999998,
+          "userMs": 136.695,
+          "sysMs": 7.142,
+          "maxRssBytes": 67469312,
+          "loadMs": 24.103584,
+          "evalMs": 109.786291
+        }
+      ]
+    },
+    {
+      "workload": "reach",
+      "size": "s",
+      "dataset": {
+        "edges": 400000,
+        "kind": "random",
+        "nodes": 100000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 400000,
+        "node": 100000,
+        "source": 10
+      },
+      "datasetFingerprint": "b7c13ad2f8d592b0",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 98071
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 17.180958,
+          "userMs": 14.397,
+          "sysMs": 1.8,
+          "maxRssBytes": 13025280,
+          "loadMs": 10.889833,
+          "evalMs": 3.4558750000000003
+        },
+        {
+          "wallMs": 17.783416,
+          "userMs": 14.917,
+          "sysMs": 1.867,
+          "maxRssBytes": 13025280,
+          "loadMs": 11.169458,
+          "evalMs": 3.837875
+        },
+        {
+          "wallMs": 17.433792,
+          "userMs": 14.353,
+          "sysMs": 2.068,
+          "maxRssBytes": 15171584,
+          "loadMs": 11.292375,
+          "evalMs": 3.2663330000000004
+        }
+      ]
+    },
+    {
+      "workload": "reach",
+      "size": "m",
+      "dataset": {
+        "edges": 4000000,
+        "kind": "random",
+        "nodes": 1000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 4000000,
+        "node": 1000000,
+        "source": 10
+      },
+      "datasetFingerprint": "f619fa8c02e4bf7f",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 979966
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 2554.683333,
+          "userMs": 2458.765,
+          "sysMs": 87.704,
+          "maxRssBytes": 652263424,
+          "loadMs": 252.389625,
+          "evalMs": 2214.063625
+        },
+        {
+          "wallMs": 2571.932292,
+          "userMs": 2464.916,
+          "sysMs": 101.85,
+          "maxRssBytes": 647217152,
+          "loadMs": 253.637916,
+          "evalMs": 2228.999417
+        },
+        {
+          "wallMs": 2577.035542,
+          "userMs": 2475.5389999999998,
+          "sysMs": 96.594,
+          "maxRssBytes": 647249920,
+          "loadMs": 254.497834,
+          "evalMs": 2233.670709
+        }
+      ]
+    },
+    {
+      "workload": "reach",
+      "size": "m",
+      "dataset": {
+        "edges": 4000000,
+        "kind": "random",
+        "nodes": 1000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 4000000,
+        "node": 1000000,
+        "source": 10
+      },
+      "datasetFingerprint": "f619fa8c02e4bf7f",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 979966
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 182.813208,
+          "userMs": 165.447,
+          "sysMs": 14.926,
+          "maxRssBytes": 124092416,
+          "loadMs": 115.636875,
+          "evalMs": 63.17279200000001
+        },
+        {
+          "wallMs": 173.845041,
+          "userMs": 156.555,
+          "sysMs": 15.008,
+          "maxRssBytes": 124108800,
+          "loadMs": 113.403833,
+          "evalMs": 56.1065
+        },
+        {
+          "wallMs": 175.607834,
+          "userMs": 160.025,
+          "sysMs": 13.354,
+          "maxRssBytes": 124764160,
+          "loadMs": 112.140209,
+          "evalMs": 59.553791
+        }
+      ]
+    },
+    {
+      "workload": "reach",
+      "size": "l",
+      "dataset": {
+        "edges": 16000000,
+        "kind": "random",
+        "nodes": 4000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 16000000,
+        "node": 4000000,
+        "source": 10
+      },
+      "datasetFingerprint": "6d81528cf10095ec",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 3920341
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 13021.67375,
+          "userMs": 12487.442,
+          "sysMs": 492.538,
+          "maxRssBytes": 2655354880,
+          "loadMs": 1084.256916,
+          "evalMs": 11574.460792
+        },
+        {
+          "wallMs": 12730.275540999999,
+          "userMs": 12256.978,
+          "sysMs": 426.746,
+          "maxRssBytes": 2658058240,
+          "loadMs": 1109.618542,
+          "evalMs": 11268.390333
+        },
+        {
+          "wallMs": 12980.220709,
+          "userMs": 12477.989,
+          "sysMs": 451.371,
+          "maxRssBytes": 2655436800,
+          "loadMs": 1109.9785419999998,
+          "evalMs": 11517.78775
+        }
+      ]
+    },
+    {
+      "workload": "reach",
+      "size": "l",
+      "dataset": {
+        "edges": 16000000,
+        "kind": "random",
+        "nodes": 4000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 16000000,
+        "node": 4000000,
+        "source": 10
+      },
+      "datasetFingerprint": "6d81528cf10095ec",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 3920341
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 882.3562499999999,
+          "userMs": 820.205,
+          "sysMs": 58.702,
+          "maxRssBytes": 497074176,
+          "loadMs": 534.5605,
+          "evalMs": 340.864625
+        },
+        {
+          "wallMs": 877.394417,
+          "userMs": 817.821,
+          "sysMs": 56.468,
+          "maxRssBytes": 497025024,
+          "loadMs": 534.640542,
+          "evalMs": 335.819375
+        },
+        {
+          "wallMs": 891.6085,
+          "userMs": 834.712,
+          "sysMs": 54.211,
+          "maxRssBytes": 497074176,
+          "loadMs": 532.8764160000001,
+          "evalMs": 351.516083
+        }
+      ]
+    },
+    {
+      "workload": "sg",
+      "size": "s",
+      "dataset": {
+        "depth": 9,
+        "kind": "binaryTree"
+      },
+      "inputRows": {
+        "parent": 1022
+      },
+      "datasetFingerprint": "55d7d869b3acc4b3",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "sg": 348502
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 41.646917,
+          "userMs": 36.885,
+          "sysMs": 3.534,
+          "maxRssBytes": 43204608,
+          "loadMs": 0.090625,
+          "evalMs": 33.07975
+        },
+        {
+          "wallMs": 41.382083,
+          "userMs": 36.697,
+          "sysMs": 3.539,
+          "maxRssBytes": 43188224,
+          "loadMs": 0.092125,
+          "evalMs": 33.000750000000004
+        },
+        {
+          "wallMs": 40.781625000000005,
+          "userMs": 36.166,
+          "sysMs": 3.859,
+          "maxRssBytes": 43220992,
+          "loadMs": 0.090542,
+          "evalMs": 32.336208
+        }
+      ]
+    },
+    {
+      "workload": "sg",
+      "size": "s",
+      "dataset": {
+        "depth": 9,
+        "kind": "binaryTree"
+      },
+      "inputRows": {
+        "parent": 1022
+      },
+      "datasetFingerprint": "55d7d869b3acc4b3",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "sg": 348502
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 4.200833,
+          "userMs": 2.42,
+          "sysMs": 0.969,
+          "maxRssBytes": 5029888,
+          "loadMs": 0.059417,
+          "evalMs": 1.6
+        },
+        {
+          "wallMs": 4.135708,
+          "userMs": 2.409,
+          "sysMs": 0.943,
+          "maxRssBytes": 5046272,
+          "loadMs": 0.055624999999999994,
+          "evalMs": 1.58775
+        },
+        {
+          "wallMs": 4.092916000000001,
+          "userMs": 2.385,
+          "sysMs": 0.932,
+          "maxRssBytes": 5046272,
+          "loadMs": 0.052833,
+          "evalMs": 1.568625
+        }
+      ]
+    },
+    {
+      "workload": "sg",
+      "size": "m",
+      "dataset": {
+        "depth": 10,
+        "kind": "binaryTree"
+      },
+      "inputRows": {
+        "parent": 2046
+      },
+      "datasetFingerprint": "86b3430aea16be9c",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "sg": 1396054
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 204.255875,
+          "userMs": 178.866,
+          "sysMs": 23.241,
+          "maxRssBytes": 162365440,
+          "loadMs": 0.167375,
+          "evalMs": 173.933166
+        },
+        {
+          "wallMs": 200.768042,
+          "userMs": 176.935,
+          "sysMs": 22.276,
+          "maxRssBytes": 162332672,
+          "loadMs": 0.16425,
+          "evalMs": 170.66466699999998
+        },
+        {
+          "wallMs": 195.449708,
+          "userMs": 171.243,
+          "sysMs": 22.269,
+          "maxRssBytes": 162381824,
+          "loadMs": 0.160583,
+          "evalMs": 165.393
+        }
+      ]
+    },
+    {
+      "workload": "sg",
+      "size": "m",
+      "dataset": {
+        "depth": 10,
+        "kind": "binaryTree"
+      },
+      "inputRows": {
+        "parent": 2046
+      },
+      "datasetFingerprint": "86b3430aea16be9c",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "sg": 1396054
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 9.458917000000001,
+          "userMs": 6.723,
+          "sysMs": 1.687,
+          "maxRssBytes": 15204352,
+          "loadMs": 0.090167,
+          "evalMs": 6.411417
+        },
+        {
+          "wallMs": 9.081958,
+          "userMs": 6.401,
+          "sysMs": 1.751,
+          "maxRssBytes": 15220736,
+          "loadMs": 0.083417,
+          "evalMs": 6.202666
+        },
+        {
+          "wallMs": 9.61475,
+          "userMs": 6.713,
+          "sysMs": 1.904,
+          "maxRssBytes": 15237120,
+          "loadMs": 0.092917,
+          "evalMs": 6.364291000000001
+        }
+      ]
+    },
+    {
+      "workload": "sg",
+      "size": "l",
+      "dataset": {
+        "depth": 11,
+        "kind": "binaryTree"
+      },
+      "inputRows": {
+        "parent": 4094
+      },
+      "datasetFingerprint": "7d42ab4968d43676",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "sg": 5588310
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 947.96025,
+          "userMs": 853.565,
+          "sysMs": 91.696,
+          "maxRssBytes": 545669120,
+          "loadMs": 0.289375,
+          "evalMs": 849.1975000000001
+        },
+        {
+          "wallMs": 951.8541670000001,
+          "userMs": 865.434,
+          "sysMs": 80.786,
+          "maxRssBytes": 545636352,
+          "loadMs": 0.287667,
+          "evalMs": 854.686792
+        },
+        {
+          "wallMs": 971.98975,
+          "userMs": 878.978,
+          "sysMs": 87.246,
+          "maxRssBytes": 545718272,
+          "loadMs": 0.296083,
+          "evalMs": 870.6949579999999
+        }
+      ]
+    },
+    {
+      "workload": "sg",
+      "size": "l",
+      "dataset": {
+        "depth": 11,
+        "kind": "binaryTree"
+      },
+      "inputRows": {
+        "parent": 4094
+      },
+      "datasetFingerprint": "7d42ab4968d43676",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "sg": 5588310
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 27.238333,
+          "userMs": 22.775,
+          "sysMs": 3.262,
+          "maxRssBytes": 52477952,
+          "loadMs": 0.13454100000000002,
+          "evalMs": 24.09375
+        },
+        {
+          "wallMs": 27.508375,
+          "userMs": 22.924,
+          "sysMs": 3.325,
+          "maxRssBytes": 52477952,
+          "loadMs": 0.134625,
+          "evalMs": 24.287625
+        },
+        {
+          "wallMs": 27.572,
+          "userMs": 22.778,
+          "sysMs": 3.592,
+          "maxRssBytes": 52494336,
+          "loadMs": 0.141166,
+          "evalMs": 24.42825
+        }
+      ]
+    },
+    {
+      "workload": "andersen",
+      "size": "s",
+      "dataset": {
+        "address_of": 1000,
+        "assign": 8000,
+        "kind": "pointers",
+        "load": 1000,
+        "seed": 14318320,
+        "store": 1000,
+        "variables": 10000
+      },
+      "inputRows": {
+        "addressOf": 1000,
+        "assign": 8000,
+        "load": 1000,
+        "store": 1000
+      },
+      "datasetFingerprint": "9abf1452edf11aa2",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "pointsTo": 275336
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 242.19395799999998,
+          "userMs": 234.636,
+          "sysMs": 5.13,
+          "maxRssBytes": 39239680,
+          "loadMs": 0.87825,
+          "evalMs": 233.331709
+        },
+        {
+          "wallMs": 236.769959,
+          "userMs": 227.642,
+          "sysMs": 6.644,
+          "maxRssBytes": 42713088,
+          "loadMs": 0.842333,
+          "evalMs": 227.781833
+        },
+        {
+          "wallMs": 227.737708,
+          "userMs": 221.572,
+          "sysMs": 4.752,
+          "maxRssBytes": 39190528,
+          "loadMs": 0.804083,
+          "evalMs": 219.329125
+        }
+      ]
+    },
+    {
+      "workload": "andersen",
+      "size": "s",
+      "dataset": {
+        "address_of": 1000,
+        "assign": 8000,
+        "kind": "pointers",
+        "load": 1000,
+        "seed": 14318320,
+        "store": 1000,
+        "variables": 10000
+      },
+      "inputRows": {
+        "addressOf": 1000,
+        "assign": 8000,
+        "load": 1000,
+        "store": 1000
+      },
+      "datasetFingerprint": "9abf1452edf11aa2",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "pointsTo": 275336
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 11.389415999999999,
+          "userMs": 8.727,
+          "sysMs": 1.575,
+          "maxRssBytes": 9371648,
+          "loadMs": 0.4075,
+          "evalMs": 8.031458
+        },
+        {
+          "wallMs": 11.831958,
+          "userMs": 9.058,
+          "sysMs": 1.615,
+          "maxRssBytes": 9453568,
+          "loadMs": 0.428375,
+          "evalMs": 8.486042
+        },
+        {
+          "wallMs": 11.628042,
+          "userMs": 9.02,
+          "sysMs": 1.55,
+          "maxRssBytes": 9338880,
+          "loadMs": 0.398125,
+          "evalMs": 8.350416
+        }
+      ]
+    },
+    {
+      "workload": "andersen",
+      "size": "m",
+      "dataset": {
+        "address_of": 2000,
+        "assign": 16000,
+        "kind": "pointers",
+        "load": 2000,
+        "seed": 14318320,
+        "store": 2000,
+        "variables": 20000
+      },
+      "inputRows": {
+        "addressOf": 2000,
+        "assign": 16000,
+        "load": 2000,
+        "store": 2000
+      },
+      "datasetFingerprint": "1968f3de06a5cacb",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "pointsTo": 967685
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 1370.3650839999998,
+          "userMs": 1329.351,
+          "sysMs": 35.645,
+          "maxRssBytes": 118571008,
+          "loadMs": 1.661958,
+          "evalMs": 1347.825833
+        },
+        {
+          "wallMs": 1406.788917,
+          "userMs": 1366.118,
+          "sysMs": 32.951,
+          "maxRssBytes": 116146176,
+          "loadMs": 1.692,
+          "evalMs": 1384.001042
+        },
+        {
+          "wallMs": 1371.4560840000001,
+          "userMs": 1342.854,
+          "sysMs": 23.423,
+          "maxRssBytes": 117243904,
+          "loadMs": 1.745416,
+          "evalMs": 1349.797416
+        }
+      ]
+    },
+    {
+      "workload": "andersen",
+      "size": "m",
+      "dataset": {
+        "address_of": 2000,
+        "assign": 16000,
+        "kind": "pointers",
+        "load": 2000,
+        "seed": 14318320,
+        "store": 2000,
+        "variables": 20000
+      },
+      "inputRows": {
+        "addressOf": 2000,
+        "assign": 16000,
+        "load": 2000,
+        "store": 2000
+      },
+      "datasetFingerprint": "1968f3de06a5cacb",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "pointsTo": 967685
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 29.172709,
+          "userMs": 25.246,
+          "sysMs": 2.83,
+          "maxRssBytes": 24379392,
+          "loadMs": 0.7598750000000001,
+          "evalMs": 25.46675
+        },
+        {
+          "wallMs": 29.500417000000002,
+          "userMs": 25.584,
+          "sysMs": 2.84,
+          "maxRssBytes": 24330240,
+          "loadMs": 0.767375,
+          "evalMs": 25.725584
+        },
+        {
+          "wallMs": 29.682709000000003,
+          "userMs": 25.663,
+          "sysMs": 2.878,
+          "maxRssBytes": 24395776,
+          "loadMs": 0.763625,
+          "evalMs": 25.939542
+        }
+      ]
+    },
+    {
+      "workload": "andersen",
+      "size": "l",
+      "dataset": {
+        "address_of": 4000,
+        "assign": 32000,
+        "kind": "pointers",
+        "load": 4000,
+        "seed": 14318320,
+        "store": 4000,
+        "variables": 40000
+      },
+      "inputRows": {
+        "addressOf": 4000,
+        "assign": 32000,
+        "load": 4000,
+        "store": 4000
+      },
+      "datasetFingerprint": "00fbbec53a94cac2",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "pointsTo": 3848658
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 12520.037667,
+          "userMs": 12316.372,
+          "sysMs": 170.336,
+          "maxRssBytes": 469647360,
+          "loadMs": 3.853208,
+          "evalMs": 12441.2885
+        },
+        {
+          "wallMs": 12725.332957999999,
+          "userMs": 12494.582,
+          "sysMs": 189.373,
+          "maxRssBytes": 470433792,
+          "loadMs": 2.953083,
+          "evalMs": 12647.776084
+        },
+        {
+          "wallMs": 12482.906084,
+          "userMs": 12245.329,
+          "sysMs": 205.472,
+          "maxRssBytes": 468402176,
+          "loadMs": 3.868375,
+          "evalMs": 12405.5
+        }
+      ]
+    },
+    {
+      "workload": "andersen",
+      "size": "l",
+      "dataset": {
+        "address_of": 4000,
+        "assign": 32000,
+        "kind": "pointers",
+        "load": 4000,
+        "seed": 14318320,
+        "store": 4000,
+        "variables": 40000
+      },
+      "inputRows": {
+        "addressOf": 4000,
+        "assign": 32000,
+        "load": 4000,
+        "store": 4000
+      },
+      "datasetFingerprint": "00fbbec53a94cac2",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "pointsTo": 3848658
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 214.92329199999998,
+          "userMs": 203.401,
+          "sysMs": 8.366,
+          "maxRssBytes": 88260608,
+          "loadMs": 1.443459,
+          "evalMs": 209.174208
+        },
+        {
+          "wallMs": 215.105708,
+          "userMs": 203.64,
+          "sysMs": 9.112,
+          "maxRssBytes": 88276992,
+          "loadMs": 1.4395829999999998,
+          "evalMs": 209.112084
+        },
+        {
+          "wallMs": 213.21116700000002,
+          "userMs": 203.152,
+          "sysMs": 7.907,
+          "maxRssBytes": 88195072,
+          "loadMs": 1.44675,
+          "evalMs": 207.475917
+        }
+      ]
+    },
+    {
+      "workload": "unreachable",
+      "size": "s",
+      "dataset": {
+        "edges": 200000,
+        "kind": "random",
+        "nodes": 100000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 200000,
+        "node": 100000,
+        "source": 10
+      },
+      "datasetFingerprint": "48aabb09cf37538c",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 79753,
+        "unreachable": 20247
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 98.06516699999999,
+          "userMs": 89.569,
+          "sysMs": 6.659,
+          "maxRssBytes": 57638912,
+          "loadMs": 16.506459,
+          "evalMs": 70.46433300000001
+        },
+        {
+          "wallMs": 96.855083,
+          "userMs": 88.832,
+          "sysMs": 6.303,
+          "maxRssBytes": 56852480,
+          "loadMs": 16.167542,
+          "evalMs": 69.762625
+        },
+        {
+          "wallMs": 95.908458,
+          "userMs": 87.883,
+          "sysMs": 6.332,
+          "maxRssBytes": 58736640,
+          "loadMs": 16.032791,
+          "evalMs": 68.909833
+        }
+      ]
+    },
+    {
+      "workload": "unreachable",
+      "size": "s",
+      "dataset": {
+        "edges": 200000,
+        "kind": "random",
+        "nodes": 100000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 200000,
+        "node": 100000,
+        "source": 10
+      },
+      "datasetFingerprint": "48aabb09cf37538c",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 79753,
+        "unreachable": 20247
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 12.720125000000001,
+          "userMs": 9.92,
+          "sysMs": 1.855,
+          "maxRssBytes": 8519680,
+          "loadMs": 7.075292,
+          "evalMs": 2.506625
+        },
+        {
+          "wallMs": 12.781584,
+          "userMs": 10.016,
+          "sysMs": 1.678,
+          "maxRssBytes": 8962048,
+          "loadMs": 7.177917,
+          "evalMs": 2.619875
+        },
+        {
+          "wallMs": 13.1185,
+          "userMs": 10.149,
+          "sysMs": 1.885,
+          "maxRssBytes": 9191424,
+          "loadMs": 7.2385,
+          "evalMs": 2.699917
+        }
+      ]
+    },
+    {
+      "workload": "unreachable",
+      "size": "m",
+      "dataset": {
+        "edges": 2000000,
+        "kind": "random",
+        "nodes": 1000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 2000000,
+        "node": 1000000,
+        "source": 10
+      },
+      "datasetFingerprint": "d625b81952c13908",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 797226,
+        "unreachable": 202774
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 1467.508792,
+          "userMs": 1392.2060000000001,
+          "sysMs": 70.283,
+          "maxRssBytes": 494010368,
+          "loadMs": 166.181583,
+          "evalMs": 1218.205542
+        },
+        {
+          "wallMs": 1501.775584,
+          "userMs": 1422.79,
+          "sysMs": 74.769,
+          "maxRssBytes": 494305280,
+          "loadMs": 165.067542,
+          "evalMs": 1249.507792
+        },
+        {
+          "wallMs": 1539.1240000000003,
+          "userMs": 1466.874,
+          "sysMs": 65.31,
+          "maxRssBytes": 494305280,
+          "loadMs": 170.238375,
+          "evalMs": 1285.005833
+        }
+      ]
+    },
+    {
+      "workload": "unreachable",
+      "size": "m",
+      "dataset": {
+        "edges": 2000000,
+        "kind": "random",
+        "nodes": 1000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 2000000,
+        "node": 1000000,
+        "source": 10
+      },
+      "datasetFingerprint": "d625b81952c13908",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 797226,
+        "unreachable": 202774
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 111.980458,
+          "userMs": 100.39,
+          "sysMs": 10.049,
+          "maxRssBytes": 70778880,
+          "loadMs": 71.894291,
+          "evalMs": 36.66775
+        },
+        {
+          "wallMs": 111.38479199999999,
+          "userMs": 99.539,
+          "sysMs": 10.409,
+          "maxRssBytes": 70778880,
+          "loadMs": 71.71983399999999,
+          "evalMs": 36.12975
+        },
+        {
+          "wallMs": 111.920083,
+          "userMs": 100.673,
+          "sysMs": 9.693,
+          "maxRssBytes": 70844416,
+          "loadMs": 71.566666,
+          "evalMs": 36.829834
+        }
+      ]
+    },
+    {
+      "workload": "unreachable",
+      "size": "l",
+      "dataset": {
+        "edges": 8000000,
+        "kind": "random",
+        "nodes": 4000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 8000000,
+        "node": 4000000,
+        "source": 10
+      },
+      "datasetFingerprint": "5ffaf6e4a3ff9dd9",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 3187638,
+        "unreachable": 812362
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 7513.807708,
+          "userMs": 7176.245,
+          "sysMs": 322.734,
+          "maxRssBytes": 2006646784,
+          "loadMs": 718.883417,
+          "evalMs": 6436.675333
+        },
+        {
+          "wallMs": 7772.7056250000005,
+          "userMs": 7428.11,
+          "sysMs": 312.179,
+          "maxRssBytes": 2005008384,
+          "loadMs": 713.236,
+          "evalMs": 6700.66025
+        },
+        {
+          "wallMs": 7610.078125,
+          "userMs": 7250.156,
+          "sysMs": 341.543,
+          "maxRssBytes": 1997193216,
+          "loadMs": 724.367667,
+          "evalMs": 6524.168459
+        }
+      ]
+    },
+    {
+      "workload": "unreachable",
+      "size": "l",
+      "dataset": {
+        "edges": 8000000,
+        "kind": "random",
+        "nodes": 4000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 8000000,
+        "node": 4000000,
+        "source": 10
+      },
+      "datasetFingerprint": "5ffaf6e4a3ff9dd9",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 3187638,
+        "unreachable": 812362
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 537.633542,
+          "userMs": 501.017,
+          "sysMs": 32.712,
+          "maxRssBytes": 303972352,
+          "loadMs": 333.88441600000004,
+          "evalMs": 198.155417
+        },
+        {
+          "wallMs": 534.8871670000001,
+          "userMs": 498.348,
+          "sysMs": 30.62,
+          "maxRssBytes": 303972352,
+          "loadMs": 333.426167,
+          "evalMs": 195.68975
+        },
+        {
+          "wallMs": 548.2865409999999,
+          "userMs": 511.782,
+          "sysMs": 30.836,
+          "maxRssBytes": 303054848,
+          "loadMs": 334.486542,
+          "evalMs": 208.124166
+        }
+      ]
+    },
+    {
+      "workload": "degrees",
+      "size": "s",
+      "dataset": {
+        "edges": 400000,
+        "kind": "random",
+        "nodes": 100000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 400000,
+        "node": 100000,
+        "source": 10
+      },
+      "datasetFingerprint": "b7c13ad2f8d592b0",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "maxout": 1,
+        "outdeg": 98160
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 108.513375,
+          "userMs": 97.147,
+          "sysMs": 8.868,
+          "maxRssBytes": 83132416,
+          "loadMs": 24.174708,
+          "evalMs": 71.686083
+        },
+        {
+          "wallMs": 104.345291,
+          "userMs": 92.351,
+          "sysMs": 9.507,
+          "maxRssBytes": 85278720,
+          "loadMs": 24.583292,
+          "evalMs": 66.940042
+        },
+        {
+          "wallMs": 105.968125,
+          "userMs": 95.095,
+          "sysMs": 8.705,
+          "maxRssBytes": 82198528,
+          "loadMs": 23.541959,
+          "evalMs": 69.857292
+        }
+      ]
+    },
+    {
+      "workload": "degrees",
+      "size": "s",
+      "dataset": {
+        "edges": 400000,
+        "kind": "random",
+        "nodes": 100000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 400000,
+        "node": 100000,
+        "source": 10
+      },
+      "datasetFingerprint": "b7c13ad2f8d592b0",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "maxout": 1,
+        "outdeg": 98160
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 14.548583,
+          "userMs": 11.603,
+          "sysMs": 2.245,
+          "maxRssBytes": 12107776,
+          "loadMs": 11.102833,
+          "evalMs": 0.513625
+        },
+        {
+          "wallMs": 14.694583000000002,
+          "userMs": 11.466,
+          "sysMs": 1.99,
+          "maxRssBytes": 13320192,
+          "loadMs": 10.874292,
+          "evalMs": 0.577709
+        },
+        {
+          "wallMs": 14.939709,
+          "userMs": 11.773,
+          "sysMs": 2.099,
+          "maxRssBytes": 13303808,
+          "loadMs": 11.148625,
+          "evalMs": 0.6318330000000001
+        }
+      ]
+    },
+    {
+      "workload": "degrees",
+      "size": "m",
+      "dataset": {
+        "edges": 4000000,
+        "kind": "random",
+        "nodes": 1000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 4000000,
+        "node": 1000000,
+        "source": 10
+      },
+      "datasetFingerprint": "f619fa8c02e4bf7f",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "maxout": 1,
+        "outdeg": 982000
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 1725.003041,
+          "userMs": 1604.4009999999998,
+          "sysMs": 111.06,
+          "maxRssBytes": 994902016,
+          "loadMs": 257.494417,
+          "evalMs": 1368.888542
+        },
+        {
+          "wallMs": 1742.304375,
+          "userMs": 1621.914,
+          "sysMs": 111.23,
+          "maxRssBytes": 996524032,
+          "loadMs": 258.248334,
+          "evalMs": 1390.376667
+        },
+        {
+          "wallMs": 1709.897584,
+          "userMs": 1596.259,
+          "sysMs": 107.566,
+          "maxRssBytes": 994181120,
+          "loadMs": 259.58387500000003,
+          "evalMs": 1357.384041
+        }
+      ]
+    },
+    {
+      "workload": "degrees",
+      "size": "m",
+      "dataset": {
+        "edges": 4000000,
+        "kind": "random",
+        "nodes": 1000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 4000000,
+        "node": 1000000,
+        "source": 10
+      },
+      "datasetFingerprint": "f619fa8c02e4bf7f",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "maxout": 1,
+        "outdeg": 982000
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 123.107958,
+          "userMs": 110.419,
+          "sysMs": 10.997,
+          "maxRssBytes": 103219200,
+          "loadMs": 112.496208,
+          "evalMs": 6.8389999999999995
+        },
+        {
+          "wallMs": 123.229291,
+          "userMs": 109.799,
+          "sysMs": 10.827,
+          "maxRssBytes": 103219200,
+          "loadMs": 111.614833,
+          "evalMs": 7.054625
+        },
+        {
+          "wallMs": 121.831125,
+          "userMs": 109.906,
+          "sysMs": 10.776,
+          "maxRssBytes": 103219200,
+          "loadMs": 111.322709,
+          "evalMs": 6.871959
+        }
+      ]
+    },
+    {
+      "workload": "degrees",
+      "size": "l",
+      "dataset": {
+        "edges": 16000000,
+        "kind": "random",
+        "nodes": 4000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 16000000,
+        "node": 4000000,
+        "source": 10
+      },
+      "datasetFingerprint": "6d81528cf10095ec",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "maxout": 1,
+        "outdeg": 3926411
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 9326.738792,
+          "userMs": 8699.164,
+          "sysMs": 595.215,
+          "maxRssBytes": 3965288448,
+          "loadMs": 1106.693041,
+          "evalMs": 7845.475083
+        },
+        {
+          "wallMs": 9207.610333999999,
+          "userMs": 8585.88,
+          "sysMs": 591.026,
+          "maxRssBytes": 3965485056,
+          "loadMs": 1128.352125,
+          "evalMs": 7706.470791
+        },
+        {
+          "wallMs": 9284.571666,
+          "userMs": 8545.85,
+          "sysMs": 705.662,
+          "maxRssBytes": 3966697472,
+          "loadMs": 1127.884541,
+          "evalMs": 7771.337958
+        }
+      ]
+    },
+    {
+      "workload": "degrees",
+      "size": "l",
+      "dataset": {
+        "edges": 16000000,
+        "kind": "random",
+        "nodes": 4000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 16000000,
+        "node": 4000000,
+        "source": 10
+      },
+      "datasetFingerprint": "6d81528cf10095ec",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "maxout": 1,
+        "outdeg": 3926411
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 603.942792,
+          "userMs": 544.836,
+          "sysMs": 53.151,
+          "maxRssBytes": 428900352,
+          "loadMs": 548.8207080000001,
+          "evalMs": 48.674
+        },
+        {
+          "wallMs": 601.322708,
+          "userMs": 542.013,
+          "sysMs": 56.161,
+          "maxRssBytes": 428900352,
+          "loadMs": 546.0482079999999,
+          "evalMs": 48.399458
+        },
+        {
+          "wallMs": 600.892541,
+          "userMs": 541.257,
+          "sysMs": 55.244,
+          "maxRssBytes": 428883968,
+          "loadMs": 540.106042,
+          "evalMs": 53.873375
+        }
+      ]
+    },
+    {
+      "workload": "code",
+      "size": "s",
+      "dataset": {
+        "kind": "code",
+        "seed": 14318320,
+        "symbols": 50000
+      },
+      "inputRows": {
+        "defined": 50000,
+        "name": 50000,
+        "uses": 150000
+      },
+      "datasetFingerprint": "e6a97bef1338411e",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "crossFile": 149853,
+        "testName": 5029,
+        "unused": 2484
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 136.744958,
+          "userMs": 127.924,
+          "sysMs": 7.324,
+          "maxRssBytes": 63766528,
+          "loadMs": 50.910708,
+          "evalMs": 70.924666
+        },
+        {
+          "wallMs": 143.856375,
+          "userMs": 134.327,
+          "sysMs": 7.874,
+          "maxRssBytes": 65912832,
+          "loadMs": 52.476333,
+          "evalMs": 75.624375
+        },
+        {
+          "wallMs": 153.764125,
+          "userMs": 145.13,
+          "sysMs": 7.108,
+          "maxRssBytes": 63209472,
+          "loadMs": 54.2385,
+          "evalMs": 83.366625
+        }
+      ]
+    },
+    {
+      "workload": "code",
+      "size": "s",
+      "dataset": {
+        "kind": "code",
+        "seed": 14318320,
+        "symbols": 50000
+      },
+      "inputRows": {
+        "defined": 50000,
+        "name": 50000,
+        "uses": 150000
+      },
+      "datasetFingerprint": "e6a97bef1338411e",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "crossFile": 149853,
+        "testName": 5029,
+        "unused": 2484
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 17.923291000000003,
+          "userMs": 14.752,
+          "sysMs": 2.085,
+          "maxRssBytes": 16171008,
+          "loadMs": 12.451417,
+          "evalMs": 1.090958
+        },
+        {
+          "wallMs": 22.877292,
+          "userMs": 19.534,
+          "sysMs": 2.265,
+          "maxRssBytes": 16056320,
+          "loadMs": 17.404583000000002,
+          "evalMs": 1.121875
+        },
+        {
+          "wallMs": 21.453166,
+          "userMs": 18.006,
+          "sysMs": 2.394,
+          "maxRssBytes": 16171008,
+          "loadMs": 15.956666000000002,
+          "evalMs": 1.181791
+        }
+      ]
+    },
+    {
+      "workload": "code",
+      "size": "m",
+      "dataset": {
+        "kind": "code",
+        "seed": 14318320,
+        "symbols": 500000
+      },
+      "inputRows": {
+        "defined": 500000,
+        "name": 500000,
+        "uses": 1500000
+      },
+      "datasetFingerprint": "b64273e9381a0dd5",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "crossFile": 1499848,
+        "testName": 50097,
+        "unused": 24983
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 2901.8746659999997,
+          "userMs": 2754.678,
+          "sysMs": 137.833,
+          "maxRssBytes": 733773824,
+          "loadMs": 1232.029541,
+          "evalMs": 1479.470042
+        },
+        {
+          "wallMs": 2902.6472500000004,
+          "userMs": 2774.5860000000002,
+          "sysMs": 116.136,
+          "maxRssBytes": 723779584,
+          "loadMs": 1268.1685,
+          "evalMs": 1445.986042
+        },
+        {
+          "wallMs": 2927.823791,
+          "userMs": 2777.775,
+          "sysMs": 134.313,
+          "maxRssBytes": 730349568,
+          "loadMs": 1316.891375,
+          "evalMs": 1428.603334
+        }
+      ]
+    },
+    {
+      "workload": "code",
+      "size": "m",
+      "dataset": {
+        "kind": "code",
+        "seed": 14318320,
+        "symbols": 500000
+      },
+      "inputRows": {
+        "defined": 500000,
+        "name": 500000,
+        "uses": 1500000
+      },
+      "datasetFingerprint": "b64273e9381a0dd5",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "crossFile": 1499848,
+        "testName": 50097,
+        "unused": 24983
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 352.379625,
+          "userMs": 322.341,
+          "sysMs": 28.664,
+          "maxRssBytes": 162201600,
+          "loadMs": 314.79137499999996,
+          "evalMs": 12.276125
+        },
+        {
+          "wallMs": 354.82849999999996,
+          "userMs": 327.356,
+          "sysMs": 24.911,
+          "maxRssBytes": 162283520,
+          "loadMs": 316.549375,
+          "evalMs": 13.222292
+        },
+        {
+          "wallMs": 361.879,
+          "userMs": 332.73,
+          "sysMs": 28.065,
+          "maxRssBytes": 162283520,
+          "loadMs": 321.143208,
+          "evalMs": 13.167833
+        }
+      ]
+    },
+    {
+      "workload": "code",
+      "size": "l",
+      "dataset": {
+        "kind": "code",
+        "seed": 14318320,
+        "symbols": 2000000
+      },
+      "inputRows": {
+        "defined": 2000000,
+        "name": 2000000,
+        "uses": 6000000
+      },
+      "datasetFingerprint": "73d581137a73a587",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "crossFile": 5999855,
+        "testName": 199690,
+        "unused": 99554
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 14349.4125,
+          "userMs": 13862.316,
+          "sysMs": 456.892,
+          "maxRssBytes": 2754035712,
+          "loadMs": 5927.525917,
+          "evalMs": 7493.008667
+        },
+        {
+          "wallMs": 14071.986167000001,
+          "userMs": 13527.143,
+          "sysMs": 488.318,
+          "maxRssBytes": 2787803136,
+          "loadMs": 6041.976375,
+          "evalMs": 7139.702667
+        },
+        {
+          "wallMs": 14033.585417,
+          "userMs": 13500.503,
+          "sysMs": 478.809,
+          "maxRssBytes": 2788392960,
+          "loadMs": 5926.369417,
+          "evalMs": 7207.173792
+        }
+      ]
+    },
+    {
+      "workload": "code",
+      "size": "l",
+      "dataset": {
+        "kind": "code",
+        "seed": 14318320,
+        "symbols": 2000000
+      },
+      "inputRows": {
+        "defined": 2000000,
+        "name": 2000000,
+        "uses": 6000000
+      },
+      "datasetFingerprint": "73d581137a73a587",
+      "engine": "ceiling",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "crossFile": 5999855,
+        "testName": 199690,
+        "unused": 99554
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 2000.993833,
+          "userMs": 1900.395,
+          "sysMs": 94.092,
+          "maxRssBytes": 592429056,
+          "loadMs": 1791.51825,
+          "evalMs": 104.404
+        },
+        {
+          "wallMs": 2242.307,
+          "userMs": 2141.059,
+          "sysMs": 90.587,
+          "maxRssBytes": 605224960,
+          "loadMs": 2027.4990000000005,
+          "evalMs": 100.1175
+        },
+        {
+          "wallMs": 1925.4066669999997,
+          "userMs": 1822.056,
+          "sysMs": 94.632,
+          "maxRssBytes": 593641472,
+          "loadMs": 1730.461208,
+          "evalMs": 99.346917
+        }
+      ]
+    }
+  ]
+}
