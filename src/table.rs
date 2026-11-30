@@ -818,6 +818,21 @@ impl Staged {
         true
     }
 
+    /// Stages `row`, known to be new to its relation and to what it staged.
+    pub(crate) fn push_new(&mut self, row: &[u32]) {
+        self.rows.push(row);
+    }
+
+    /// Adds each row it has to `table`, which has none of them and is complete after,
+    /// and empties it: the rows only, as nothing stages into `table` again to find a row
+    /// of it by its numbers.
+    pub(crate) fn commit_last(&mut self, table: &mut Table) {
+        table.rows.extend(&self.rows.numbers, self.rows.len());
+        self.rows.clear();
+        self.hashed = Hashed::new(self.rows.arity(), 0);
+        self.overflowed = false;
+    }
+
     /// Stages what `other` staged for `table` in the same round, after what it has: a row
     /// both staged, once.
     ///
@@ -882,10 +897,6 @@ impl Keys {
             rows: Rows::new(arity),
             positions: HashTable::new(),
         }
-    }
-
-    pub(crate) fn rows(&self) -> &Rows {
-        &self.rows
     }
 
     /// The number of `row`, adding it if it's new: and whether it is.
@@ -1031,6 +1042,6 @@ mod tests {
         assert_eq!(keys.position(&[5, 6]), (0, true));
         assert_eq!(keys.position(&[1, 2]), (1, true));
         assert_eq!(keys.position(&[5, 6]), (0, false));
-        assert_eq!(keys.rows().row(1), [1, 2]);
+        assert_eq!(keys.position(&[1, 2]), (1, false));
     }
 }

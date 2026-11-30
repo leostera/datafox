@@ -12,17 +12,18 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
+use hashbrown::HashTable;
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::body::{self, Source};
 use crate::compiled::{
     Aggregated, Aggregation, CompiledProgram, CompiledRule, Fold, Made, Projected, Stratum,
 };
-use crate::numbers::{Numbering, own_number};
+use crate::numbers::{NUMBERED, Numbering, own_number};
 use crate::pipeline::{Batch, Context, Pipeline, Relation, Relations};
 use crate::program::{Derived, DerivedNumbers};
-use crate::table::{BITS, Bits, Grouped, Keys, Rows, Staged, Stored, Table};
+use crate::table::{BITS, Bits, Grouped, Keys, Rows, Staged, Stored, Table, hash_row};
 use crate::{Aggregate, Error, FactStore, InMemoryStorage, NumberedFacts, Program, Result, Value};
 
 /// Evaluates the relations `wanted` need (every one, if `None`) of `compiled`, which
@@ -37,6 +38,7 @@ pub(crate) fn evaluate(
     wanted: Option<&[&str]>,
 ) -> Result<Derived> {
     let needed = wanted.map(|wanted| program.needed(wanted.iter().copied()));
+    let bound = bound(compiled, facts);
     let mut evaluation = Evaluation {
         compiled,
         numbering: Numbering::new(Arc::clone(facts.dictionary())),
@@ -46,13 +48,15 @@ pub(crate) fn evaluate(
             relations: Vec::new(),
             positions: FxHashMap::default(),
         },
-        tables: tables(compiled, facts),
+        tables: tables(compiled, bound),
+        bound,
         staged: compiled
             .arities
             .iter()
             .map(|&arity| Staged::new(arity))
             .collect(),
         growing: vec![false; compiled.predicates.len()],
+        fresh: vec![false; compiled.predicates.len()],
         pipelines: FxHashMap::default(),
     };
     let mut names = Vec::new();
@@ -77,11 +81,9 @@ pub(crate) fn evaluate(
     )))
 }
 
-/// An empty table for each relation `compiled` defines. A relation is kept as bits while
-/// its rows' numbers are below the largest integer in the store's rows or the program's,
-/// as many relations as the evaluation's bits allow, a recursive stratum's first: those
-/// find the most rows already found.
-fn tables(compiled: &CompiledProgram, facts: &NumberedFacts) -> Vec<Table> {
+/// One past the largest integer that is its own number in the store's rows or the
+/// program's constants: what a row of only such integers is below.
+fn bound(compiled: &CompiledProgram, facts: &NumberedFacts) -> u32 {
     let constants = compiled.strata.iter().flat_map(|stratum| {
         let facts = stratum.facts.iter().flat_map(|(_, tuple)| tuple.iter());
         let heads = stratum.rules.iter().flat_map(|rule| match &rule.made {
@@ -103,10 +105,16 @@ fn tables(compiled: &CompiledProgram, facts: &NumberedFacts) -> Vec<Table> {
         });
         facts.chain(heads)
     });
-    let bound = constants
+    constants
         .filter_map(own_number)
         .map(|number| number + 1)
-        .fold(facts.bound(), u32::max);
+        .fold(facts.bound(), u32::max)
+}
+
+/// An empty table for each relation `compiled` defines. A relation is kept as bits while
+/// its rows' numbers are below `bound`, as many relations as the evaluation's bits allow,
+/// a recursive stratum's first: those find the most rows already found.
+fn tables(compiled: &CompiledProgram, bound: u32) -> Vec<Table> {
     let recursive =
         |stratum: &&Stratum| stratum.rules.iter().any(|rule| !rule.recursive.is_empty());
     let by_need = compiled
@@ -286,15 +294,173 @@ impl Aggregating {
     }
 }
 
+/// What a key's entry in [`GroupKeys::direct`] holds until a group is its.
+const NO_GROUP: u32 = u32::MAX;
+
+/// The groups an aggregating head has found, numbered in the order found, each with its key.
+struct GroupKeys {
+    /// Each group's key.
+    keys: Rows,
+    /// Of a key of one column: the group of each number below its length, or [`NO_GROUP`],
+    /// found by indexing rather than hashing.
+    direct: Vec<u32>,
+    /// The most numbers `direct` may grow to hold: every integer below the largest in the
+    /// store's rows or the program.
+    limit: usize,
+    /// The other keys' groups, by hash.
+    hashed: HashTable<u32>,
+}
+
+impl GroupKeys {
+    fn new(arity: usize, limit: u32) -> Self {
+        Self {
+            keys: Rows::new(arity),
+            direct: Vec::new(),
+            limit: if arity == 1 { limit as usize } else { 0 },
+            hashed: HashTable::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// The group of `key`, numbering it if it's new: and whether it is.
+    #[inline]
+    fn group(&mut self, key: &[u32]) -> (u32, bool) {
+        let group = u32::try_from(self.keys.len()).expect("fewer than 2^32 groups");
+        if let [number] = *key
+            && (number as usize) < self.limit
+        {
+            let at = number as usize;
+            if at >= self.direct.len() {
+                let len = (at + 1).max(self.direct.len() * 2).min(self.limit);
+                self.direct.resize(len, NO_GROUP);
+            }
+            if self.direct[at] != NO_GROUP {
+                return (self.direct[at], false);
+            }
+            self.direct[at] = group;
+            self.keys.push(key);
+            return (group, true);
+        }
+        let hash = hash_row(key);
+        let keys = &self.keys;
+        if let Some(&found) = self
+            .hashed
+            .find(hash, |&other| keys.row(other as usize) == key)
+        {
+            return (found, false);
+        }
+        self.keys.push(key);
+        let keys = &self.keys;
+        self.hashed
+            .insert_unique(hash, group, |&other| hash_row(keys.row(other as usize)));
+        (group, true)
+    }
+
+    /// Each group, in the order of their keys' values.
+    fn ordered(&self, numbering: &Numbering) -> Vec<u32> {
+        let by_value = |a: &u32, b: &u32| {
+            compare_rows(
+                self.keys.row(*a as usize),
+                self.keys.row(*b as usize),
+                numbering,
+            )
+        };
+        if self.limit == 0 {
+            let groups = u32::try_from(self.keys.len()).expect("fewer than 2^32 groups");
+            let mut order: Vec<u32> = (0..groups).collect();
+            order.sort_unstable_by(by_value);
+            return order;
+        }
+        // A group found by indexing is an integer below `limit`, in the order of their
+        // numbers, which is their values'. One found by hashing is an integer below 0,
+        // before them, or one above them or a string, after.
+        let mut hashed: Vec<u32> = self.hashed.iter().copied().collect();
+        hashed.sort_unstable_by(by_value);
+        let negative = hashed.partition_point(|&group| {
+            let number = self.keys.row(group as usize)[0];
+            matches!(numbering.value(number).as_ref(), Value::Integer(n) if *n < 0)
+        });
+        let mut order = Vec::with_capacity(self.keys.len());
+        order.extend_from_slice(&hashed[..negative]);
+        order.extend(
+            self.direct
+                .iter()
+                .copied()
+                .filter(|&group| group != NO_GROUP),
+        );
+        order.extend_from_slice(&hashed[negative..]);
+        order
+    }
+}
+
+/// How two rows' values compare, a column at a time: integers that are their own numbers
+/// compare as their numbers do.
+fn compare_rows(a: &[u32], b: &[u32], numbering: &Numbering) -> Ordering {
+    for (&a, &b) in a.iter().zip(b) {
+        let ordering = if a < NUMBERED && b < NUMBERED {
+            a.cmp(&b)
+        } else {
+            numbering.value(a).cmp(&numbering.value(b))
+        };
+        if ordering.is_ne() {
+            return ordering;
+        }
+    }
+    Ordering::Equal
+}
+
+/// How many different numbers each of `groups` groups saw, of `seen`: each a group, in the
+/// high half, and a number it saw, in the low.
+///
+/// The numbers are put together by group, a counting sort, then each group's are sorted,
+/// most of them a few, and counted.
+fn distinct_counts(seen: &[u64], groups: usize) -> Vec<i64> {
+    let group_of = |pair: u64| usize::try_from(pair >> 32).expect("a group below 2^32");
+    let mut starts = vec![0_usize; groups + 1];
+    for &pair in seen {
+        starts[group_of(pair) + 1] += 1;
+    }
+    for group in 0..groups {
+        starts[group + 1] += starts[group];
+    }
+    let mut next = starts.clone();
+    let mut numbers = vec![0_u32; seen.len()];
+    for &pair in seen {
+        let at = &mut next[group_of(pair)];
+        // The low half: the number.
+        #[allow(clippy::cast_possible_truncation)]
+        let number = pair as u32;
+        numbers[*at] = number;
+        *at += 1;
+    }
+    (0..groups)
+        .map(|group| {
+            let numbers = &mut numbers[starts[group]..starts[group + 1]];
+            let distinct = match numbers.len() {
+                0 | 1 => numbers.len(),
+                _ => {
+                    numbers.sort_unstable();
+                    1 + numbers.windows(2).filter(|pair| pair[0] != pair[1]).count()
+                }
+            };
+            i64::try_from(distinct).expect("fewer than 2^63 numbers")
+        })
+        .collect()
+}
+
 /// What an aggregating head has folded of a round's solutions so far.
 struct Groups<'a> {
     aggregating: &'a Aggregating,
-    /// Each group's key, once, numbered in the order first found.
-    keys: Keys,
-    /// Each group's folds, one per aggregate, in the order of the groups' numbers.
+    keys: GroupKeys,
+    /// Each group's folds, one per aggregate, in the order of the groups' numbers: a
+    /// count's, once the groups are complete.
     folds: Vec<Fold>,
-    /// The values each count has seen: by group, aggregate, and number.
-    counted: FxHashSet<(u32, u32, u32)>,
+    /// For each aggregate that counts, each group and number it saw, the group in the high
+    /// half: empty for the others.
+    counted: Vec<Vec<u64>>,
     /// The distinct solutions, if a sum needs them.
     solutions: Option<Keys>,
     key: Vec<u32>,
@@ -302,12 +468,14 @@ struct Groups<'a> {
 }
 
 impl<'a> Groups<'a> {
-    fn new(aggregating: &'a Aggregating) -> Self {
+    /// No groups yet, of `aggregating`'s solutions: a key of one column below `limit` finds
+    /// its group by indexing.
+    fn new(aggregating: &'a Aggregating, limit: u32) -> Self {
         Self {
             aggregating,
-            keys: Keys::new(aggregating.keys.len()),
+            keys: GroupKeys::new(aggregating.keys.len(), limit),
             folds: Vec::new(),
-            counted: FxHashSet::default(),
+            counted: vec![Vec::new(); aggregating.of.len()],
             solutions: aggregating
                 .distinct
                 .as_ref()
@@ -331,7 +499,7 @@ impl<'a> Groups<'a> {
             self.key.clear();
             self.key
                 .extend(aggregating.keys.iter().map(|number| number.of(row)));
-            let (group, new) = self.keys.position(&self.key);
+            let (group, new) = self.keys.group(&self.key);
             if new {
                 self.folds.extend(
                     aggregating
@@ -343,15 +511,15 @@ impl<'a> Groups<'a> {
             let first = group as usize * aggregating.of.len();
             for (at, &(aggregate, position)) in aggregating.of.iter().enumerate() {
                 let number = row[position];
-                match &mut self.folds[first + at] {
-                    Fold::Count(count) => {
-                        let at = u32::try_from(at).expect("fewer than 2^32 aggregates");
-                        if self.counted.insert((group, at, number)) {
-                            *count += 1;
-                        }
-                    }
-                    fold => match numbering.value(number).as_ref() {
-                        Value::Integer(integer) => fold.add(*integer),
+                if aggregate == Aggregate::Count {
+                    self.counted[at].push((u64::from(group) << 32) | u64::from(number));
+                    continue;
+                }
+                let integer = if number < NUMBERED {
+                    i64::from(number)
+                } else {
+                    match numbering.value(number).as_ref() {
+                        Value::Integer(integer) => *integer,
                         Value::String(_) => {
                             return Err(Error::InvalidProgram {
                                 message: format!(
@@ -360,30 +528,39 @@ impl<'a> Groups<'a> {
                                 ),
                             });
                         }
-                    },
-                }
+                    }
+                };
+                self.folds[first + at].add(integer);
             }
         }
         Ok(())
     }
 
     /// Stages a row for each group, in the order of their keys' values, unless `table`
-    /// has it.
-    fn finish(self, numbering: &mut Numbering, table: &Table, staged: &mut Staged) {
-        let keys = self.keys.rows();
-        let mut order: Vec<usize> = (0..keys.len()).collect();
-        order.sort_unstable_by(|&a, &b| {
-            keys.row(a)
-                .iter()
-                .zip(keys.row(b))
-                .map(|(&a, &b)| numbering.value(a).cmp(&numbering.value(b)))
-                .find(|ordering| ordering.is_ne())
-                .unwrap_or(Ordering::Equal)
-        });
+    /// has it: or, if `fresh`, the relation is empty and has no other rule, each row, as
+    /// no two groups have the same key.
+    fn finish(
+        mut self,
+        numbering: &mut Numbering,
+        table: &Table,
+        staged: &mut Staged,
+        fresh: bool,
+    ) {
+        let groups = self.keys.len();
         let aggregates = self.aggregating.of.len();
+        for (at, seen) in self.counted.iter().enumerate() {
+            if self.aggregating.of[at].0 != Aggregate::Count {
+                continue;
+            }
+            for (group, count) in distinct_counts(seen, groups).into_iter().enumerate() {
+                self.folds[group * aggregates + at] = Fold::Count(count);
+            }
+        }
+        let order = self.keys.ordered(numbering);
         let mut row = Vec::with_capacity(self.aggregating.terms.len());
         for group in order {
-            let mut key = keys.row(group).iter();
+            let group = group as usize;
+            let mut key = self.keys.keys.row(group).iter();
             let mut folded = self.folds[group * aggregates..].iter();
             row.clear();
             for term in &self.aggregating.terms {
@@ -394,7 +571,11 @@ impl<'a> Groups<'a> {
                     }
                 });
             }
-            staged.stage(table, &row);
+            if fresh {
+                staged.push_new(&row);
+            } else {
+                staged.stage(table, &row);
+            }
         }
     }
 }
@@ -483,6 +664,12 @@ struct Evaluation<'e> {
     staged: Vec<Staged>,
     /// Whether each relation grows: whether it's of the stratum being evaluated.
     growing: Vec<bool>,
+    /// Whether each relation of the stratum being evaluated is an aggregate's alone, empty
+    /// before it: then each row its groups make is new.
+    fresh: Vec<bool>,
+    /// One past the largest integer that is its own number in the store's rows or the
+    /// program's constants.
+    bound: u32,
     /// Each plan's pipeline and what its head does, built the first time it runs: by the
     /// plan's address, which its body keeps for as long as the program is compiled.
     pipelines: FxHashMap<usize, (Pipeline, Sink)>,
@@ -500,12 +687,30 @@ impl Evaluation<'_> {
                 .collect();
             self.tables[*number].insert(&row);
         }
+        let recursive = stratum.rules.iter().any(|rule| !rule.recursive.is_empty());
+        for &(_, number) in &stratum.relations {
+            // A relation an aggregate alone derives, from nothing: its groups' rows are new.
+            let mut rules = stratum.rules.iter().filter(|rule| rule.head == number);
+            self.fresh[number] = matches!(
+                (rules.next(), rules.next()),
+                (Some(rule), None) if matches!(rule.made, Made::Aggregated(_))
+            ) && self.tables[number].len() == 0;
+        }
         for rule in &stratum.rules {
             self.solve(rule, None)?;
         }
+        if !recursive {
+            // Each rule ran once: nothing stages into its relations again, so nothing needs
+            // to find a row of them by its numbers to stage it.
+            for &(_, number) in &stratum.relations {
+                self.staged[number].commit_last(&mut self.tables[number]);
+                self.growing[number] = false;
+                self.tables[number].complete();
+            }
+            return Ok(());
+        }
         let mut added = self.commit(stratum);
-        let recursive = stratum.rules.iter().any(|rule| !rule.recursive.is_empty());
-        while recursive && added.iter().any(|(_, range)| !range.is_empty()) {
+        while added.iter().any(|(_, range)| !range.is_empty()) {
             for rule in &stratum.rules {
                 for &(at, number) in &rule.recursive {
                     let Some((_, range)) = added.iter().find(|(own, _)| *own == number) else {
@@ -646,11 +851,12 @@ impl Evaluation<'_> {
             }
             Sink::Aggregate(aggregating) => {
                 let predicate = &compiled.predicates[rule.head];
-                let mut groups = Groups::new(aggregating);
+                let mut groups = Groups::new(aggregating, self.bound);
                 pipeline.run(&context, &mut |batch| {
                     groups.add(batch, context.numbering, predicate)
                 })?;
-                groups.finish(&mut self.numbering, table, staged);
+                let fresh = self.fresh[rule.head];
+                groups.finish(&mut self.numbering, table, staged, fresh);
                 Ok(())
             }
         }
@@ -752,6 +958,51 @@ mod tests {
         assert!(
             numbered.len("reach") > 10_000,
             "rounds large enough to split"
+        );
+    }
+
+    #[test]
+    fn aggregates_over_numbers_answer_as_over_values_in_the_same_order() {
+        let keys = [
+            Value::integer(-5),
+            Value::integer(3),
+            Value::integer(0),
+            Value::integer(1 << 40),
+            Value::string("b"),
+            Value::string("a"),
+            Value::integer(70_000),
+        ];
+        let mut facts: Vec<FactTuple> = Vec::new();
+        for (at, key) in keys.iter().enumerate() {
+            for n in 0..=at as i64 {
+                let row = vec![key.clone(), Value::integer(n % 3), Value::integer(n - 2)];
+                // The same row twice: a count counts its value once.
+                facts.push(row.clone());
+                facts.push(row);
+            }
+        }
+        let storage = InMemoryStorage::from_facts([("item".to_owned(), facts)]);
+        let program = parse_program(
+            "kinds(K, count(V)) :- item(K, V, _).\n\
+             total(K, sum(W)) :- item(K, _, W).\n\
+             least(K, min(W)) :- item(K, _, W).\n\
+             most(max(W)) :- item(_, _, W).\n\
+             pairs(K, V, count(W)) :- item(K, V, W).",
+        )
+        .unwrap();
+        let numbered = evaluate(&program, &storage, None).unwrap();
+        let values = evaluate(&program, &Values(storage), None).unwrap();
+        for predicate in ["kinds", "total", "least", "most", "pairs"] {
+            assert_eq!(
+                numbered.tuples(predicate),
+                values.tuples(predicate),
+                "{predicate}"
+            );
+        }
+        assert_eq!(
+            numbered.tuples("kinds")[0],
+            vec![Value::integer(-5), Value::integer(1)],
+            "a negative key first"
         );
     }
 }
