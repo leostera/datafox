@@ -108,6 +108,14 @@ impl Rows {
         self.len += len;
     }
 
+    /// Adds `len` rows of zeros: returns their numbers, to fill in.
+    fn grow(&mut self, len: usize) -> &mut [u32] {
+        let start = self.numbers.len();
+        self.numbers.resize(start + len * self.arity, 0);
+        self.len += len;
+        &mut self.numbers[start..]
+    }
+
     pub(crate) fn arity(&self) -> usize {
         self.arity
     }
@@ -1186,6 +1194,102 @@ impl Stored {
     }
 }
 
+/// The fewest rows a last commit tells apart on more than one core.
+const PARALLEL_COMMIT: usize = 1 << 16;
+
+/// Adds each of `staged`'s rows to `rows` that neither has before it, in the order staged,
+/// on every core.
+///
+/// Rows are put in parts by their hash, each part's in the order staged: a core finds
+/// which of a part's rows are repeats, of a row before them or of one `rows` has. Then
+/// each block of `staged` copies the others into its part of the rows added.
+fn add_distinct(rows: &mut Rows, staged: &Rows) {
+    let arity = staged.arity();
+    let cores = rayon::current_num_threads();
+    let parts = (cores * 4).next_power_of_two().min(256);
+    // The high bits, which a part's hash table doesn't place rows by.
+    let part_of = |hash: u64| (hash >> 48) as usize & (parts - 1);
+    let blocks = |len: usize| -> Vec<Range<usize>> {
+        let size = len.div_ceil(cores * 4).max(1);
+        (0..len)
+            .step_by(size)
+            .map(|start| start..(start + size).min(len))
+            .collect()
+    };
+    // Each block's rows by part, with their hashes: a part reads a row only to tell it
+    // from another of the same hash.
+    let by_part = |of: &Rows| -> Vec<Vec<Vec<(u32, u64)>>> {
+        blocks(of.len())
+            .into_par_iter()
+            .map(|block| {
+                let mut by_part = vec![Vec::new(); parts];
+                for at in block {
+                    let hash = hash_row(of.row(at));
+                    let at = u32::try_from(at).expect("fewer than 2^32 rows");
+                    by_part[part_of(hash)].push((at, hash));
+                }
+                by_part
+            })
+            .collect()
+    };
+    let known = by_part(rows);
+    let found = by_part(staged);
+    let repeats: Vec<Vec<u32>> = (0..parts)
+        .into_par_iter()
+        .map(|part| {
+            // Sized for every row of the part at once: growing would read them all again.
+            let size =
+                |of: &[Vec<Vec<(u32, u64)>>]| of.iter().map(|by_part| by_part[part].len()).sum();
+            let mut has: HashTable<u32> = HashTable::with_capacity(size(&known));
+            for &(at, hash) in known.iter().flat_map(|by_part| &by_part[part]) {
+                has.insert_unique(hash, at, |&at| hash_row(rows.row(at as usize)));
+            }
+            let mut seen: HashTable<u32> = HashTable::with_capacity(size(&found));
+            let mut repeats = Vec::new();
+            for &(at, hash) in found.iter().flat_map(|by_part| &by_part[part]) {
+                let row = || staged.row(at as usize);
+                let repeat = has
+                    .find(hash, |&other| rows.row(other as usize) == row())
+                    .is_some()
+                    || seen
+                        .find(hash, |&other| staged.row(other as usize) == row())
+                        .is_some();
+                if repeat {
+                    repeats.push(at);
+                } else {
+                    seen.insert_unique(hash, at, |&at| hash_row(staged.row(at as usize)));
+                }
+            }
+            repeats
+        })
+        .collect();
+    let mut keep = vec![true; staged.len()];
+    for &at in repeats.iter().flatten() {
+        keep[at as usize] = false;
+    }
+    let blocks = blocks(staged.len());
+    let kept: Vec<usize> = blocks
+        .par_iter()
+        .map(|block| keep[block.clone()].iter().filter(|&&keep| keep).count())
+        .collect();
+    let mut rest = rows.grow(kept.iter().sum());
+    let mut outs = Vec::with_capacity(blocks.len());
+    for &kept in &kept {
+        let (out, after) = std::mem::take(&mut rest).split_at_mut(kept * arity);
+        outs.push(out);
+        rest = after;
+    }
+    blocks.into_par_iter().zip(outs).for_each(|(block, out)| {
+        let mut next = 0;
+        for at in block {
+            if keep[at] {
+                out[next..next + arity].copy_from_slice(staged.row(at));
+                next += arity;
+            }
+        }
+    });
+}
+
 /// The rows a round finds that its relation doesn't have: each once.
 #[derive(Debug)]
 pub(crate) struct Staged {
@@ -1332,7 +1436,14 @@ impl Staged {
     /// Rows it collected ([`Staged::collect`]) are added once each, unless `table` has
     /// them: what finds them is sized for every row at once, so it never grows.
     pub(crate) fn commit_last(&mut self, table: &mut Table) {
-        if self.collect && (table.bits.is_none() || self.overflowed) {
+        let many = self.rows.len() >= PARALLEL_COMMIT && self.rows.arity() > 0;
+        if self.collect
+            && (table.bits.is_none() || self.overflowed)
+            && many
+            && rayon::current_num_threads() > 1
+        {
+            add_distinct(&mut table.rows, &self.rows);
+        } else if self.collect && (table.bits.is_none() || self.overflowed) {
             let arity = self.rows.arity();
             let mut seen = Hashed::new(arity, table.len() + self.rows.len());
             for at in 0..table.len() {
@@ -1512,6 +1623,36 @@ mod tests {
         for row in [[999, 905], [0, 7], [3, 8]] {
             assert!(!table.insert(&row), "{row:?} is in");
         }
+    }
+
+    #[test]
+    fn a_last_commit_of_many_rows_adds_each_once_in_the_order_staged() {
+        let mut table = Table::new(3, None);
+        assert!(table.insert(&[7, 7, 7]));
+        let mut staged = Staged::new(3);
+        staged.collect(true);
+        let mut expected = vec![vec![7, 7, 7]];
+        let mut seen = std::collections::HashSet::from([vec![7, 7, 7]]);
+        for at in 0..(3 * PARALLEL_COMMIT as u32) {
+            // Every third row is one staged before, and one is the table's.
+            let row = if at % 3 == 2 {
+                [at / 3, 1, 2]
+            } else {
+                [at, at % 5, 9]
+            };
+            let row = if at == 1000 { [7, 7, 7] } else { row };
+            assert!(staged.stage(&table, &row));
+            if seen.insert(row.to_vec()) {
+                expected.push(row.to_vec());
+            }
+        }
+        staged.commit_last(&mut table);
+        let rows: Vec<Vec<u32>> = table
+            .rows()
+            .each(0..table.len())
+            .map(<[u32]>::to_vec)
+            .collect();
+        assert_eq!(rows, expected);
     }
 
     #[test]
