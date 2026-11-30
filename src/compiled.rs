@@ -25,41 +25,43 @@ use crate::{
 /// A program, compiled.
 pub(crate) struct CompiledProgram {
     /// The prelude its builtins are bound from.
-    prelude: Prelude,
+    pub(crate) prelude: Prelude,
     /// The relations it defines, in the order of their numbers.
-    predicates: Vec<String>,
-    strata: Vec<Stratum>,
+    pub(crate) predicates: Vec<String>,
+    /// Each relation's arity, by its number.
+    pub(crate) arities: Vec<usize>,
+    pub(crate) strata: Vec<Stratum>,
 }
 
-struct Stratum {
+pub(crate) struct Stratum {
     /// Its relations, and their numbers.
-    relations: Vec<(String, usize)>,
+    pub(crate) relations: Vec<(String, usize)>,
     /// The program's facts of them.
-    facts: Vec<(usize, FactTuple)>,
-    rules: Vec<CompiledRule>,
+    pub(crate) facts: Vec<(usize, FactTuple)>,
+    pub(crate) rules: Vec<CompiledRule>,
 }
 
-struct CompiledRule {
+pub(crate) struct CompiledRule {
     /// The rule's position in the program.
-    rule: usize,
+    pub(crate) rule: usize,
     /// The number of its head's relation.
-    head: usize,
+    pub(crate) head: usize,
     /// How its head's tuples are made of its body's solutions.
-    made: Made,
-    body: Body,
+    pub(crate) made: Made,
+    pub(crate) body: Body,
     /// The atoms of its body that read a relation of its own stratum, and the number of
     /// that relation: each reads the last round's tuples in a round of its own.
-    recursive: Vec<(usize, usize)>,
+    pub(crate) recursive: Vec<(usize, usize)>,
 }
 
 /// A head term, from a solution's slots.
-enum Projected {
+pub(crate) enum Projected {
     Slot(usize),
     Const(Value),
 }
 
 /// How a rule's head tuples are made of its body's solutions.
-enum Made {
+pub(crate) enum Made {
     /// One of each solution.
     Projected(Vec<Projected>),
     /// One of each group of solutions.
@@ -68,16 +70,16 @@ enum Made {
 
 /// An aggregating head: its solutions are grouped by its other terms, and each aggregate
 /// folds its variable's values over a group's distinct solutions.
-struct Aggregation {
-    terms: Vec<Aggregated>,
+pub(crate) struct Aggregation {
+    pub(crate) terms: Vec<Aggregated>,
     /// The slots of the body's named variables, if a sum needs the solutions themselves
     /// distinct: a count counts distinct values, and a minimum or maximum is the same over
     /// a value seen twice.
-    distinct: Option<Vec<usize>>,
+    pub(crate) distinct: Option<Vec<usize>>,
 }
 
 /// An aggregating head's term: a group's key, or an aggregate of a slot.
-enum Aggregated {
+pub(crate) enum Aggregated {
     Key(Projected),
     Of { aggregate: Aggregate, slot: usize },
 }
@@ -153,7 +155,7 @@ impl Aggregation {
 
 /// What an aggregate has folded of a group's values so far.
 #[derive(Clone, Copy)]
-enum Fold {
+pub(crate) enum Fold {
     Count(i64),
     Sum(i64),
     Min(i64),
@@ -161,7 +163,7 @@ enum Fold {
 }
 
 impl Fold {
-    fn new(aggregate: Aggregate) -> Self {
+    pub(crate) fn new(aggregate: Aggregate) -> Self {
         match aggregate {
             Aggregate::Count => Self::Count(0),
             Aggregate::Sum => Self::Sum(0),
@@ -171,7 +173,7 @@ impl Fold {
     }
 
     /// Folds in an integer: what every aggregate but a count reads.
-    fn add(&mut self, value: i64) {
+    pub(crate) fn add(&mut self, value: i64) {
         match self {
             Self::Count(_) => {}
             Self::Sum(sum) => *sum = sum.wrapping_add(value),
@@ -180,7 +182,7 @@ impl Fold {
         }
     }
 
-    fn value(self) -> Value {
+    pub(crate) fn value(self) -> Value {
         match self {
             Self::Count(n) | Self::Sum(n) | Self::Min(n) | Self::Max(n) => Value::integer(n),
         }
@@ -289,9 +291,14 @@ impl CompiledProgram {
                 rules,
             });
         }
+        let arities = predicates
+            .iter()
+            .map(|predicate| arity(program, predicate))
+            .collect();
         Ok(Self {
             prelude: prelude.clone(),
             predicates,
+            arities,
             strata: compiled,
         })
     }
@@ -306,6 +313,16 @@ impl CompiledProgram {
         store: &S,
         wanted: Option<&[&str]>,
     ) -> Result<Derived> {
+        // A relation the program derives that the prelude has facts of too is read from
+        // both, which only the evaluation over values does.
+        if let Some(facts) = store.numbered()
+            && !self
+                .predicates
+                .iter()
+                .any(|predicate| self.prelude.facts().has(predicate))
+        {
+            return crate::dense::evaluate(self, program, facts, wanted);
+        }
         let needed = wanted.map(|wanted| program.needed(wanted.iter().copied()));
         let mut derived = Derived::numbered(self.predicates.len());
         let mut staged: Vec<Distinct> = self
@@ -339,6 +356,24 @@ impl CompiledProgram {
         }
         Ok(derived)
     }
+}
+
+/// The arity of `predicate`, which `program` defines: checked the same in every head and
+/// fact by [`Program::strata`].
+fn arity(program: &Program, predicate: &str) -> usize {
+    program
+        .rules
+        .iter()
+        .find(|rule| rule.head.predicate == predicate)
+        .map(|rule| rule.head.args.len())
+        .or_else(|| {
+            program
+                .facts
+                .iter()
+                .find(|fact| fact.predicate == predicate)
+                .map(|fact| fact.args.len())
+        })
+        .expect("a predicate a program defines has a rule or a fact")
 }
 
 /// A stratum evaluated to its fixpoint.

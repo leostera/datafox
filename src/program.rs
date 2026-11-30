@@ -7,12 +7,16 @@
 //! previous round added.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use async_trait::async_trait;
 
+use crate::numbers::Numbering;
 use crate::relation::{Relation, RelationScan, Relations};
+use crate::table::Rows;
 use crate::{
     Atom, Clause, DatafoxClient, DatafoxConfig, DatafoxEnvironment, Error, FactEstimate,
     FactRequest, FactRequestMode, FactStore, FactTuple, Query, Result, Storage, TaggedTupleStream,
@@ -387,6 +391,67 @@ pub struct Derived {
     /// The tuples the last round added, under their delta names, while a stratum is
     /// evaluated.
     delta: Relations,
+    /// What an evaluation over numbers derived, if one did: its relations, where
+    /// `relations` has none.
+    numbers: Option<Box<DerivedNumbers>>,
+}
+
+/// What an evaluation over numbers derived: each relation's rows of numbers, decoded into
+/// tuples of values the first time something reads them as tuples.
+pub(crate) struct DerivedNumbers {
+    numbering: Numbering,
+    numbers: FxHashMap<String, usize>,
+    rows: Vec<Rows>,
+    decoded: Vec<OnceLock<Relation>>,
+}
+
+impl DerivedNumbers {
+    /// The relations `rows`, numbered by `numbering`, each named by `names`.
+    pub(crate) fn new(
+        numbering: Numbering,
+        names: impl IntoIterator<Item = (String, usize)>,
+        rows: Vec<Rows>,
+    ) -> Self {
+        Self {
+            numbering,
+            numbers: names.into_iter().collect(),
+            decoded: rows.iter().map(|_| OnceLock::new()).collect(),
+            rows,
+        }
+    }
+
+    fn number(&self, predicate: &str) -> Option<usize> {
+        self.numbers.get(predicate).copied()
+    }
+
+    /// The relation numbered `number`, as tuples of values.
+    fn relation(&self, number: usize) -> &Relation {
+        self.decoded[number].get_or_init(|| {
+            let rows = &self.rows[number];
+            let tuples = rows
+                .each(0..rows.len())
+                .map(|row| {
+                    row.iter()
+                        .map(|&number| self.numbering.value(number).into_owned())
+                        .collect()
+                })
+                .collect();
+            Relation::read_only(rows.arity(), tuples)
+        })
+    }
+}
+
+impl std::fmt::Debug for DerivedNumbers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sizes: BTreeMap<&str, usize> = self
+            .numbers
+            .iter()
+            .map(|(predicate, &number)| (predicate.as_str(), self.rows[number].len()))
+            .collect();
+        f.debug_struct("DerivedNumbers")
+            .field("relations", &sizes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The name a recursive atom reads the last round's tuples under.
@@ -401,6 +466,15 @@ impl Derived {
         Self {
             relations: Relations::numbered(relations),
             delta: Relations::default(),
+            numbers: None,
+        }
+    }
+
+    /// What an evaluation over numbers derived.
+    pub(crate) fn of_numbers(numbers: DerivedNumbers) -> Self {
+        Self {
+            numbers: Some(Box::new(numbers)),
+            ..Self::default()
         }
     }
 
@@ -423,17 +497,57 @@ impl Derived {
 
     /// Whether the program defines `predicate`.
     pub fn defines(&self, predicate: &str) -> bool {
-        self.relations.number(predicate).is_some()
+        match &self.numbers {
+            Some(numbers) => numbers.number(predicate).is_some(),
+            None => self.relations.number(predicate).is_some(),
+        }
     }
 
     /// The tuples of `predicate`, if the program defines it.
     pub fn tuples(&self, predicate: &str) -> &[FactTuple] {
-        self.relations.get(predicate).map_or(&[], Relation::tuples)
+        match &self.numbers {
+            Some(numbers) => numbers
+                .number(predicate)
+                .map_or(&[], |number| numbers.relation(number).tuples()),
+            None => self.relations.get(predicate).map_or(&[], Relation::tuples),
+        }
     }
 
     /// How many tuples `predicate` has.
     pub fn len(&self, predicate: &str) -> usize {
-        self.tuples(predicate).len()
+        match &self.numbers {
+            Some(numbers) => numbers
+                .number(predicate)
+                .map_or(0, |number| numbers.rows[number].len()),
+            None => self.tuples(predicate).len(),
+        }
+    }
+
+    /// The tuples of `predicate` that match `pattern`.
+    fn scan<'store, 'pattern>(
+        &'store self,
+        predicate: &str,
+        pattern: &'pattern [Option<Value>],
+    ) -> RelationScan<'store, 'pattern> {
+        match &self.numbers {
+            Some(numbers) => numbers
+                .number(predicate)
+                .map_or(RelationScan::Empty, |number| {
+                    numbers.relation(number).scan(pattern)
+                }),
+            None => self.relations.scan(predicate, pattern),
+        }
+    }
+
+    fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate {
+        match &self.numbers {
+            Some(numbers) => numbers
+                .number(predicate)
+                .map_or(FactEstimate::exact(0), |number| {
+                    numbers.relation(number).estimate(pattern)
+                }),
+            None => self.relations.estimate(predicate, pattern),
+        }
     }
 
     fn define(&mut self, predicate: &str) {
@@ -510,7 +624,7 @@ impl<S: FactStore + ?Sized> FactStore for Layered<'_, S> {
         if predicate.starts_with('\u{0}') {
             LayeredScan::Derived(self.derived.delta.scan(predicate, pattern))
         } else if self.derived.defines(predicate) {
-            LayeredScan::Derived(self.derived.relations.scan(predicate, pattern))
+            LayeredScan::Derived(self.derived.scan(predicate, pattern))
         } else {
             LayeredScan::Below(self.below.scan(predicate, pattern))
         }
@@ -520,7 +634,7 @@ impl<S: FactStore + ?Sized> FactStore for Layered<'_, S> {
         if predicate.starts_with('\u{0}') {
             self.derived.delta.estimate(predicate, pattern)
         } else if self.derived.defines(predicate) {
-            self.derived.relations.estimate(predicate, pattern)
+            self.derived.estimate(predicate, pattern)
         } else {
             self.below.estimate(predicate, pattern)
         }
@@ -540,19 +654,47 @@ impl<'a, S: Storage + ?Sized> LayeredStorage<'a, S> {
     }
 
     /// The relations in memory that hold `predicate`, if they do.
-    fn in_memory(&self, predicate: &str) -> Option<&Relations> {
+    fn in_memory(&self, predicate: &str) -> Option<InMemory<'_>> {
         if predicate.starts_with('\u{0}') {
-            Some(&self.derived.delta)
+            Some(InMemory::Delta(&self.derived.delta))
         } else if self.derived.defines(predicate) {
-            Some(&self.derived.relations)
+            Some(InMemory::Derived(self.derived))
         } else {
             None
         }
     }
 }
 
+/// Where a layered storage's relations in memory are.
+#[derive(Clone, Copy)]
+enum InMemory<'a> {
+    /// A round's new tuples, under their delta names.
+    Delta(&'a Relations),
+    Derived(&'a Derived),
+}
+
+impl<'a> InMemory<'a> {
+    fn scan<'pattern>(
+        self,
+        predicate: &str,
+        pattern: &'pattern [Option<Value>],
+    ) -> RelationScan<'a, 'pattern> {
+        match self {
+            Self::Delta(relations) => relations.scan(predicate, pattern),
+            Self::Derived(derived) => derived.scan(predicate, pattern),
+        }
+    }
+
+    fn estimate(self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate {
+        match self {
+            Self::Delta(relations) => relations.estimate(predicate, pattern),
+            Self::Derived(derived) => derived.estimate(predicate, pattern),
+        }
+    }
+}
+
 /// The tuples of `relations` a request asks for.
-fn answer(relations: &Relations, request: &FactRequest) -> Vec<FactTuple> {
+fn answer(relations: InMemory<'_>, request: &FactRequest) -> Vec<FactTuple> {
     let pattern = request.pattern_options();
     let limit = match request.mode {
         FactRequestMode::Tuples => request.hints.limit,

@@ -58,6 +58,8 @@ pub(crate) enum Known {
     /// Holds exactly when its arguments are the same value: `=` and `eq`. A body may look
     /// an atom up by it instead of testing after it.
     Equality,
+    /// Holds exactly when its arguments are different values: `!=`.
+    Inequality,
     /// `matchesRegex` (`negated: false`) or `notMatchesRegex`: whether a string matches a
     /// pattern. A body compiles a constant pattern once.
     Regex {
@@ -257,7 +259,7 @@ fn default_relations() -> Vec<BinaryRelation> {
     vec![
         BinaryRelation::from_bool("=", |left, right| left == right).known(Known::Equality),
         BinaryRelation::from_bool("eq", |left, right| left == right).known(Known::Equality),
-        BinaryRelation::from_bool("!=", |left, right| left != right),
+        BinaryRelation::from_bool("!=", |left, right| left != right).known(Known::Inequality),
         BinaryRelation::from_bool("<", |left, right| {
             values_are_ordered_compatibly(left, right) && left < right
         }),

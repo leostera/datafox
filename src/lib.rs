@@ -43,11 +43,14 @@ mod ast;
 mod body;
 mod client;
 mod compiled;
+mod dense;
 mod diagnostic;
 pub mod error;
 mod evaluator;
 mod lookups;
+mod numbers;
 mod parser;
+mod pipeline;
 mod plan;
 mod prelude;
 mod pretty;
@@ -55,6 +58,7 @@ mod program;
 mod relation;
 mod storage;
 mod substitution;
+mod table;
 mod term;
 mod unify;
 mod universe;
@@ -78,7 +82,7 @@ pub use program::{
 };
 pub use storage::{
     AtomRole, FactEstimate, FactRequest, FactRequestHints, FactRequestMode, FactScan, FactStore,
-    FactTuple, InMemoryStorage, PatternValue, Projection, SnapshotSelector, Storage,
+    FactTuple, InMemoryStorage, NumberedFacts, PatternValue, Projection, SnapshotSelector, Storage,
     TaggedTupleStream, TupleStream, finished_stream, matches_pattern,
 };
 pub use substitution::Substitution;

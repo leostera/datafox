@@ -578,7 +578,7 @@ fn lower_term(plan: &ExecutablePlan<'_>, term: &PlannedTerm) -> Term {
 
 /// An expression whose variables are bound.
 #[derive(Clone)]
-enum Expr {
+pub(crate) enum Expr {
     Value(Value),
     Slot(usize),
     /// `_`, where a builtin reads a value: an error, if it's ever evaluated.
@@ -627,7 +627,7 @@ impl Expr {
         }
     }
 
-    fn reads(&self, into: &mut Vec<usize>) {
+    pub(crate) fn reads(&self, into: &mut Vec<usize>) {
         match self {
             Self::Slot(slot) => into.push(*slot),
             Self::Op { left, right, .. } => {
@@ -641,7 +641,7 @@ impl Expr {
 
 /// A column of an atom, as a step reads it.
 #[derive(Clone)]
-enum Arg {
+pub(crate) enum Arg {
     Const(Value),
     /// A slot an earlier step bound.
     Bound(usize),
@@ -657,16 +657,16 @@ enum Arg {
 }
 
 /// An atom as a step reads it.
-struct Atom {
-    predicate: String,
-    source: Source,
-    args: Vec<Arg>,
+pub(crate) struct Atom {
+    pub(crate) predicate: String,
+    pub(crate) source: Source,
+    pub(crate) args: Vec<Arg>,
     /// The columns known before it's read, for a derived relation's index.
     columns: Columns,
     /// Whether the prelude has facts of it.
-    prelude: bool,
+    pub(crate) prelude: bool,
     /// Whether it reads only the last round's tuples of its relation.
-    delta: bool,
+    pub(crate) delta: bool,
 }
 
 impl Atom {
@@ -774,7 +774,7 @@ impl Atom {
     }
 }
 
-enum Step {
+pub(crate) enum Step {
     Scan {
         atom: Atom,
         /// Nothing after it reads what it binds: one tuple that agrees is enough.
@@ -790,7 +790,7 @@ enum Step {
 }
 
 /// What a builtin step tests.
-enum Test {
+pub(crate) enum Test {
     /// Calls the relation.
     Relation(BinaryRelation),
     /// Whether a string matches a constant pattern (`negated: false`), or doesn't:
@@ -834,6 +834,15 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    /// How many slots its frame has: one for each of the body's variables.
+    pub(crate) fn slots(&self) -> usize {
+        self.slots
+    }
+
     /// Each derived relation it reads by known columns, and those columns: the indexes it
     /// needs prepared before it runs.
     pub(crate) fn indexes(&self) -> impl Iterator<Item = (usize, Columns)> + '_ {

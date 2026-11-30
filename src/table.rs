@@ -1,0 +1,732 @@
+//! Relations as rows of numbers ([`crate::numbers`]): a row is its relation's arity of
+//! numbers, and all of a relation's rows are one array, in the order they were added.
+//!
+//! - [`Table`]: a derived relation, each row once, with chained indexes kept up to date as
+//!   rows are added, for lookups while it grows.
+//! - [`Grouped`]: a complete relation's rows grouped by some of their columns, each group's
+//!   rows next to each other, for lookups once it's complete.
+//! - [`Stored`]: a store's relation, complete, with the groupings evaluations built of it.
+//! - [`Staged`]: what a round finds that its relation doesn't have yet.
+//!
+//! Rows are hashed only to find them, never to resist an adversary, so with a fast hash.
+//! Every lookup compares the rows it finds with what it looks for, so a collision costs a
+//! comparison, never a wrong answer.
+
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+
+use hashbrown::HashTable;
+
+use crate::numbers::NUMBERED;
+
+/// The end of a chain: no row.
+const NONE: u32 = u32::MAX;
+
+const MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// A multiply that folds its high half into its low: every bit of `word` reaches every bit
+/// of the hash, which a table needs of both its ends.
+#[inline]
+fn fold(word: u64) -> u64 {
+    let wide = u128::from(word) * u128::from(MULTIPLIER);
+    // Truncations, on purpose: the hash is the low half folded with the high.
+    #[allow(clippy::cast_possible_truncation)]
+    let (low, high) = (wide as u64, (wide >> 64) as u64);
+    low ^ high
+}
+
+/// The hash of some numbers, in order: of a row, or of the key a lookup knows.
+#[inline]
+pub(crate) fn hash_row(row: &[u32]) -> u64 {
+    match row {
+        [] => fold(0x51ed_270b_27e5_7a63),
+        [a] => fold(u64::from(*a)),
+        [a, b] => fold(u64::from(*a) | (u64::from(*b) << 32)),
+        _ => row.chunks(2).fold(0, |hash, pair| {
+            let high = pair.get(1).map_or(0, |&b| u64::from(b) << 32);
+            fold(hash ^ (u64::from(pair[0]) | high))
+        }),
+    }
+}
+
+/// The hash of the numbers in `columns` of `row`, as [`hash_row`] hashes them as a key.
+#[inline]
+fn hash_columns(row: &[u32], columns: &[usize]) -> u64 {
+    let mut key = [0_u32; 8];
+    if columns.len() <= key.len() {
+        for (slot, &column) in key.iter_mut().zip(columns) {
+            *slot = row[column];
+        }
+        hash_row(&key[..columns.len()])
+    } else {
+        let key: Vec<u32> = columns.iter().map(|&column| row[column]).collect();
+        hash_row(&key)
+    }
+}
+
+/// Whether `row` has `key` in `columns`.
+#[inline]
+fn has_key(row: &[u32], columns: &[usize], key: &[u32]) -> bool {
+    columns
+        .iter()
+        .zip(key)
+        .all(|(&column, &number)| row[column] == number)
+}
+
+/// Rows of `arity` numbers, in the order added.
+#[derive(Debug, Clone)]
+pub(crate) struct Rows {
+    arity: usize,
+    numbers: Vec<u32>,
+    /// How many: rows of no columns have no numbers to count.
+    len: usize,
+}
+
+impl Rows {
+    pub(crate) fn new(arity: usize) -> Self {
+        Self {
+            arity,
+            numbers: Vec::new(),
+            len: 0,
+        }
+    }
+
+    pub(crate) fn arity(&self) -> usize {
+        self.arity
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(crate) fn row(&self, at: usize) -> &[u32] {
+        &self.numbers[at * self.arity..(at + 1) * self.arity]
+    }
+
+    /// The rows in `range`, in order.
+    #[inline]
+    pub(crate) fn each(&self, range: Range<usize>) -> Each<'_> {
+        Each::new(
+            &self.numbers[range.start * self.arity..range.end * self.arity],
+            self.arity,
+            range.len(),
+        )
+    }
+
+    pub(crate) fn push(&mut self, row: &[u32]) {
+        debug_assert_eq!(row.len(), self.arity, "a row has its relation's arity");
+        self.numbers.extend_from_slice(row);
+        self.len += 1;
+    }
+
+    /// Adds a row of `numbers`, which are its arity.
+    pub(crate) fn push_numbers(&mut self, numbers: impl IntoIterator<Item = u32>) {
+        let before = self.numbers.len();
+        self.numbers.extend(numbers);
+        debug_assert_eq!(
+            self.numbers.len() - before,
+            self.arity,
+            "a row has its relation's arity"
+        );
+        self.len += 1;
+    }
+
+    pub(crate) fn reserve(&mut self, rows: usize) {
+        self.numbers.reserve(rows * self.arity);
+    }
+
+    fn clear(&mut self) {
+        self.numbers.clear();
+        self.len = 0;
+    }
+}
+
+/// Rows, one after another in an array of numbers.
+#[derive(Clone)]
+pub(crate) struct Each<'r> {
+    numbers: &'r [u32],
+    arity: usize,
+    left: usize,
+}
+
+impl<'r> Each<'r> {
+    /// The `rows` rows of `arity` numbers in `numbers`.
+    #[inline]
+    pub(crate) fn new(numbers: &'r [u32], arity: usize, rows: usize) -> Self {
+        debug_assert_eq!(numbers.len(), arity * rows, "whole rows");
+        Self {
+            numbers,
+            arity,
+            left: rows,
+        }
+    }
+}
+
+impl<'r> Iterator for Each<'r> {
+    type Item = &'r [u32];
+
+    #[inline]
+    fn next(&mut self) -> Option<&'r [u32]> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        let (row, rest) = self.numbers.split_at(self.arity);
+        self.numbers = rest;
+        Some(row)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+/// A growing relation's rows by the numbers in some of their columns: each key's rows,
+/// newest first, as a chain through the rows added before them.
+#[derive(Debug, Clone)]
+pub(crate) struct Chains {
+    columns: Vec<usize>,
+    /// The newest row of each key.
+    newest: HashTable<u32>,
+    /// Each row's previous row of the same key, or [`NONE`].
+    previous: Vec<u32>,
+}
+
+impl Chains {
+    fn new(columns: Vec<usize>, rows: &Rows) -> Self {
+        let mut chains = Self {
+            columns,
+            newest: HashTable::new(),
+            previous: Vec::with_capacity(rows.len()),
+        };
+        for at in 0..rows.len() {
+            chains.add(rows, u32::try_from(at).expect("fewer than 2^32 rows"));
+        }
+        chains
+    }
+
+    pub(crate) fn columns(&self) -> &[usize] {
+        &self.columns
+    }
+
+    /// Adds the row at `at` of `rows`, the newest.
+    fn add(&mut self, rows: &Rows, at: u32) {
+        let Self {
+            columns,
+            newest,
+            previous,
+        } = self;
+        let row = rows.row(at as usize);
+        let hash = hash_columns(row, columns);
+        let same = |&other: &u32| {
+            let other = rows.row(other as usize);
+            columns.iter().all(|&column| other[column] == row[column])
+        };
+        if let Some(newest) = newest.find_mut(hash, same) {
+            previous.push(*newest);
+            *newest = at;
+        } else {
+            previous.push(NONE);
+            newest.insert_unique(hash, at, |&other| {
+                hash_columns(rows.row(other as usize), columns)
+            });
+        }
+    }
+
+    /// The positions of the rows among `range` of `rows` whose key is `key`, newest first.
+    #[inline]
+    pub(crate) fn walk<'c>(&'c self, rows: &Rows, key: &[u32], range: Range<usize>) -> Walk<'c> {
+        let columns = &self.columns;
+        let next = self
+            .newest
+            .find(hash_row(key), |&at| {
+                has_key(rows.row(at as usize), columns, key)
+            })
+            .copied()
+            .unwrap_or(NONE);
+        Walk {
+            previous: &self.previous,
+            next,
+            range,
+        }
+    }
+}
+
+/// The positions of one key's rows within a range, newest first.
+pub(crate) struct Walk<'c> {
+    previous: &'c [u32],
+    next: u32,
+    range: Range<usize>,
+}
+
+impl Iterator for Walk<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        while self.next != NONE {
+            let at = self.next as usize;
+            if at < self.range.start {
+                self.next = NONE;
+                return None;
+            }
+            self.next = self.previous[at];
+            if at < self.range.end {
+                return Some(at);
+            }
+        }
+        None
+    }
+}
+
+/// A complete relation's rows grouped by the numbers in some of their columns: each key's
+/// rows next to each other, in the order they were added.
+#[derive(Debug)]
+pub(crate) struct Grouped {
+    arity: usize,
+    columns: Vec<usize>,
+    by: By,
+    /// Where each group starts, in rows; the last is how many rows there are.
+    starts: Vec<u32>,
+    /// Every row, by group.
+    rows: Vec<u32>,
+}
+
+/// How a key finds its group.
+#[derive(Debug)]
+enum By {
+    /// One column of integers below the number of groups: group `n` is the rows whose
+    /// column is `n`, so a key is its group.
+    Number,
+    /// The key's hash: `keys` has each group's key, one after another.
+    Hash {
+        groups: HashTable<u32>,
+        keys: Vec<u32>,
+    },
+}
+
+/// A relation's numbers are dense enough to group by directly when the largest is below
+/// this many times its rows, plus a few thousand: then the groups take no more room than
+/// a few numbers a row.
+const DENSE: usize = 4;
+
+impl Grouped {
+    /// `rows`, grouped by `columns`, which are some of theirs.
+    pub(crate) fn new(rows: &Rows, columns: Vec<usize>) -> Self {
+        debug_assert!(!columns.is_empty(), "a grouping is by a key");
+        let arity = rows.arity();
+        let all = rows.each(0..rows.len());
+        let dense = match columns[..] {
+            [column] => {
+                let largest = all.clone().map(|row| row[column]).max();
+                largest.map_or(Some(0), |largest| {
+                    let groups = largest as usize + 1;
+                    (largest < NUMBERED && groups <= DENSE * rows.len() + 4096).then_some(groups)
+                })
+            }
+            _ => None,
+        };
+        // The group of each row, and how many rows each group has.
+        let mut group_of: Vec<u32> = Vec::with_capacity(rows.len());
+        let (by, counts) = if let Some(groups) = dense {
+            let mut counts = vec![0_u32; groups];
+            for row in all {
+                let group = row[columns[0]];
+                counts[group as usize] += 1;
+                group_of.push(group);
+            }
+            (By::Number, counts)
+        } else {
+            let mut groups = HashTable::new();
+            let mut keys: Vec<u32> = Vec::new();
+            let mut counts: Vec<u32> = Vec::new();
+            let width = columns.len();
+            for row in all {
+                let hash = hash_columns(row, &columns);
+                let same = |&group: &u32| {
+                    let key = &keys[group as usize * width..][..width];
+                    has_key(row, &columns, key)
+                };
+                let group = if let Some(&group) = groups.find(hash, same) {
+                    group
+                } else {
+                    let group = u32::try_from(counts.len()).expect("fewer than 2^32 groups");
+                    keys.extend(columns.iter().map(|&column| row[column]));
+                    counts.push(0);
+                    groups.insert_unique(hash, group, |&group| {
+                        hash_row(&keys[group as usize * width..][..width])
+                    });
+                    group
+                };
+                counts[group as usize] += 1;
+                group_of.push(group);
+            }
+            (By::Hash { groups, keys }, counts)
+        };
+        let mut starts = Vec::with_capacity(counts.len() + 1);
+        let mut total = 0_u32;
+        for count in counts {
+            starts.push(total);
+            total += count;
+        }
+        starts.push(total);
+        let mut next = starts.clone();
+        let mut grouped = vec![0_u32; rows.len() * arity];
+        for (row, &group) in rows.each(0..rows.len()).zip(&group_of) {
+            let at = &mut next[group as usize];
+            grouped[*at as usize * arity..][..arity].copy_from_slice(row);
+            *at += 1;
+        }
+        Self {
+            arity,
+            columns,
+            by,
+            starts,
+            rows: grouped,
+        }
+    }
+
+    pub(crate) fn columns(&self) -> &[usize] {
+        &self.columns
+    }
+
+    pub(crate) fn arity(&self) -> usize {
+        self.arity
+    }
+
+    /// The numbers of the rows whose key is `key`, one row after another.
+    #[inline]
+    pub(crate) fn lookup(&self, key: &[u32]) -> &[u32] {
+        let group = match &self.by {
+            By::Number => key[0] as usize,
+            By::Hash { groups, keys } => {
+                let width = self.columns.len();
+                let same = |&group: &u32| &keys[group as usize * width..][..width] == key;
+                match groups.find(hash_row(key), same) {
+                    Some(&group) => group as usize,
+                    None => return &[],
+                }
+            }
+        };
+        if group + 1 >= self.starts.len() {
+            return &[];
+        }
+        let (start, end) = (self.starts[group] as usize, self.starts[group + 1] as usize);
+        &self.rows[start * self.arity..end * self.arity]
+    }
+
+    /// How many rows have `key`.
+    pub(crate) fn count(&self, key: &[u32]) -> usize {
+        self.lookup(key).len() / self.arity.max(1)
+    }
+}
+
+/// The grouping by `columns` in `groupings`, built from `rows` and kept if there's none.
+fn grouping(groupings: &mut Vec<Arc<Grouped>>, rows: &Rows, columns: &[usize]) -> Arc<Grouped> {
+    if let Some(grouped) = groupings
+        .iter()
+        .find(|grouped| grouped.columns() == columns)
+    {
+        return Arc::clone(grouped);
+    }
+    let grouped = Arc::new(Grouped::new(rows, columns.to_vec()));
+    groupings.push(Arc::clone(&grouped));
+    grouped
+}
+
+/// A derived relation: each row once, with what its lookups read.
+#[derive(Debug)]
+pub(crate) struct Table {
+    rows: Rows,
+    /// Each row's position, by its hash: each row once.
+    members: HashTable<u32>,
+    /// By the columns a lookup knows while it grows, kept up to date as rows are added.
+    chains: Vec<Chains>,
+    /// By the columns a lookup knows once it's complete: built when one first needs it,
+    /// and only then.
+    groupings: Vec<Arc<Grouped>>,
+}
+
+impl Table {
+    pub(crate) fn new(arity: usize) -> Self {
+        Self {
+            rows: Rows::new(arity),
+            members: HashTable::new(),
+            chains: Vec::new(),
+            groupings: Vec::new(),
+        }
+    }
+
+    pub(crate) fn rows(&self) -> &Rows {
+        &self.rows
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Its rows, without what finds them.
+    pub(crate) fn into_rows(self) -> Rows {
+        self.rows
+    }
+
+    /// Whether it has `row`, whose [`hash_row`] is `hash`.
+    #[inline]
+    pub(crate) fn contains(&self, hash: u64, row: &[u32]) -> bool {
+        let rows = &self.rows;
+        self.members
+            .find(hash, |&at| rows.row(at as usize) == row)
+            .is_some()
+    }
+
+    /// Adds `row`, whose [`hash_row`] is `hash`, known not to be in it.
+    pub(crate) fn push_new(&mut self, hash: u64, row: &[u32]) {
+        debug_assert!(!self.contains(hash, row), "a row is added once");
+        debug_assert!(
+            self.groupings.is_empty(),
+            "a relation is grouped once it's complete"
+        );
+        let at = u32::try_from(self.rows.len()).expect("fewer than 2^32 rows");
+        self.rows.push(row);
+        let rows = &self.rows;
+        self.members
+            .insert_unique(hash, at, |&at| hash_row(rows.row(at as usize)));
+        for chains in &mut self.chains {
+            chains.add(rows, at);
+        }
+    }
+
+    /// Adds `row`: whether it's new.
+    pub(crate) fn insert(&mut self, row: &[u32]) -> bool {
+        let hash = hash_row(row);
+        if self.contains(hash, row) {
+            return false;
+        }
+        self.push_new(hash, row);
+        true
+    }
+
+    /// Makes room for `rows` more rows.
+    pub(crate) fn reserve(&mut self, rows: usize) {
+        self.rows.reserve(rows);
+        let all = &self.rows;
+        self.members
+            .reserve(rows, |&at| hash_row(all.row(at as usize)));
+        for chains in &mut self.chains {
+            chains.previous.reserve(rows);
+        }
+    }
+
+    /// The index of the chains by `columns`, built if there are none yet: what
+    /// [`Table::chains`] reads.
+    pub(crate) fn chained(&mut self, columns: &[usize]) -> usize {
+        if let Some(at) = self
+            .chains
+            .iter()
+            .position(|chains| chains.columns() == columns)
+        {
+            return at;
+        }
+        self.chains.push(Chains::new(columns.to_vec(), &self.rows));
+        self.chains.len() - 1
+    }
+
+    pub(crate) fn chains(&self, at: usize) -> &Chains {
+        &self.chains[at]
+    }
+
+    /// Its rows grouped by `columns`, once it's complete: built the first time.
+    pub(crate) fn grouped(&mut self, columns: &[usize]) -> Arc<Grouped> {
+        grouping(&mut self.groupings, &self.rows, columns)
+    }
+
+    /// Marks it complete: no row is added after, so what finds rows as they're added goes.
+    pub(crate) fn complete(&mut self) {
+        self.chains = Vec::new();
+    }
+}
+
+/// A store's relation, of one arity: its rows as numbers, and the groupings evaluations
+/// built of them, kept for the evaluations after.
+#[derive(Debug)]
+pub(crate) struct Stored {
+    rows: Rows,
+    groupings: Mutex<Vec<Arc<Grouped>>>,
+}
+
+impl Stored {
+    pub(crate) fn new(rows: Rows) -> Self {
+        Self {
+            rows,
+            groupings: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn rows(&self) -> &Rows {
+        &self.rows
+    }
+
+    /// Its rows grouped by `columns`: built the first time an evaluation asks.
+    pub(crate) fn grouped(&self, columns: &[usize]) -> Arc<Grouped> {
+        let mut groupings = self
+            .groupings
+            .lock()
+            .expect("groupings are never locked across a panic");
+        grouping(&mut groupings, &self.rows, columns)
+    }
+}
+
+/// The rows a round finds that its relation doesn't have: each once, with its hash.
+#[derive(Debug)]
+pub(crate) struct Staged {
+    rows: Rows,
+    hashes: Vec<u64>,
+    members: HashTable<u32>,
+}
+
+impl Staged {
+    pub(crate) fn new(arity: usize) -> Self {
+        Self {
+            rows: Rows::new(arity),
+            hashes: Vec::new(),
+            members: HashTable::new(),
+        }
+    }
+
+    /// Each row, in the order staged.
+    pub(crate) fn rows(&self) -> &Rows {
+        &self.rows
+    }
+
+    /// Where `row`, whose [`hash_row`] is `hash`, is among the rows staged, staging it if
+    /// it isn't: and whether it's new.
+    pub(crate) fn position(&mut self, hash: u64, row: &[u32]) -> (u32, bool) {
+        let rows = &self.rows;
+        if let Some(&at) = self.members.find(hash, |&at| rows.row(at as usize) == row) {
+            return (at, false);
+        }
+        let at = u32::try_from(self.rows.len()).expect("fewer than 2^32 staged rows");
+        self.rows.push(row);
+        self.hashes.push(hash);
+        let hashes = &self.hashes;
+        self.members
+            .insert_unique(hash, at, |&at| hashes[at as usize]);
+        (at, true)
+    }
+
+    /// Adds `row`, whose [`hash_row`] is `hash`, unless it has it: whether it's new.
+    #[inline]
+    pub(crate) fn insert(&mut self, hash: u64, row: &[u32]) -> bool {
+        self.position(hash, row).1
+    }
+
+    /// Adds each row it has to `table`, which has none of them, in the order staged, and
+    /// empties it: returns the positions the rows were added at.
+    ///
+    /// The next round stages about as many rows as this one did: a table that size grows
+    /// little, and stays as near the cache as this round's, where the largest round's
+    /// table, kept, wouldn't for the smaller rounds after it.
+    pub(crate) fn commit(&mut self, table: &mut Table) -> Range<usize> {
+        let start = table.len();
+        table.reserve(self.rows.len());
+        for (row, &hash) in self.rows.each(0..self.rows.len()).zip(&self.hashes) {
+            table.push_new(hash, row);
+        }
+        self.members = HashTable::with_capacity(self.rows.len());
+        self.rows.clear();
+        self.hashes.clear();
+        start..table.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(arity: usize, all: &[&[u32]]) -> Rows {
+        let mut rows = Rows::new(arity);
+        for row in all {
+            rows.push(row);
+        }
+        rows
+    }
+
+    #[test]
+    fn a_row_is_kept_once() {
+        let mut table = Table::new(2);
+        assert!(table.insert(&[1, 2]));
+        assert!(!table.insert(&[1, 2]));
+        assert!(table.insert(&[2, 1]));
+        assert_eq!(table.len(), 2);
+        assert!(table.contains(hash_row(&[2, 1]), &[2, 1]));
+        assert!(!table.contains(hash_row(&[1, 1]), &[1, 1]));
+    }
+
+    #[test]
+    fn a_relation_of_no_columns_holds_one_row_at_most() {
+        let mut table = Table::new(0);
+        assert!(table.insert(&[]));
+        assert!(!table.insert(&[]));
+        assert_eq!(table.rows().each(0..table.len()).count(), 1);
+    }
+
+    #[test]
+    fn chains_find_a_keys_rows_in_a_range_newest_first() {
+        let mut table = Table::new(2);
+        table.insert(&[1, 10]);
+        table.insert(&[2, 20]);
+        let chains = table.chained(&[0]);
+        table.insert(&[1, 11]);
+        table.insert(&[1, 12]);
+        let rows = table.rows();
+        let walk = |range| -> Vec<usize> { table.chains(chains).walk(rows, &[1], range).collect() };
+        assert_eq!(walk(0..4), [3, 2, 0]);
+        assert_eq!(walk(1..3), [2]);
+        assert_eq!(walk(3..4), [3]);
+        assert!(table.chains(chains).walk(rows, &[9], 0..4).next().is_none());
+    }
+
+    #[test]
+    fn a_grouping_finds_a_keys_rows_in_the_order_added() {
+        let pairs = rows(2, &[&[3, 1], &[1, 2], &[3, 3], &[0, 4]]);
+        let by_first = Grouped::new(&pairs, vec![0]);
+        assert!(
+            matches!(by_first.by, By::Number),
+            "small numbers group directly"
+        );
+        assert_eq!(by_first.lookup(&[3]), [3, 1, 3, 3]);
+        assert_eq!(by_first.lookup(&[1]), [1, 2]);
+        assert!(by_first.lookup(&[2]).is_empty());
+        assert!(by_first.lookup(&[99]).is_empty());
+        let both = Grouped::new(&pairs, vec![0, 1]);
+        assert_eq!(both.lookup(&[3, 3]), [3, 3]);
+        assert!(both.lookup(&[3, 2]).is_empty());
+        let sparse = rows(1, &[&[NUMBERED + 5], &[7], &[NUMBERED + 5]]);
+        let by_number = Grouped::new(&sparse, vec![0]);
+        assert!(
+            matches!(by_number.by, By::Hash { .. }),
+            "a dictionary's numbers hash"
+        );
+        assert_eq!(by_number.count(&[NUMBERED + 5]), 2);
+        assert_eq!(by_number.count(&[7]), 1);
+        assert_eq!(by_number.count(&[8]), 0);
+    }
+
+    #[test]
+    fn staged_rows_are_committed_once_each() {
+        let mut table = Table::new(1);
+        table.insert(&[1]);
+        let mut staged = Staged::new(1);
+        assert!(staged.insert(hash_row(&[2]), &[2]));
+        assert!(!staged.insert(hash_row(&[2]), &[2]));
+        assert!(staged.insert(hash_row(&[3]), &[3]));
+        assert_eq!(staged.commit(&mut table), 1..3);
+        assert!(staged.rows().is_empty());
+        assert!(table.contains(hash_row(&[3]), &[3]));
+    }
+}

@@ -50,6 +50,16 @@ pub(crate) struct Relation {
 }
 
 impl Relation {
+    /// A relation of `tuples`, each of `arity` values and each once, only to be scanned:
+    /// it has no table of its tuples to keep them once as they're added.
+    pub(crate) fn read_only(arity: usize, tuples: Vec<FactTuple>) -> Self {
+        Self {
+            tuples,
+            columns: (0..arity).map(|_| OnceLock::new()).collect(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn tuples(&self) -> &[FactTuple] {
         &self.tuples
     }

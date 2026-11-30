@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::slice;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use hashbrown::HashTable;
@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::debug;
 
+use crate::numbers::{Dictionary, own_number};
+use crate::table::{Rows, Stored};
 use crate::{Result, Value};
 
 pub type FactTuple = Vec<Value>;
@@ -226,6 +228,70 @@ pub trait FactStore: Send + Sync {
     ) -> Self::Scan<'store, 'pattern>;
 
     fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate;
+
+    /// The store's facts as numbers, if it keeps them so: an evaluation over a store that
+    /// has them reads these, rather than scanning tuples of values and numbering each
+    /// value it reads. `None` unless the store says otherwise.
+    fn numbered(&self) -> Option<&NumberedFacts> {
+        None
+    }
+}
+
+/// A store's facts as numbers ([`FactStore::numbered`]): each relation's rows of numbers,
+/// the dictionary that numbers their values, and what evaluations built to find the rows,
+/// kept for the evaluations after them. Only datafox's stores build them, for now.
+#[derive(Debug)]
+pub struct NumberedFacts {
+    dictionary: Arc<Dictionary>,
+    /// Each predicate's rows, one relation for each arity its tuples have.
+    relations: BTreeMap<String, Vec<Arc<Stored>>>,
+}
+
+impl NumberedFacts {
+    /// `relations`, numbered.
+    fn of(relations: &BTreeMap<String, StoredRelation>) -> Self {
+        let mut dictionary = Dictionary::default();
+        let mut numbered = BTreeMap::new();
+        for (predicate, relation) in relations {
+            let mut by_arity: Vec<Rows> = Vec::new();
+            for tuple in &relation.tuples {
+                let at = match by_arity.iter().position(|rows| rows.arity() == tuple.len()) {
+                    Some(at) => at,
+                    None => {
+                        by_arity.push(Rows::new(tuple.len()));
+                        by_arity.len() - 1
+                    }
+                };
+                by_arity[at].push_numbers(
+                    tuple
+                        .iter()
+                        .map(|value| own_number(value).unwrap_or_else(|| dictionary.number(value))),
+                );
+            }
+            let stored = by_arity
+                .into_iter()
+                .map(|rows| Arc::new(Stored::new(rows)))
+                .collect();
+            numbered.insert(predicate.clone(), stored);
+        }
+        Self {
+            dictionary: Arc::new(dictionary),
+            relations: numbered,
+        }
+    }
+
+    /// The dictionary that numbers the values the store's rows don't number themselves.
+    pub(crate) fn dictionary(&self) -> &Arc<Dictionary> {
+        &self.dictionary
+    }
+
+    /// The rows of `predicate` that have `arity` columns, if it has any.
+    pub(crate) fn relation(&self, predicate: &str, arity: usize) -> Option<&Arc<Stored>> {
+        self.relations
+            .get(predicate)?
+            .iter()
+            .find(|stored| stored.rows().arity() == arity)
+    }
 }
 
 /// Facts by predicate, each predicate's tuples in the order they were inserted.
@@ -236,6 +302,9 @@ pub trait FactStore: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryStorage {
     relations: BTreeMap<String, StoredRelation>,
+    /// Its facts as numbers, numbered the first time an evaluation asks, until a fact is
+    /// added.
+    numbered: OnceLock<Arc<NumberedFacts>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -434,6 +503,7 @@ impl InMemoryStorage {
     }
 
     pub fn insert(&mut self, predicate: impl Into<String>, tuple: FactTuple) {
+        self.numbered.take();
         self.relations
             .entry(predicate.into())
             .or_default()
@@ -574,6 +644,10 @@ where
     fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate {
         (**self).estimate(predicate, pattern)
     }
+
+    fn numbered(&self) -> Option<&NumberedFacts> {
+        (**self).numbered()
+    }
 }
 
 impl FactStore for InMemoryStorage {
@@ -602,6 +676,13 @@ impl FactStore for InMemoryStorage {
                 pattern,
             },
         }
+    }
+
+    fn numbered(&self) -> Option<&NumberedFacts> {
+        Some(
+            self.numbered
+                .get_or_init(|| Arc::new(NumberedFacts::of(&self.relations))),
+        )
     }
 
     fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate {
