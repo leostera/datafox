@@ -11,13 +11,12 @@ use datafox_bench::workload::{Column, Program};
 use rustc_hash::FxHashMap;
 
 fn main() {
-    if let Err(error) = run() {
-        eprintln!("datafox: {error}");
-        std::process::exit(1);
-    }
+    let Err(error) = run();
+    eprintln!("datafox: {error}");
+    std::process::exit(1);
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run() -> Result<std::convert::Infallible, Box<dyn std::error::Error>> {
     let args = runner::args();
     let source_path = args
         .source
@@ -53,8 +52,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         written?;
         report.write_ms = write_ms;
     }
-    runner::finish(&report);
-    Ok(())
+    runner::finish(&report)
 }
 
 fn default_source(program: &Program) -> PathBuf {

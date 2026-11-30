@@ -75,12 +75,20 @@ pub fn timed<T>(run: impl FnOnce() -> T) -> (T, f64) {
     (value, start.elapsed().as_secs_f64() * 1000.0)
 }
 
-/// Prints `report` as the runner's last line.
-pub fn finish(report: &Report) {
-    println!(
+/// Prints `report` as the runner's last line, then ends the process: the answer is out,
+/// and freeing what the engine built isn't part of the time to it. Every Rust runner ends
+/// here, so none pays for its destructors and none is spared them.
+pub fn finish(report: &Report) -> ! {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(
+        stdout,
         "{}",
         serde_json::to_string(report).expect("a report is JSON")
-    );
+    )
+    .and_then(|()| stdout.flush())
+    .expect("the report is written");
+    std::process::exit(0)
 }
 
 /// Exits with `message` when a runner doesn't implement `program`.
