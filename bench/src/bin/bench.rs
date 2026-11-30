@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! bench run [--workloads tc-chain,reach] [--sizes s,m] [--engines datafox,souffle]
-//!           [--runs 5] [--warmup 1] [--timeout 300] [--machine mac_studio] [--name NAME]
+//!           [--runs 5] [--warmup 1] [--timeout 300] [--threads 1|N|all]
+//!           [--machine mac_studio] [--name NAME]
 //! bench generate [--workloads tc-chain] [--sizes s]
 //! bench report <results.json>... [--against LABEL]
 //! bench list
@@ -50,7 +51,7 @@ fn main() {
 
 fn usage(problem: &str) -> io::Error {
     let text = "usage:\n  bench run [--workloads a,b] [--sizes s,m,l] [--engines e,f] [--runs 5] \
-                [--warmup 1] [--timeout 300] [--machine LABEL] [--name NAME]\n  bench generate \
+                [--warmup 1] [--timeout 300] [--threads 1|N|all] [--machine LABEL] [--name NAME]\n  bench generate \
                 [--workloads a,b] [--sizes s,m,l]\n  bench report <results.json>... \
                 [--against LABEL]\n  bench list";
     io::Error::new(io::ErrorKind::InvalidInput, format!("{problem}\n{text}"))
@@ -273,6 +274,7 @@ fn command(
     program: &Program,
     facts: &Path,
     out: Option<&Path>,
+    threads: usize,
 ) -> Command {
     let soufflé = |binary: Option<&Path>| {
         let file = if out.is_some() {
@@ -289,7 +291,7 @@ fn command(
                 command
             }
         };
-        command.arg("-j1").arg("-F").arg(facts);
+        command.arg(format!("-j{threads}")).arg("-F").arg(facts);
         if let Some(out) = out {
             command.arg("-D").arg(out);
         }
@@ -315,7 +317,7 @@ fn command(
                 .arg(program.name)
                 .arg("--facts")
                 .arg(facts)
-                .env("RAYON_NUM_THREADS", "1");
+                .env("RAYON_NUM_THREADS", threads.to_string());
             if engine == Engine::Datafox {
                 command.arg("--source").arg(source_path(program, "dfx"));
             }
@@ -507,6 +509,8 @@ struct Options {
     runs: usize,
     warmup: usize,
     timeout: Duration,
+    /// The threads each engine may use: Soufflé's `-j`, the Rust runners' rayon pool.
+    threads: usize,
     machine: String,
     name: Option<String>,
 }
@@ -520,6 +524,7 @@ impl Options {
             runs: 5,
             warmup: 1,
             timeout: Duration::from_secs(300),
+            threads: 1,
             machine: "unlabeled".into(),
             name: None,
         };
@@ -555,6 +560,10 @@ impl Options {
                 "--runs" => options.runs = number()?,
                 "--warmup" => options.warmup = number()?,
                 "--timeout" => options.timeout = Duration::from_secs(number()? as u64),
+                "--threads" if value == "all" => {
+                    options.threads = std::thread::available_parallelism().map_or(1, usize::from);
+                }
+                "--threads" => options.threads = number()?.max(1),
                 "--machine" => options.machine = value,
                 "--name" => options.name = Some(value),
                 _ => return Err(usage(&format!("unknown flag {flag}"))),
@@ -589,11 +598,11 @@ fn run(options: Options) -> io::Result<()> {
                 .collect(),
             runs: options.runs,
             warmup: options.warmup,
-            threads: 1,
+            threads: options.threads,
             timeout_s: options.timeout.as_secs(),
             oracle: ORACLE.name().to_owned(),
         },
-        notes: notes(),
+        notes: notes(options.threads),
         git,
         points: Vec::new(),
     };
@@ -639,6 +648,7 @@ fn run(options: Options) -> io::Result<()> {
             &work,
             &mut prepared,
             options.timeout,
+            options.threads,
         )?;
         for &engine in &options.engines {
             done += 1;
@@ -679,6 +689,7 @@ fn answers(
     work: &Path,
     prepared: &mut BTreeMap<(&'static str, &'static str), Prepared>,
     timeout: Duration,
+    threads: usize,
 ) -> io::Result<Answers> {
     let ready = match prepared_for(engine, program, work, prepared) {
         Ok(ready) => ready,
@@ -688,7 +699,10 @@ fn answers(
         fs::remove_dir_all(out)?;
     }
     fs::create_dir_all(out)?;
-    let measured = measure(command(engine, ready, program, facts, Some(out)), timeout)?;
+    let measured = measure(
+        command(engine, ready, program, facts, Some(out), threads),
+        timeout,
+    )?;
     Ok(match measured.exit {
         Exit::Success => {
             let mut sizes = BTreeMap::new();
@@ -777,6 +791,7 @@ fn measure_point(
             work,
             prepared,
             options.timeout,
+            options.threads,
         )? {
             Answers::Failed(message) if message == "timed out" => {
                 point.status = Status::Timeout;
@@ -804,7 +819,7 @@ fn measure_point(
     point.compile_ms = ready.compile_ms;
     for round in 0..options.warmup + options.runs {
         let measured = measure(
-            command(engine, ready, program, facts, None),
+            command(engine, ready, program, facts, None, options.threads),
             options.timeout,
         )?;
         match measured.exit {
@@ -894,15 +909,23 @@ fn median(values: impl Iterator<Item = f64>) -> Option<f64> {
 
 // --- Provenance -------------------------------------------------------------------------
 
-fn notes() -> Vec<String> {
+fn notes(threads: usize) -> Vec<String> {
     vec![
         "Each run is one process: the engine reads the dataset's facts, evaluates the program, \
          and prints each output's size. Wall time is from spawning it to reaping it, by the \
          harness's monotonic clock; CPU time and peak RSS come from wait4."
             .into(),
-        "Engines run on one thread: Soufflé with -j1, the Rust engines with their sequential \
-         evaluators."
-            .into(),
+        if threads == 1 {
+            "Engines run on one thread: Soufflé with -j1, the Rust engines with their sequential \
+             evaluators."
+                .into()
+        } else {
+            format!(
+                "Engines may use {threads} threads: Soufflé with -j{threads} (no more than one \
+                 unless it was built with OpenMP), the Rust runners with a rayon pool of \
+                 {threads}, which only datafox's evaluator uses."
+            )
+        },
         "Before a point is timed, the engine writes its outputs once, and they're compared, as \
          sets of rows, with the oracle's (Soufflé's interpreter)."
             .into(),
