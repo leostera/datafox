@@ -38,6 +38,8 @@ pub(crate) const KEYED_COLUMNS: usize = 64;
 #[derive(Debug, Default)]
 pub(crate) struct Relation {
     tuples: Vec<FactTuple>,
+    /// Each tuple's [`hash_values`]: growing `members` reads these, not the tuples.
+    hashes: Vec<u64>,
     /// Every tuple's position, by the hash of the whole tuple: each tuple once.
     members: HashTable<u32>,
     /// By one column: what a scan through [`crate::FactStore`] looks tuples up by.
@@ -86,13 +88,22 @@ impl Relation {
             .is_some()
     }
 
+    /// Makes room for `additional` more tuples, so adding them grows nothing.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        let hashes = &self.hashes;
+        self.members.reserve(additional, |&at| hashes[at as usize]);
+        self.tuples.reserve(additional);
+        self.hashes.reserve(additional);
+    }
+
     /// Adds `tuple`, known not to be in the relation, whose [`hash_values`] is `hash`.
     pub(crate) fn push_new(&mut self, hash: u64, tuple: FactTuple) {
         debug_assert!(!self.contains_tuple(hash, &tuple), "a tuple is added once");
         let ix = u32::try_from(self.tuples.len()).expect("fewer than 2^32 tuples in a relation");
-        let tuples = &self.tuples;
+        let hashes = &self.hashes;
         self.members
-            .insert_unique(hash, ix, |&at| hash_values(&tuples[at as usize]));
+            .insert_unique(hash, ix, |&at| hashes[at as usize]);
+        self.hashes.push(hash);
         if self.columns.len() < tuple.len() {
             self.columns.resize_with(tuple.len(), OnceLock::new);
         }
