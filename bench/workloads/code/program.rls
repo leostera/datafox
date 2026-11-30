@@ -9,6 +9,7 @@ unused(?S, ?F) :- defined(?S, ?F), ~used(?S).
 testName(?S) :- name(?S, ?T), STRSTARTS(?T, "test_").
 crossFile(?S, ?F, ?G) :- uses(?G, ?S), defined(?S, ?F), ?F != ?G.
 
-@export unused :- tsv{resource = "unused.csv"}.
-@export testName :- tsv{resource = "testName.csv"}.
-@export crossFile :- tsv{resource = "crossFile.csv"}.
+% Without a format, strings are written quoted.
+@export unused :- tsv{resource = "unused.csv", format = (string, string)}.
+@export testName :- tsv{resource = "testName.csv", format = (string)}.
+@export crossFile :- tsv{resource = "crossFile.csv", format = (string, string, string)}.
