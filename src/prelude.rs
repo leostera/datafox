@@ -2,9 +2,9 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
-use regex::Regex;
 use rustc_hash::FxHashMap;
 
+use crate::matcher::Matcher;
 use crate::{FactTuple, InMemoryStorage, Value};
 
 type BinaryRelationFn = dyn Fn(&Value, &Value) -> RelationOutcome + Send + Sync;
@@ -382,16 +382,16 @@ fn string_args<'a>(left: &'a Value, right: &'a Value) -> Option<(&'a str, &'a st
 }
 
 thread_local! {
-    static REGEX_CACHE: RefCell<FxHashMap<String, Option<Regex>>> = RefCell::default();
+    static REGEX_CACHE: RefCell<FxHashMap<String, Option<Matcher>>> = RefCell::default();
 }
 
 /// What `read` says of `pattern`, compiled once per thread: `None` if it isn't a regex,
 /// which no string matches.
-fn with_regex<T>(pattern: &str, read: impl FnOnce(Option<&Regex>) -> T) -> T {
+fn with_regex<T>(pattern: &str, read: impl FnOnce(Option<&Matcher>) -> T) -> T {
     REGEX_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if !cache.contains_key(pattern) {
-            cache.insert(pattern.to_owned(), Regex::new(pattern).ok());
+            cache.insert(pattern.to_owned(), Matcher::new(pattern));
         }
         read(cache[pattern].as_ref())
     })
@@ -399,7 +399,7 @@ fn with_regex<T>(pattern: &str, read: impl FnOnce(Option<&Regex>) -> T) -> T {
 
 /// `pattern`, compiled; `None` if it isn't a regex. A copy keeps its own search caches:
 /// one is made per compiled body, not per match.
-pub(crate) fn regex(pattern: &str) -> Option<Regex> {
+pub(crate) fn regex(pattern: &str) -> Option<Matcher> {
     with_regex(pattern, |regex| regex.cloned())
 }
 

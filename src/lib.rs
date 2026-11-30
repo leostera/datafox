@@ -47,6 +47,7 @@ mod diagnostic;
 pub mod error;
 mod evaluator;
 mod lookups;
+mod matcher;
 mod parser;
 mod plan;
 mod prelude;

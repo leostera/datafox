@@ -16,6 +16,10 @@ async-trait = "0.1"
 hashbrown = { version = "0.15", default-features = false }
 rayon = "1.7"
 regex = "1.10"
+# The features `regex` builds them with: a pattern with a Unicode word boundary is also
+# compiled without any, to rule text out before the slow engine reads it.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm"] }
+regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
 rustc-hash = "2"
 serde = { version = "1.0", features = ["derive", "rc"] }
 thiserror = "2.0"

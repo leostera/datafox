@@ -796,7 +796,7 @@ enum Test {
     /// Whether a string matches a constant pattern (`negated: false`), or doesn't:
     /// compiled once. `None` if the pattern isn't a regex, which no string matches.
     Regex {
-        regex: Option<regex::Regex>,
+        regex: Option<crate::matcher::Matcher>,
         negated: bool,
     },
 }
