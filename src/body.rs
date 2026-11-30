@@ -167,6 +167,8 @@ pub(crate) struct Body {
     clauses: Vec<Clause>,
     /// Each slot's variable.
     names: Vec<String>,
+    /// The slots its answers read: what its plans' semi-joins keep.
+    keep: Keep,
     /// The plans of the orders the body has run in, by [`PlanKey`].
     plans: Mutex<Vec<(PlanKey, Arc<Plan>)>>,
 }
@@ -180,10 +182,12 @@ struct PlanKey {
 }
 
 /// Which slots an answer reads.
-#[derive(Clone, Copy)]
-pub(crate) enum Keep<'k> {
+#[derive(Clone)]
+pub(crate) enum Keep {
+    /// Every one, and every solution is an answer.
     All,
-    Slots(&'k [usize]),
+    /// These, and answers that read the same values are the same answer.
+    Slots(Vec<usize>),
 }
 
 /// The number of rows an atom of a predicate may match: where it reads, whether only the
@@ -192,7 +196,7 @@ pub(crate) type Estimate<'e> = dyn FnMut(&str, &Source, bool, &[Option<Value>]) 
 
 impl Body {
     /// `plan`'s clauses, in its order, each atom reading where `source` says its predicate
-    /// is.
+    /// is, and every slot read by its answers until [`Body::keeping`] says otherwise.
     pub(crate) fn lower(plan: &ExecutablePlan<'_>, source: &dyn Fn(&str) -> Source) -> Self {
         let term = |term: &PlannedTerm| lower_term(plan, term);
         let clauses = plan
@@ -237,8 +241,18 @@ impl Body {
         Self {
             clauses,
             names,
+            keep: Keep::All,
             plans: Mutex::default(),
         }
+    }
+
+    /// The body, its answers reading only `keep`.
+    pub(crate) fn keeping(self, keep: Keep) -> Self {
+        debug_assert!(
+            self.plans.lock().is_ok_and(|plans| plans.is_empty()),
+            "what answers read is set before the body is planned"
+        );
+        Self { keep, ..self }
     }
 
     /// Each slot's variable.
@@ -267,15 +281,13 @@ impl Body {
     }
 
     /// The plan of the body for this evaluation: in the order `estimate` makes best, with
-    /// the atom at `delta` reading only the last round's tuples, keeping what `keep` says
-    /// answers read. Planned once per order.
+    /// the atom at `delta` reading only the last round's tuples. Planned once per order.
     ///
     /// # Errors
     /// If no order binds every clause's variables before it runs.
     pub(crate) fn plan(
         &self,
         delta: Option<usize>,
-        keep: Keep<'_>,
         prelude: &Prelude,
         estimate: &mut Estimate<'_>,
     ) -> Result<Arc<Plan>> {
@@ -290,7 +302,7 @@ impl Body {
         if let Some((_, plan)) = plans.iter().find(|(known, _)| *known == key) {
             return Ok(Arc::clone(plan));
         }
-        let plan = Arc::new(self.build(&key, keep, prelude));
+        let plan = Arc::new(self.build(&key, prelude));
         tracing::debug!(plan = %PlanShown { plan: &plan, names: &self.names }, "planned a body");
         plans.push((key, Arc::clone(&plan)));
         Ok(plan)
@@ -355,7 +367,7 @@ impl Body {
     }
 
     /// The steps of the order `key` names.
-    fn build(&self, key: &PlanKey, keep: Keep<'_>, prelude: &Prelude) -> Plan {
+    fn build(&self, key: &PlanKey, prelude: &Prelude) -> Plan {
         let mut bound = vec![false; self.names.len()];
         let mut filters: Vec<usize> = (0..self.clauses.len())
             .filter(|&at| self.clauses[at].is_filter())
@@ -413,7 +425,7 @@ impl Body {
             filters.is_empty(),
             "every filter runs once its variables are"
         );
-        mark_semi_joins(&mut steps, keep, self.names.len());
+        mark_semi_joins(&mut steps, &self.keep, self.names.len());
         Plan {
             steps,
             slots: self.names.len(),
@@ -513,18 +525,17 @@ fn equality_keys(
     keys
 }
 
-/// Marks each scan none of whose bindings a later step or an answer reads.
-fn mark_semi_joins(steps: &mut [Step], keep: Keep<'_>, slots: usize) {
-    let mut read_later = match keep {
-        Keep::All => vec![true; slots],
-        Keep::Slots(kept) => {
-            let mut read = vec![false; slots];
-            for &slot in kept {
-                read[slot] = true;
-            }
-            read
-        }
+/// Marks each scan none of whose bindings a later step or an answer reads. When answers
+/// read every slot, none is: each solution is an answer, and a semi-join would drop some
+/// of those that are the same.
+fn mark_semi_joins(steps: &mut [Step], keep: &Keep, slots: usize) {
+    let Keep::Slots(kept) = keep else {
+        return;
     };
+    let mut read_later = vec![false; slots];
+    for &slot in kept {
+        read_later[slot] = true;
+    }
     for step in steps.iter_mut().rev() {
         let mut reads = Vec::new();
         match step {
@@ -908,7 +919,7 @@ static UNBOUND: Value = Value::Integer(0);
 pub(crate) fn run<'a, S, F>(plan: &'a Plan, reader: &Reader<'a, S>, answer: &mut F) -> Result<()>
 where
     S: FactStore + ?Sized,
-    F: FnMut(&[&'a Value]) -> Result<()>,
+    F: FnMut(&[&'a Value]) -> Result<()> + ?Sized,
 {
     let mut frame: Vec<&'a Value> = vec![&UNBOUND; plan.slots];
     let mut patterns: Vec<Vec<Option<Value>>> = plan.steps.iter().map(|_| Vec::new()).collect();
@@ -923,7 +934,7 @@ where
 /// What a step does with each tuple it may match: whether to stop there.
 type Each<'e, 'a, R> = dyn FnMut(&mut R, &'a [Value], &mut [&'a Value]) -> Result<bool> + 'e;
 
-struct Run<'r, 'a, S: FactStore + ?Sized, F> {
+struct Run<'r, 'a, S: FactStore + ?Sized, F: ?Sized> {
     plan: &'a Plan,
     reader: &'r Reader<'a, S>,
     answer: &'r mut F,
@@ -932,7 +943,7 @@ struct Run<'r, 'a, S: FactStore + ?Sized, F> {
 impl<'a, S, F> Run<'_, 'a, S, F>
 where
     S: FactStore + ?Sized,
-    F: FnMut(&[&'a Value]) -> Result<()>,
+    F: FnMut(&[&'a Value]) -> Result<()> + ?Sized,
 {
     fn step(
         &mut self,

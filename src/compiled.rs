@@ -7,16 +7,15 @@
 //! atom at a time. A rule's head is projected from a solution's slots, and a tuple is
 //! copied only when it's new.
 
-use std::hash::{BuildHasher, Hash};
+use std::hash::BuildHasher;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::body::{Body, Keep, Reader, Source, run};
 use crate::program::{Derived, Heads, body_query};
-use crate::relation::hash_values;
+use crate::relation::{Distinct, hash_values};
 use crate::{
     DatafoxEnvironment, FactStore, FactTuple, HeadTerm, Prelude, Program, Query, Result, Term,
     Value,
@@ -46,8 +45,6 @@ struct CompiledRule {
     head: usize,
     /// Its head's terms, unless it aggregates.
     projection: Option<Vec<Projected>>,
-    /// The slots the head reads.
-    kept: Vec<usize>,
     body: Body,
     /// The atoms of its body that read a relation of its own stratum, and the number of
     /// that relation: each reads the last round's tuples in a round of its own.
@@ -125,16 +122,18 @@ impl CompiledProgram {
                         })
                         .collect::<Vec<_>>()
                 });
-                let kept = match &projection {
-                    Some(terms) => terms
-                        .iter()
-                        .filter_map(|term| match term {
-                            Projected::Slot(slot) => Some(*slot),
-                            Projected::Const(_) => None,
-                        })
-                        .collect(),
+                let body = match &projection {
+                    Some(terms) => body.keeping(Keep::Slots(
+                        terms
+                            .iter()
+                            .filter_map(|term| match term {
+                                Projected::Slot(slot) => Some(*slot),
+                                Projected::Const(_) => None,
+                            })
+                            .collect(),
+                    )),
                     // An aggregate reads the body's distinct solutions: every slot.
-                    None => (0..body.names().len()).collect(),
+                    None => body,
                 };
                 let recursive = body
                     .derived_atoms()
@@ -144,7 +143,6 @@ impl CompiledProgram {
                     rule: at,
                     head: numbers[rule.head.predicate.as_str()],
                     projection,
-                    kept,
                     body,
                     recursive,
                 });
@@ -174,7 +172,11 @@ impl CompiledProgram {
     ) -> Result<Derived> {
         let needed = wanted.map(|wanted| program.needed(wanted.iter().copied()));
         let mut derived = Derived::numbered(self.predicates.len());
-        let mut staged: Vec<Staged> = self.predicates.iter().map(|_| Staged::default()).collect();
+        let mut staged: Vec<Distinct> = self
+            .predicates
+            .iter()
+            .map(|_| Distinct::default())
+            .collect();
         for stratum in &self.strata {
             if needed.as_ref().is_some_and(|needed| {
                 !stratum
@@ -209,7 +211,7 @@ struct Round<'r, S: FactStore + ?Sized> {
     prelude: &'r Prelude,
     store: &'r S,
     derived: &'r mut Derived,
-    staged: &'r mut [Staged],
+    staged: &'r mut [Distinct],
 }
 
 impl<S: FactStore + ?Sized> Round<'_, S> {
@@ -238,7 +240,6 @@ impl<S: FactStore + ?Sized> Round<'_, S> {
     /// Stages the head tuples `rule`'s body gives, with the atom at `delta` reading only
     /// that range of its relation's tuples.
     fn solve(&mut self, rule: &CompiledRule, delta: Option<(usize, Range<usize>)>) -> Result<()> {
-        let keep = Keep::Slots(&rule.kept);
         let plan = {
             let (store, derived, prelude) = (self.store, &*self.derived, self.prelude);
             let delta_rows = delta.as_ref().map_or(0, |(_, range)| range.len());
@@ -253,12 +254,8 @@ impl<S: FactStore + ?Sized> Round<'_, S> {
                         }
                     }
                 };
-            rule.body.plan(
-                delta.as_ref().map(|(at, _)| *at),
-                keep,
-                prelude,
-                &mut estimate,
-            )?
+            rule.body
+                .plan(delta.as_ref().map(|(at, _)| *at), prelude, &mut estimate)?
         };
         for (number, columns) in plan.indexes() {
             self.derived.relation_mut(number).prepare(columns);
@@ -283,7 +280,7 @@ impl<S: FactStore + ?Sized> Round<'_, S> {
                     }));
                     let hash = hash_values(values.iter().copied());
                     if !relation.contains(hash, &values) {
-                        staged.add(hash, &values);
+                        staged.insert(hash, &values);
                     }
                     Ok(())
                 })
@@ -303,7 +300,7 @@ impl<S: FactStore + ?Sized> Round<'_, S> {
                     let values: Vec<&Value> = tuple.iter().collect();
                     let hash = hash_values(values.iter().copied());
                     if !relation.contains(hash, &values) {
-                        staged.add(hash, &values);
+                        staged.insert(hash, &values);
                     }
                 }
                 Ok(())
@@ -321,7 +318,7 @@ impl<S: FactStore + ?Sized> Round<'_, S> {
                 let staged = std::mem::take(&mut self.staged[number]);
                 let relation = self.derived.relation_mut(number);
                 let start = relation.len();
-                for (hash, tuple) in staged.tuples {
+                for (hash, tuple) in staged.into_tuples() {
                     relation.push_new(hash, tuple);
                 }
                 (number, start..relation.len())
@@ -330,47 +327,27 @@ impl<S: FactStore + ?Sized> Round<'_, S> {
     }
 }
 
-/// The new tuples of a relation a round found, each once, until they're added to it.
-#[derive(Default)]
-struct Staged {
-    tuples: Vec<(u64, FactTuple)>,
-    members: HashTable<u32>,
-}
-
-impl Staged {
-    /// Stages `values`, whose [`hash_values`] is `hash`, unless they already are.
-    fn add(&mut self, hash: u64, values: &[&Value]) {
-        let tuples = &self.tuples;
-        let same = |&at: &u32| {
-            let (_, tuple) = &tuples[at as usize];
-            tuple.iter().zip(values).all(|(a, b)| a == *b)
-        };
-        if self.members.find(hash, same).is_some() {
-            return;
-        }
-        let at = u32::try_from(self.tuples.len()).expect("fewer than 2^32 tuples in a round");
-        self.members
-            .insert_unique(hash, at, |&at| tuples[at as usize].0);
-        self.tuples
-            .push((hash, values.iter().map(|&value| value.clone()).collect()));
-    }
-}
-
 /// What was compiled of a program or a query, by its hash: each with what it was compiled
 /// from, and the prelude it was compiled with.
 type ByHash<K, V> = FxHashMap<u64, Vec<(K, Prelude, Arc<V>)>>;
+
+/// A query, and the variables its answers read (every one, if `None`).
+type QueryKey = (Query, Option<Vec<String>>);
 
 /// The programs and queries an environment compiled.
 #[derive(Default)]
 pub(crate) struct Compiled {
     programs: Mutex<ByHash<Program, CompiledProgram>>,
-    queries: Mutex<ByHash<Query, Body>>,
+    queries: Mutex<ByHash<QueryKey, Body>>,
 }
 
-/// What `compiled` has of `key` with `prelude`, compiling it with `compile` if nothing.
-fn cached<K: Hash + Eq + Clone, V>(
+/// What `compiled` has with `prelude` of the key that hashes to `hash` and `is` says it
+/// is, compiling it with `compile` if nothing, and keeping it under `key()`.
+fn cached<K, V>(
     compiled: &Mutex<ByHash<K, V>>,
-    key: &K,
+    hash: u64,
+    is: impl Fn(&K) -> bool,
+    key: impl FnOnce() -> K,
     prelude: &Prelude,
     compile: impl FnOnce() -> Result<V>,
 ) -> Result<Arc<V>> {
@@ -379,11 +356,10 @@ fn cached<K: Hash + Eq + Clone, V>(
             .lock()
             .expect("what's compiled is never locked across a panic")
     };
-    let hash = FxBuildHasher.hash_one(key);
     let found = lock().get(&hash).and_then(|same_hash| {
         same_hash
             .iter()
-            .find(|(known, with, _)| with.same(prelude) && known == key)
+            .find(|(known, with, _)| with.same(prelude) && is(known))
             .map(|(_, _, value)| Arc::clone(value))
     });
     if let Some(value) = found {
@@ -394,7 +370,7 @@ fn cached<K: Hash + Eq + Clone, V>(
     lock()
         .entry(hash)
         .or_default()
-        .push((key.clone(), prelude.clone(), Arc::clone(&value)));
+        .push((key(), prelude.clone(), Arc::clone(&value)));
     Ok(value)
 }
 
@@ -408,12 +384,18 @@ impl Compiled {
         environment: &DatafoxEnvironment,
         program: &Program,
     ) -> Result<Arc<CompiledProgram>> {
-        cached(&self.programs, program, environment.prelude(), || {
-            CompiledProgram::new(environment, program)
-        })
+        cached(
+            &self.programs,
+            FxBuildHasher.hash_one(program),
+            |known| known == program,
+            || program.clone(),
+            environment.prelude(),
+            || CompiledProgram::new(environment, program),
+        )
     }
 
-    /// `query`'s body, compiled in `environment`, compiling it if it wasn't yet.
+    /// `query`'s body, its answers reading `variables` (every one, if `None`), compiled in
+    /// `environment`, compiling it if it wasn't yet.
     ///
     /// # Errors
     /// If it can't be planned.
@@ -421,22 +403,51 @@ impl Compiled {
         &self,
         environment: &DatafoxEnvironment,
         query: &Query,
+        variables: Option<&[&str]>,
     ) -> Result<Arc<Body>> {
-        cached(&self.queries, query, environment.prelude(), || {
-            compile_query(environment, query)
-        })
+        let is = |(known, read): &QueryKey| {
+            let same_variables = match (read, variables) {
+                (None, None) => true,
+                (Some(read), Some(variables)) => read.iter().eq(variables.iter()),
+                _ => false,
+            };
+            same_variables && known == query
+        };
+        let key = || {
+            let read = variables.map(|read| read.iter().map(|&name| name.to_owned()).collect());
+            (query.clone(), read)
+        };
+        cached(
+            &self.queries,
+            FxBuildHasher.hash_one((query, variables)),
+            is,
+            key,
+            environment.prelude(),
+            || compile_query(environment, query, variables),
+        )
     }
 }
 
-/// `query`'s body, every atom reading the store.
+/// `query`'s body, every atom reading the store, its answers reading `variables` (every
+/// one, if `None`).
 ///
 /// # Errors
 /// If it can't be planned.
-pub(crate) fn compile_query(environment: &DatafoxEnvironment, query: &Query) -> Result<Body> {
+pub(crate) fn compile_query(
+    environment: &DatafoxEnvironment,
+    query: &Query,
+    variables: Option<&[&str]>,
+) -> Result<Body> {
     let prepared = environment.prepare(query)?;
-    Ok(Body::lower(&prepared.bind(environment.prelude())?, &|_| {
-        Source::Store
-    }))
+    let body = Body::lower(&prepared.bind(environment.prelude())?, &|_| Source::Store);
+    let Some(variables) = variables else {
+        return Ok(body);
+    };
+    let slots = variables
+        .iter()
+        .filter_map(|name| body.slot(name))
+        .collect();
+    Ok(body.keeping(Keep::Slots(slots)))
 }
 
 #[cfg(test)]
@@ -522,6 +533,33 @@ mod tests {
             .eval(&crate::parse_query("a(X), b(X, Y)")?)?
             .count();
         assert_eq!(all, 30, "a query keeps every binding: no semi-join");
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_answers_read_only_their_variables() -> Result<()> {
+        let b = (1..=3)
+            .flat_map(|x| (0..10).map(move |y| ints(&[x, y])))
+            .collect();
+        let store = Counting::new([("a", vec![ints(&[1]), ints(&[2]), ints(&[3])]), ("b", b)]);
+        let environment = DatafoxEnvironment::builder()
+            .with_planning_cache(crate::PlanningCache::unbounded())
+            .build();
+        let client = DatafoxClient::new(DatafoxConfig::new(&store).with_environment(environment))?;
+        let query = crate::parse_query("a(X), b(X, Y)")?;
+        let found = client.eval_distinct(&query, &["X", "Z"])?;
+        let expected: Vec<Vec<Option<Value>>> = (1..=3)
+            .map(|x| vec![Some(Value::integer(x)), None])
+            .collect();
+        assert_eq!(found, expected, "each `X` once, and `Z` isn't the query's");
+        assert_eq!(store.read(), 3 + 3, "one `b` for each `X`: `Y` isn't read");
+        let pairs = client.eval_distinct(&query, &["Y", "X"])?;
+        assert_eq!(
+            pairs.len(),
+            30,
+            "a body is compiled for what its answers read"
+        );
+        assert_eq!(pairs[0].len(), 2);
         Ok(())
     }
 

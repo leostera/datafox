@@ -8,11 +8,12 @@ use tokio::sync::mpsc;
 #[cfg(test)]
 use tracing::debug;
 
-use crate::body::{Body, Keep, Reader, Source, run};
+use crate::body::{Body, Reader, Source, run};
 use crate::lookups::{Answering, Lookups};
 use crate::plan::{
     ExecutablePlan, PlannedAtom, PlannedClause, PlannedRelation, PlannedTerm, VariableId,
 };
+use crate::relation::Distinct;
 use crate::{
     AtomRole, Error, FactRequest, FactRequestMode, FactStore, FactTuple, OperatorOutcome, Plan,
     Prelude, Result, Storage, Substitution, Value,
@@ -241,23 +242,35 @@ impl<'store, S: FactStore + ?Sized> Evaluator<'store, S> {
         Ok(Evaluation::new(substitutions))
     }
 
+    /// The distinct bindings of `variables` that answer `body`, on this thread, each as the
+    /// values of `variables` in order: `None` for one `body` doesn't have.
+    pub(crate) fn eval_distinct(
+        &self,
+        body: &Body,
+        variables: &[&str],
+    ) -> Result<Vec<Vec<Option<Value>>>> {
+        let slots: Vec<Option<usize>> = variables.iter().map(|name| body.slot(name)).collect();
+        let kept: Vec<usize> = slots.iter().flatten().copied().collect();
+        let mut distinct = Distinct::default();
+        self.run_body(body, &mut |frame| {
+            distinct.insert_projected(frame, &kept);
+            Ok(())
+        })?;
+        let answers = distinct.into_tuples().into_iter().map(|(_, tuple)| {
+            let mut tuple = tuple.into_iter();
+            slots
+                .iter()
+                .map(|slot| slot.and_then(|_| tuple.next()))
+                .collect()
+        });
+        Ok(answers.collect())
+    }
+
     /// Evaluates `body`, on this thread: every solution, each with every variable it binds.
     pub(crate) fn eval_body(&self, body: &Body) -> Result<Evaluation> {
-        let (storage, prelude) = (self.storage, &self.prelude);
-        let mut estimate = |predicate: &str, _: &Source, _: bool, pattern: &[Option<Value>]| {
-            storage.estimate(predicate, pattern).rows
-                + prelude.facts().estimate(predicate, pattern).rows
-        };
-        let plan = body.plan(None, Keep::All, prelude, &mut estimate)?;
-        let reader = Reader {
-            store: storage,
-            prelude: prelude.facts(),
-            derived: None,
-            delta: 0..0,
-        };
         let names = body.names();
         let mut substitutions = Vec::new();
-        run(&plan, &reader, &mut |frame| {
+        self.run_body(body, &mut |frame| {
             let bindings = names
                 .iter()
                 .cloned()
@@ -266,6 +279,23 @@ impl<'store, S: FactStore + ?Sized> Evaluator<'store, S> {
             Ok(())
         })?;
         Ok(Evaluation::new(substitutions))
+    }
+
+    /// Runs `body` over the store, handing `answer` each solution's slots.
+    fn run_body(&self, body: &Body, answer: &mut dyn FnMut(&[&Value]) -> Result<()>) -> Result<()> {
+        let (storage, prelude) = (self.storage, &self.prelude);
+        let mut estimate = |predicate: &str, _: &Source, _: bool, pattern: &[Option<Value>]| {
+            storage.estimate(predicate, pattern).rows
+                + prelude.facts().estimate(predicate, pattern).rows
+        };
+        let plan = body.plan(None, prelude, &mut estimate)?;
+        let reader = Reader {
+            store: storage,
+            prelude: prelude.facts(),
+            derived: None,
+            delta: 0..0,
+        };
+        run(&plan, &reader, answer)
     }
 
     #[cfg(test)]

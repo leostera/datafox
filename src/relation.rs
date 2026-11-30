@@ -241,6 +241,62 @@ impl<'store> Iterator for RelationScan<'store, '_> {
     }
 }
 
+/// Tuples, each once, in the order first inserted, with the hash of each.
+#[derive(Default)]
+pub(crate) struct Distinct {
+    tuples: Vec<(u64, FactTuple)>,
+    members: HashTable<u32>,
+}
+
+impl Distinct {
+    /// Adds a tuple of `values`, whose [`hash_values`] is `hash`, unless it's in already:
+    /// returns whether it's new. Only a new tuple is copied.
+    pub(crate) fn insert(&mut self, hash: u64, values: &[&Value]) -> bool {
+        let tuples = &self.tuples;
+        let same = |&at: &u32| {
+            let (_, tuple) = &tuples[at as usize];
+            tuple.len() == values.len() && tuple.iter().zip(values).all(|(a, b)| a == *b)
+        };
+        if self.members.find(hash, same).is_some() {
+            return false;
+        }
+        let at = u32::try_from(self.tuples.len()).expect("fewer than 2^32 distinct tuples");
+        self.members
+            .insert_unique(hash, at, |&at| tuples[at as usize].0);
+        self.tuples
+            .push((hash, values.iter().map(|&value| value.clone()).collect()));
+        true
+    }
+
+    /// Adds the tuple of the values at `slots` of `frame`, unless it's in already: returns
+    /// whether it's new. Only a new tuple is copied.
+    pub(crate) fn insert_projected(&mut self, frame: &[&Value], slots: &[usize]) -> bool {
+        let hash = hash_values(slots.iter().map(|&slot| frame[slot]));
+        let tuples = &self.tuples;
+        let same = |&at: &u32| {
+            let (_, tuple) = &tuples[at as usize];
+            tuple
+                .iter()
+                .zip(slots)
+                .all(|(value, &slot)| value == frame[slot])
+        };
+        if self.members.find(hash, same).is_some() {
+            return false;
+        }
+        let at = u32::try_from(self.tuples.len()).expect("fewer than 2^32 distinct tuples");
+        self.members
+            .insert_unique(hash, at, |&at| tuples[at as usize].0);
+        let tuple = slots.iter().map(|&slot| frame[slot].clone()).collect();
+        self.tuples.push((hash, tuple));
+        true
+    }
+
+    /// Each tuple, with its hash.
+    pub(crate) fn into_tuples(self) -> Vec<(u64, FactTuple)> {
+        self.tuples
+    }
+}
+
 /// Relations by name, each with a number: what a compiled body reads it by.
 #[derive(Debug, Default)]
 pub(crate) struct Relations {
