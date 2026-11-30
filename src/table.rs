@@ -469,30 +469,96 @@ fn grouping(groupings: &mut Vec<Arc<Grouped>>, rows: &Rows, columns: &[usize]) -
 /// The most bits an evaluation keeps its relations' rows as: 32 MiB of them.
 pub(crate) const BITS: usize = 1 << 28;
 
-/// A bit for each row a relation can have: rows of no column, or of one or two numbers
-/// below `bound`. A row's bit is set by whoever finds the row first, on any thread.
+/// What a column's position is not, for a number that has none.
+const NO_POSITION: u32 = u32::MAX;
+
+/// The numbers a column of a relation's rows can hold, each at a position from 0 up: what
+/// its bits are indexed by.
+#[derive(Debug, Clone)]
+pub(crate) enum Positions {
+    /// Every number below this: each is its own position.
+    Below(u32),
+    /// Some numbers from `first` up: the position of `first + n` is `of[n]`, or
+    /// [`NO_POSITION`] if it has none, in the numbers' order.
+    Some { first: u32, of: Vec<u32>, len: u32 },
+}
+
+impl Positions {
+    /// The numbers in `numbers` and only those, if they span few enough to index: `None`
+    /// if they span more than `most` numbers.
+    pub(crate) fn of(numbers: impl Iterator<Item = u32> + Clone, most: usize) -> Option<Self> {
+        let (first, last) = numbers.clone().fold((u32::MAX, 0), |(first, last), n| {
+            (first.min(n), last.max(n))
+        });
+        if first > last {
+            return Some(Self::Below(0));
+        }
+        let span = (last - first) as usize + 1;
+        if span > most {
+            return None;
+        }
+        let mut of = vec![NO_POSITION; span];
+        for number in numbers {
+            of[(number - first) as usize] = 0;
+        }
+        let mut len = 0;
+        for position in &mut of {
+            if *position == 0 {
+                *position = len;
+                len += 1;
+            }
+        }
+        if first == 0 && len as usize == span {
+            return Some(Self::Below(len));
+        }
+        Some(Self::Some { first, of, len })
+    }
+
+    /// How many positions there are.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Below(below) => *below as usize,
+            Self::Some { len, .. } => *len as usize,
+        }
+    }
+
+    #[inline]
+    fn position(&self, number: u32) -> Option<u32> {
+        match self {
+            Self::Below(below) => (number < *below).then_some(number),
+            Self::Some { first, of, .. } => {
+                let position = *of.get(number.checked_sub(*first)? as usize)?;
+                (position != NO_POSITION).then_some(position)
+            }
+        }
+    }
+}
+
+/// A bit for each row a relation can have: rows of no column, or of one or two numbers,
+/// each at a position of its column's. A row's bit is set by whoever finds the row first,
+/// on any thread.
 #[derive(Debug)]
 pub(crate) struct Bits {
-    bound: u32,
+    columns: Vec<Positions>,
     words: Vec<AtomicU64>,
 }
 
 impl Bits {
-    /// How many bits rows of `arity` numbers below `bound` take: `None` if they can't be
-    /// bits.
-    pub(crate) fn size(arity: usize, bound: u32) -> Option<usize> {
-        match arity {
-            0 => Some(1),
-            1 => Some(bound as usize),
-            2 => (bound as usize).checked_mul(bound as usize),
+    /// How many bits rows whose columns hold `columns`' numbers take: `None` if they can't
+    /// be bits, of more than two columns.
+    pub(crate) fn size(columns: &[Positions]) -> Option<usize> {
+        match columns {
+            [] => Some(1),
+            [only] => Some(only.len()),
+            [first, second] => first.len().checked_mul(second.len()),
             _ => None,
         }
     }
 
-    fn new(arity: usize, bound: u32) -> Self {
-        let size = Self::size(arity, bound).expect("rows of at most two numbers");
+    fn new(columns: Vec<Positions>) -> Self {
+        let size = Self::size(&columns).expect("rows of at most two numbers");
         Self {
-            bound,
+            columns,
             words: (0..size.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         }
     }
@@ -500,11 +566,13 @@ impl Bits {
     /// The bit of `row`, if it has one.
     #[inline]
     pub(crate) fn bit(&self, row: &[u32]) -> Option<usize> {
-        let bound = self.bound;
-        match *row {
-            [] => Some(0),
-            [a] if a < bound => Some(a as usize),
-            [a, b] if a < bound && b < bound => Some(a as usize * bound as usize + b as usize),
+        match (row, &self.columns[..]) {
+            ([], []) => Some(0),
+            ([a], [only]) => Some(only.position(*a)? as usize),
+            ([a, b], [first, second]) => {
+                let (a, b) = (first.position(*a)?, second.position(*b)?);
+                Some(a as usize * second.len() + b as usize)
+            }
             _ => None,
         }
     }
@@ -616,12 +684,13 @@ pub(crate) struct Table {
 }
 
 impl Table {
-    /// An empty relation of rows of `arity` numbers, kept as bits for rows below `bound`,
-    /// if it has one.
-    pub(crate) fn new(arity: usize, bits: Option<u32>) -> Self {
+    /// An empty relation of rows of `arity` numbers, kept as bits while each of its rows'
+    /// numbers has a position of its column's `bits`, if it has them.
+    pub(crate) fn new(arity: usize, bits: Option<Vec<Positions>>) -> Self {
+        debug_assert!(bits.as_ref().is_none_or(|columns| columns.len() == arity));
         Self {
             rows: Rows::new(arity),
-            bits: bits.map(|bound| Bits::new(arity, bound)),
+            bits: bits.map(Bits::new),
             hashed: Hashed::new(arity, 0),
             chains: Vec::new(),
             groupings: Vec::new(),
@@ -985,7 +1054,7 @@ mod tests {
 
     #[test]
     fn a_row_is_kept_once_as_bits_or_by_its_hash() {
-        for bits in [Some(4), None] {
+        for bits in [Some(vec![Positions::Below(4); 2]), None] {
             let mut table = Table::new(2, bits);
             assert!(table.insert(&[1, 2]));
             assert!(!table.insert(&[1, 2]));
@@ -1002,7 +1071,7 @@ mod tests {
 
     #[test]
     fn a_row_its_bits_dont_fit_gives_them_up() {
-        let mut table = Table::new(1, Some(8));
+        let mut table = Table::new(1, Some(vec![Positions::Below(8)]));
         table.insert(&[7]);
         let mut staged = Staged::new(1);
         assert!(
@@ -1021,6 +1090,37 @@ mod tests {
     }
 
     #[test]
+    fn a_column_of_some_numbers_holds_each_at_a_position_in_their_order() {
+        let objects = [905, 7, 300, 7];
+        let positions = Positions::of(objects.into_iter(), 1 << 20).unwrap();
+        assert_eq!(positions.len(), 3);
+        assert_eq!(
+            [7, 300, 905, 8, 6, 906].map(|number| positions.position(number)),
+            [Some(0), Some(1), Some(2), None, None, None]
+        );
+        assert!(
+            Positions::of([0, 1_000_000].into_iter(), 1000).is_none(),
+            "too far apart"
+        );
+        assert!(matches!(
+            Positions::of([2, 0, 1].into_iter(), 1000),
+            Some(Positions::Below(3))
+        ));
+        let mut table = Table::new(2, Some(vec![Positions::Below(1000), positions]));
+        assert!(table.insert(&[999, 905]));
+        assert!(table.insert(&[0, 7]));
+        assert!(!table.insert(&[999, 905]));
+        assert!(table.bits.is_some(), "every row so far has a bit");
+        let mut staged = Staged::new(2);
+        assert!(staged.stage(&table, &[3, 8]), "a number with no position");
+        staged.commit(&mut table);
+        assert!(table.bits.is_none(), "kept by hash from then on");
+        for row in [[999, 905], [0, 7], [3, 8]] {
+            assert!(!table.insert(&row), "{row:?} is in");
+        }
+    }
+
+    #[test]
     fn rows_of_many_numbers_are_found_by_their_positions() {
         let mut table = Table::new(3, None);
         assert!(table.insert(&[1, 2, 3]));
@@ -1034,7 +1134,7 @@ mod tests {
 
     #[test]
     fn a_relation_of_no_columns_holds_one_row_at_most() {
-        for bits in [Some(0), None] {
+        for bits in [Some(Vec::new()), None] {
             let mut table = Table::new(0, bits);
             assert!(table.insert(&[]));
             assert!(!table.insert(&[]));

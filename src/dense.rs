@@ -23,7 +23,7 @@ use crate::compiled::{
 use crate::numbers::{NUMBERED, Numbering, own_number};
 use crate::pipeline::{Batch, Context, Pipeline, Relation, Relations};
 use crate::program::{Derived, DerivedNumbers};
-use crate::table::{BITS, Bits, Grouped, Keys, Rows, Staged, Stored, Table, hash_row};
+use crate::table::{BITS, Bits, Grouped, Keys, Positions, Rows, Staged, Stored, Table, hash_row};
 use crate::{Aggregate, Error, FactStore, InMemoryStorage, NumberedFacts, Program, Result, Value};
 
 /// Evaluates the relations `wanted` need (every one, if `None`) of `compiled`, which
@@ -39,16 +39,18 @@ pub(crate) fn evaluate(
 ) -> Result<Derived> {
     let needed = wanted.map(|wanted| program.needed(wanted.iter().copied()));
     let bound = bound(compiled, facts);
+    let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
+    let tables = tables(compiled, facts, bound, &mut numbering);
     let mut evaluation = Evaluation {
         compiled,
-        numbering: Numbering::new(Arc::clone(facts.dictionary())),
+        numbering,
         store: StoreRelations {
             facts,
             prelude: compiled.prelude.facts(),
             relations: Vec::new(),
             positions: FxHashMap::default(),
         },
-        tables: tables(compiled, bound),
+        tables,
         bound,
         staged: compiled
             .arities
@@ -111,10 +113,23 @@ fn bound(compiled: &CompiledProgram, facts: &NumberedFacts) -> u32 {
         .fold(facts.bound(), u32::max)
 }
 
-/// An empty table for each relation `compiled` defines. A relation is kept as bits while
-/// its rows' numbers are below `bound`, as many relations as the evaluation's bits allow,
-/// a recursive stratum's first: those find the most rows already found.
-fn tables(compiled: &CompiledProgram, bound: u32) -> Vec<Table> {
+/// The most numbers a column's positions span: what indexing them takes, four bytes each.
+const MOST_SPANNED: usize = 1 << 24;
+
+/// An empty table for each relation `compiled` defines, over `facts`. A relation of at
+/// most two columns is kept as bits while each number of its rows has a position of its
+/// column's, as many relations as the evaluation's bits allow, a recursive stratum's
+/// first: those find the most rows already found.
+///
+/// A column's positions are every number below `bound`, if those fit, each its own; or
+/// the numbers the column can hold, if the program says which, the store's and its
+/// constants', each at a position of its own in the numbers' order.
+fn tables(
+    compiled: &CompiledProgram,
+    facts: &NumberedFacts,
+    bound: u32,
+    numbering: &mut Numbering,
+) -> Vec<Table> {
     let recursive =
         |stratum: &&Stratum| stratum.rules.iter().any(|rule| !rule.recursive.is_empty());
     let by_need = compiled
@@ -122,14 +137,30 @@ fn tables(compiled: &CompiledProgram, bound: u32) -> Vec<Table> {
         .iter()
         .filter(recursive)
         .chain(compiled.strata.iter().filter(|stratum| !recursive(stratum)));
+    let mut origins = None;
     let mut bits = vec![None; compiled.arities.len()];
     let mut left = BITS;
     for &(_, number) in by_need.flat_map(|stratum| &stratum.relations) {
-        if let Some(size) = Bits::size(compiled.arities[number], bound)
+        let arity = compiled.arities[number];
+        if arity > 2 {
+            continue;
+        }
+        let below = vec![Positions::Below(bound); arity];
+        let columns = match Bits::size(&below) {
+            Some(size) if size <= left && (bound > 0 || arity == 0) => Some(below),
+            _ => {
+                let origins = origins.get_or_insert_with(|| Origins::of(compiled));
+                (0..arity)
+                    .map(|column| origins.positions(number, column, facts, numbering))
+                    .collect()
+            }
+        };
+        if let Some(columns) = columns
+            && let Some(size) = Bits::size(&columns)
             && size <= left
         {
-            bits[number] = Some(bound);
             left -= size;
+            bits[number] = Some(columns);
         }
     }
     compiled
@@ -138,6 +169,136 @@ fn tables(compiled: &CompiledProgram, bound: u32) -> Vec<Table> {
         .zip(bits)
         .map(|(&arity, bits)| Table::new(arity, bits))
         .collect()
+}
+
+/// Where a value of a column of a derived relation can come from.
+enum Origin {
+    /// A column of a store's relation.
+    Store {
+        predicate: String,
+        arity: usize,
+        column: usize,
+    },
+    /// A column of a relation the program derives.
+    Derived {
+        number: usize,
+        column: usize,
+    },
+    Constant(Value),
+}
+
+/// For each column of each relation a program derives, where its values can come from:
+/// `None` if a rule makes values of its own, an aggregate's or an expression's.
+struct Origins(Vec<Vec<Option<Vec<Origin>>>>);
+
+impl Origins {
+    fn of(compiled: &CompiledProgram) -> Self {
+        let mut origins: Vec<Vec<Option<Vec<Origin>>>> = compiled
+            .arities
+            .iter()
+            .map(|&arity| (0..arity).map(|_| Some(Vec::new())).collect())
+            .collect();
+        let mut add = |number: usize, column: usize, origin: Option<Origin>| match (
+            origin,
+            &mut origins[number][column],
+        ) {
+            (Some(origin), Some(known)) => known.push(origin),
+            (None, known) => *known = None,
+            (Some(_), None) => {}
+        };
+        for stratum in &compiled.strata {
+            for (number, tuple) in &stratum.facts {
+                for (column, value) in tuple.iter().enumerate() {
+                    add(*number, column, Some(Origin::Constant(value.clone())));
+                }
+            }
+            for rule in &stratum.rules {
+                let terms: Vec<Option<&Projected>> = match &rule.made {
+                    Made::Projected(terms) => terms.iter().map(Some).collect(),
+                    Made::Aggregated(aggregation) => aggregation
+                        .terms
+                        .iter()
+                        .map(|term| match term {
+                            Aggregated::Key(projected) => Some(projected),
+                            Aggregated::Of { .. } => None,
+                        })
+                        .collect(),
+                };
+                for (column, term) in terms.into_iter().enumerate() {
+                    let origin = match term {
+                        None => None,
+                        Some(Projected::Const(value)) => Some(Origin::Constant(value.clone())),
+                        Some(Projected::Slot(slot)) => {
+                            // Any column that holds the slot holds every value it takes: a
+                            // store's, if one does, whose values are known.
+                            let columns = rule.body.columns_of(*slot);
+                            let store = columns
+                                .iter()
+                                .find(|(_, source, _, _)| matches!(source, Source::Store));
+                            store
+                                .or(columns.first())
+                                .map(|&(predicate, source, arity, at)| match source {
+                                    Source::Store => Origin::Store {
+                                        predicate: predicate.to_owned(),
+                                        arity,
+                                        column: at,
+                                    },
+                                    Source::Derived(number) => Origin::Derived {
+                                        number: *number,
+                                        column: at,
+                                    },
+                                })
+                        }
+                    };
+                    add(rule.head, column, origin);
+                }
+            }
+        }
+        Self(origins)
+    }
+
+    /// The numbers column `column` of relation `number` can hold, each at a position:
+    /// `None` if a rule makes values of its own there, or they span too many numbers.
+    fn positions(
+        &self,
+        number: usize,
+        column: usize,
+        facts: &NumberedFacts,
+        numbering: &mut Numbering,
+    ) -> Option<Positions> {
+        let mut seen = vec![(number, column)];
+        let mut next = vec![(number, column)];
+        let mut stored = Vec::new();
+        let mut constants = Vec::new();
+        while let Some((number, column)) = next.pop() {
+            for origin in self.0[number][column].as_ref()? {
+                match origin {
+                    Origin::Store {
+                        predicate,
+                        arity,
+                        column,
+                    } => {
+                        if let Some(relation) = facts.relation(predicate, *arity) {
+                            stored.push((relation.rows(), *column));
+                        }
+                    }
+                    Origin::Derived { number, column } => {
+                        if !seen.contains(&(*number, *column)) {
+                            seen.push((*number, *column));
+                            next.push((*number, *column));
+                        }
+                    }
+                    Origin::Constant(value) => constants.push(numbering.number(value)),
+                }
+            }
+        }
+        let numbers = constants.iter().copied().chain(
+            stored
+                .iter()
+                .flat_map(|(rows, column)| rows.each(0..rows.len()).map(|row| row[*column])),
+        );
+        Positions::of(numbers, MOST_SPANNED)
+    }
 }
 
 /// The store's relations an evaluation reads, each found once, by predicate and arity,

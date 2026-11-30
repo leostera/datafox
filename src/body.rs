@@ -195,6 +195,28 @@ pub(crate) enum Keep {
 pub(crate) type Estimate<'e> = dyn FnMut(&str, &Source, bool, &[Option<Value>]) -> usize + 'e;
 
 impl Body {
+    /// The columns of its positive atoms that hold `slot`'s value: each atom's predicate,
+    /// where it reads it, its arity, and the column.
+    pub(crate) fn columns_of(&self, slot: usize) -> Vec<(&str, &Source, usize, usize)> {
+        let mut columns = Vec::new();
+        for clause in &self.clauses {
+            let Clause::Atom {
+                predicate,
+                source,
+                args,
+            } = clause
+            else {
+                continue;
+            };
+            for (column, arg) in args.iter().enumerate() {
+                if matches!(arg, Term::Var(held) if *held == slot) {
+                    columns.push((predicate.as_str(), source, args.len(), column));
+                }
+            }
+        }
+        columns
+    }
+
     /// `plan`'s clauses, in its order, each atom reading where `source` says its predicate
     /// is, and every slot read by its answers until [`Body::keeping`] says otherwise.
     pub(crate) fn lower(plan: &ExecutablePlan<'_>, source: &dyn Fn(&str) -> Source) -> Self {
