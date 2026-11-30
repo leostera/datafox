@@ -318,27 +318,24 @@ impl Body {
         };
         let mut picks = Vec::with_capacity(left.len());
         while !left.is_empty() {
-            let ready: Vec<usize> = (0..left.len())
-                .filter(|&position| self.clauses[left[position]].is_ready(&bound))
-                .collect();
+            let ready = |position: &usize| self.clauses[left[*position]].is_ready(&bound);
             // A body starts from the atom estimated smallest: nothing is known of any.
             let starting = picks.is_empty();
             let known =
                 |position: usize| (!starting).then(|| self.clauses[left[position]].known(&bound));
-            let most = ready.iter().map(|&position| known(position)).max();
-            let tied: Vec<usize> = ready
-                .iter()
-                .copied()
-                .filter(|&position| Some(known(position)) == most)
-                .collect();
-            // Only atoms tied on what's known are told apart by the store's estimates.
-            let best = match tied.as_slice() {
-                [only] => Some(*only),
-                _ => tied
-                    .iter()
-                    .copied()
-                    .min_by_key(|&position| rows_of(left[position])),
-            };
+            let most = (0..left.len()).filter(ready).map(known).max();
+            // Only atoms tied on what's known are told apart by the store's estimates, and
+            // the one written first of those estimated the same.
+            let mut best: Option<usize> = None;
+            for position in (0..left.len()).filter(ready) {
+                if Some(known(position)) != most {
+                    continue;
+                }
+                best = match best {
+                    Some(first) if rows_of(left[first]) <= rows_of(left[position]) => Some(first),
+                    _ => Some(position),
+                };
+            }
             let Some(position) = best else {
                 return Err(Error::UngroundedBuiltin {
                     name: self.clauses[left[0]].name(),
