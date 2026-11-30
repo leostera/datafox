@@ -187,6 +187,18 @@ impl Fold {
             Self::Count(n) | Self::Sum(n) | Self::Min(n) | Self::Max(n) => Value::integer(n),
         }
     }
+
+    /// Folds in what `other`, of the same aggregate, folded of other values: a count's are
+    /// counted after.
+    pub(crate) fn merge(&mut self, other: Self) {
+        match (self, other) {
+            (Self::Count(_), Self::Count(_)) => {}
+            (Self::Sum(sum), Self::Sum(theirs)) => *sum = sum.wrapping_add(theirs),
+            (Self::Min(min), Self::Min(theirs)) => *min = (*min).min(theirs),
+            (Self::Max(max), Self::Max(theirs)) => *max = (*max).max(theirs),
+            _ => unreachable!("folds of the same aggregate"),
+        }
+    }
 }
 
 impl CompiledProgram {

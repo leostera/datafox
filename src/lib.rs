@@ -43,6 +43,7 @@ mod ast;
 mod body;
 mod client;
 mod compiled;
+mod counts;
 mod dense;
 mod diagnostic;
 pub mod error;

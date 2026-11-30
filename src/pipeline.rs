@@ -101,6 +101,18 @@ impl Batch {
         self.len >= self.capacity
     }
 
+    /// How many more rows it holds before it's full.
+    fn room(&self) -> usize {
+        self.capacity.saturating_sub(self.len)
+    }
+
+    /// Adds `count` rows, `numbers` one after another, each as wide as it is.
+    fn extend(&mut self, numbers: &[u32], count: usize) {
+        debug_assert_eq!(numbers.len(), count * self.width, "whole rows");
+        self.numbers.extend_from_slice(numbers);
+        self.len += count;
+    }
+
     fn clear(&mut self) {
         self.numbers.clear();
         self.len = 0;
@@ -383,6 +395,44 @@ impl Join {
         out: &mut Batch,
         flush: &mut Flush<'_>,
     ) -> Result<()> {
+        let whole = self.same.is_empty()
+            && !self.exists
+            && self.take.len() == rows.arity()
+            && self
+                .take
+                .iter()
+                .enumerate()
+                .all(|(at, &column)| at == column);
+        if whole {
+            // Each row goes on as it is: as many at once as a batch holds.
+            let mut start = range.start;
+            while start < range.end {
+                let end = (start + out.room().max(1)).min(range.end);
+                out.extend(rows.numbers(start..end), end - start);
+                if out.is_full() {
+                    flush(out)?;
+                    out.clear();
+                }
+                start = end;
+            }
+        } else {
+            self.scan_rows(rows, range, out, flush)?;
+        }
+        if out.len() > 0 {
+            flush(out)?;
+            out.clear();
+        }
+        Ok(())
+    }
+
+    /// [`Join::scan`], a row at a time.
+    fn scan_rows(
+        &self,
+        rows: &Rows,
+        range: Range<usize>,
+        out: &mut Batch,
+        flush: &mut Flush<'_>,
+    ) -> Result<()> {
         for read in rows.each(range) {
             if !self
                 .same
@@ -399,10 +449,6 @@ impl Join {
             if self.exists {
                 break;
             }
-        }
-        if out.len() > 0 {
-            flush(out)?;
-            out.clear();
         }
         Ok(())
     }
@@ -862,6 +908,9 @@ impl Pipeline {
     /// # Errors
     /// If a builtin reads `_`, or `sink` fails.
     pub(crate) fn run(&self, context: &Context<'_>, sink: &mut Flush<'_>) -> Result<()> {
+        if let Some(rows) = self.first_scan(context) {
+            return self.run_part(context, rows, &mut self.batches(), sink);
+        }
         let mut batches: Vec<Batch> = self.widths.iter().map(|&width| Batch::new(width)).collect();
         push(&self.ops, &mut batches, context, sink, &Batch::unit())
     }

@@ -124,6 +124,12 @@ impl Rows {
         &self.numbers[at * self.arity..(at + 1) * self.arity]
     }
 
+    /// The numbers of the rows in `range`, one row after another.
+    #[inline]
+    pub(crate) fn numbers(&self, range: Range<usize>) -> &[u32] {
+        &self.numbers[range.start * self.arity..range.end * self.arity]
+    }
+
     /// The rows in `range`, in order.
     #[inline]
     pub(crate) fn each(&self, range: Range<usize>) -> Each<'_> {
@@ -1099,6 +1105,12 @@ impl Staged {
     /// Whether it collects rows ([`Staged::collect`]).
     pub(crate) fn collects(&self) -> bool {
         self.collect
+    }
+
+    /// Stages `count` rows, `numbers` one after another, each known to be new to its
+    /// relation and to what it staged.
+    pub(crate) fn push_new_rows(&mut self, numbers: &[u32], count: usize) {
+        self.rows.extend(numbers, count);
     }
 
     /// Stages `row`, known to be new to its relation and to what it staged.

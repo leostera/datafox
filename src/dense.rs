@@ -20,6 +20,7 @@ use crate::body::{self, Source};
 use crate::compiled::{
     Aggregated, Aggregation, CompiledProgram, CompiledRule, Fold, Made, Projected, Stratum,
 };
+use crate::counts::Counts;
 use crate::numbers::{NUMBERED, Numbering, own_number};
 use crate::pipeline::{Batch, Context, Pipeline, Relation, Relations};
 use crate::program::{Derived, DerivedNumbers};
@@ -152,9 +153,15 @@ fn tables(
             Some(size) if size <= left && (bound > 0 || arity == 0) => Some(below),
             _ => {
                 let origins = origins.get_or_insert_with(|| Origins::of(compiled));
-                (0..arity)
-                    .map(|column| origins.positions(number, column, facts, numbering))
-                    .collect()
+                // Reading a store's column to place its numbers is no use unless every
+                // column gets positions.
+                if (0..arity).all(|column| origins.known(number, column)) {
+                    (0..arity)
+                        .map(|column| origins.positions(number, column, facts, numbering))
+                        .collect()
+                } else {
+                    None
+                }
             }
         };
         if let Some(columns) = columns
@@ -257,6 +264,27 @@ impl Origins {
             }
         }
         Self(origins)
+    }
+
+    /// Whether the program says which numbers column `column` of relation `number` can
+    /// hold: whether no rule makes values of its own there.
+    fn known(&self, number: usize, column: usize) -> bool {
+        let mut seen = vec![(number, column)];
+        let mut next = vec![(number, column)];
+        while let Some((number, column)) = next.pop() {
+            let Some(origins) = &self.0[number][column] else {
+                return false;
+            };
+            for origin in origins {
+                if let Origin::Derived { number, column } = origin
+                    && !seen.contains(&(*number, *column))
+                {
+                    seen.push((*number, *column));
+                    next.push((*number, *column));
+                }
+            }
+        }
+        true
     }
 
     /// The numbers column `column` of relation `number` can hold, each at a position:
@@ -455,6 +483,17 @@ impl Aggregating {
             terms,
         }
     }
+
+    /// Where a solution holds its key and the number it counts, if it counts one number's
+    /// distinct values by a key of one number: what [`Counts`] counts.
+    fn counting(&self) -> Option<(usize, usize)> {
+        match (self.keys.as_slice(), self.of.as_slice(), &self.distinct) {
+            ([Number::Position(key)], [(Aggregate::Count, counted)], None) => {
+                Some((*key, *counted))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// What a key's entry in [`GroupKeys::direct`] holds until a group is its.
@@ -491,6 +530,10 @@ impl GroupKeys {
     /// The group of `key`, numbering it if it's new: and whether it is.
     #[inline]
     fn group(&mut self, key: &[u32]) -> (u32, bool) {
+        if key.is_empty() && !self.keys.is_empty() {
+            // No key: one group.
+            return (0, false);
+        }
         let group = u32::try_from(self.keys.len()).expect("fewer than 2^32 groups");
         if let [number] = *key
             && (number as usize) < self.limit
@@ -649,52 +692,88 @@ impl<'a> Groups<'a> {
     }
 
     fn add(&mut self, batch: &Batch, numbering: &Numbering, predicate: &str) -> Result<()> {
-        let aggregating = self.aggregating;
         for row in batch.rows() {
-            if let (Some(positions), Some(solutions)) = (&aggregating.distinct, &mut self.solutions)
-            {
-                self.solution.clear();
-                self.solution.extend(positions.iter().map(|&at| row[at]));
-                if !solutions.position(&self.solution).1 {
-                    continue;
-                }
-            }
-            self.key.clear();
-            self.key
-                .extend(aggregating.keys.iter().map(|number| number.of(row)));
-            let (group, new) = self.keys.group(&self.key);
+            self.add_solution(row, numbering, predicate)?;
+        }
+        Ok(())
+    }
+
+    /// Adds what `other`, of the same aggregate, grouped of other solutions: its solutions
+    /// need not be distinct from its.
+    fn merge(&mut self, other: Self) {
+        debug_assert!(
+            self.aggregating.distinct.is_none(),
+            "a sum needs every solution distinct"
+        );
+        let aggregates = self.aggregating.of.len();
+        let mut into = Vec::with_capacity(other.keys.len());
+        for group in 0..other.keys.len() {
+            let (ours, new) = self.keys.group(other.keys.keys.row(group));
+            let theirs = &other.folds[group * aggregates..(group + 1) * aggregates];
             if new {
-                self.folds.extend(
-                    aggregating
-                        .of
-                        .iter()
-                        .map(|&(aggregate, _)| Fold::new(aggregate)),
-                );
-            }
-            let first = group as usize * aggregating.of.len();
-            for (at, &(aggregate, position)) in aggregating.of.iter().enumerate() {
-                let number = row[position];
-                if aggregate == Aggregate::Count {
-                    self.counted[at].push((u64::from(group) << 32) | u64::from(number));
-                    continue;
+                self.folds.extend_from_slice(theirs);
+            } else {
+                let first = ours as usize * aggregates;
+                let folds = &mut self.folds[first..first + aggregates];
+                for (fold, theirs) in folds.iter_mut().zip(theirs) {
+                    fold.merge(*theirs);
                 }
-                let integer = if number < NUMBERED {
-                    i64::from(number)
-                } else {
-                    match numbering.value(number).as_ref() {
-                        Value::Integer(integer) => *integer,
-                        Value::String(_) => {
-                            return Err(Error::InvalidProgram {
-                                message: format!(
-                                    "`{}` in a head of `{predicate}` reads integers",
-                                    aggregate.as_str()
-                                ),
-                            });
-                        }
-                    }
-                };
-                self.folds[first + at].add(integer);
             }
+            into.push(ours);
+        }
+        for (counted, theirs) in self.counted.iter_mut().zip(other.counted) {
+            counted.extend(theirs.into_iter().map(|pair| {
+                let group = into[usize::try_from(pair >> 32).expect("a group below 2^32")];
+                (u64::from(group) << 32) | (pair & u64::from(u32::MAX))
+            }));
+        }
+    }
+
+    #[inline]
+    fn add_solution(&mut self, row: &[u32], numbering: &Numbering, predicate: &str) -> Result<()> {
+        let aggregating = self.aggregating;
+        if let (Some(positions), Some(solutions)) = (&aggregating.distinct, &mut self.solutions) {
+            self.solution.clear();
+            self.solution.extend(positions.iter().map(|&at| row[at]));
+            if !solutions.position(&self.solution).1 {
+                return Ok(());
+            }
+        }
+        self.key.clear();
+        self.key
+            .extend(aggregating.keys.iter().map(|number| number.of(row)));
+        let (group, new) = self.keys.group(&self.key);
+        if new {
+            self.folds.extend(
+                aggregating
+                    .of
+                    .iter()
+                    .map(|&(aggregate, _)| Fold::new(aggregate)),
+            );
+        }
+        let first = group as usize * aggregating.of.len();
+        for (at, &(aggregate, position)) in aggregating.of.iter().enumerate() {
+            let number = row[position];
+            if aggregate == Aggregate::Count {
+                self.counted[at].push((u64::from(group) << 32) | u64::from(number));
+                continue;
+            }
+            let integer = if number < NUMBERED {
+                i64::from(number)
+            } else {
+                match numbering.value(number).as_ref() {
+                    Value::Integer(integer) => *integer,
+                    Value::String(_) => {
+                        return Err(Error::InvalidProgram {
+                            message: format!(
+                                "`{}` in a head of `{predicate}` reads integers",
+                                aggregate.as_str()
+                            ),
+                        });
+                    }
+                }
+            };
+            self.folds[first + at].add(integer);
         }
         Ok(())
     }
@@ -702,13 +781,13 @@ impl<'a> Groups<'a> {
     /// Stages a row for each group, in the order of their keys' values, unless `table`
     /// has it: or, if `fresh`, the relation is empty and has no other rule, each row, as
     /// no two groups have the same key.
-    fn finish(
-        mut self,
-        numbering: &mut Numbering,
-        table: &Table,
-        staged: &mut Staged,
-        fresh: bool,
-    ) {
+    fn finish(self, numbering: &mut Numbering, table: &Table, staged: &mut Staged, fresh: bool) {
+        let rows = self.rows(numbering);
+        stage_rows(rows.each(0..rows.len()), table, staged, fresh);
+    }
+
+    /// A row for each group, in the order of their keys' values.
+    fn rows(mut self, numbering: &mut Numbering) -> Rows {
         let groups = self.keys.len();
         let aggregates = self.aggregating.of.len();
         for (at, seen) in self.counted.iter().enumerate() {
@@ -720,6 +799,8 @@ impl<'a> Groups<'a> {
             }
         }
         let order = self.keys.ordered(numbering);
+        let mut rows = Rows::new(self.aggregating.terms.len());
+        rows.reserve(order.len());
         let mut row = Vec::with_capacity(self.aggregating.terms.len());
         for group in order {
             let group = group as usize;
@@ -734,13 +815,132 @@ impl<'a> Groups<'a> {
                     }
                 });
             }
-            if fresh {
-                staged.push_new(&row);
-            } else {
-                staged.stage(table, &row);
-            }
+            rows.push(&row);
+        }
+        rows
+    }
+}
+
+/// Stages each of `rows`, unless `table` has it: or, if `fresh`, the relation is empty
+/// and has no other rule, each, as no two are the same.
+fn stage_rows<'r>(
+    rows: impl Iterator<Item = &'r [u32]>,
+    table: &Table,
+    staged: &mut Staged,
+    fresh: bool,
+) {
+    for row in rows {
+        if fresh {
+            staged.push_new(row);
+        } else {
+            staged.stage(table, row);
         }
     }
+}
+
+/// The groups of `pipeline`'s solutions, by `aggregating`, a key of one column below
+/// `limit` found by indexing: found on every core, each grouping what it finds, then
+/// merged, unless a sum needs its solutions distinct.
+fn group_solutions<'a>(
+    pipeline: &Pipeline,
+    context: &Context<'_>,
+    aggregating: &'a Aggregating,
+    limit: u32,
+    predicate: &str,
+) -> Result<Groups<'a>> {
+    let numbering = context.numbering;
+    let parts = pipeline.first_scan(context);
+    let blocks = parts.and_then(|first| blocks(first, context.delta.len()));
+    let (Some(blocks), None) = (blocks, &aggregating.distinct) else {
+        let mut groups = Groups::new(aggregating, limit);
+        pipeline.run(context, &mut |batch| {
+            groups.add(batch, numbering, predicate)
+        })?;
+        return Ok(groups);
+    };
+    let found = blocks
+        .into_par_iter()
+        .fold(
+            || Ok((Groups::new(aggregating, limit), pipeline.batches())),
+            |state: Result<_>, block| {
+                let (mut groups, mut batches) = state?;
+                pipeline.run_part(context, block, &mut batches, &mut |batch| {
+                    groups.add(batch, numbering, predicate)
+                })?;
+                Ok((groups, batches))
+            },
+        )
+        .map(|state| state.map(|(groups, _)| groups))
+        .collect::<Result<Vec<_>>>()?;
+    let mut found = found.into_iter();
+    let mut groups = found
+        .next()
+        .unwrap_or_else(|| Groups::new(aggregating, limit));
+    for other in found {
+        groups.merge(other);
+    }
+    Ok(groups)
+}
+
+/// The solutions of `pipeline` for a count by a key of one number at `key`, of the number
+/// at `counted`: those whose key is below `limit` put by key, a [`Counts`] for each core
+/// that found some; the others grouped as any aggregate's are.
+fn count_solutions<'a>(
+    pipeline: &Pipeline,
+    context: &Context<'_>,
+    aggregating: &'a Aggregating,
+    (key, counted): (usize, usize),
+    limit: u32,
+    predicate: &str,
+) -> Result<(Vec<Counts>, Groups<'a>)> {
+    let numbering = context.numbering;
+    let mut others = Groups::new(aggregating, 0);
+    let parts = pipeline.first_scan(context);
+    let Some(blocks) = parts.and_then(|first| blocks(first, context.delta.len())) else {
+        let mut counts = Counts::new(key, counted, limit);
+        pipeline.run(context, &mut |batch| {
+            for solution in batch.rows() {
+                if !counts.add(solution) {
+                    others.add_solution(solution, numbering, predicate)?;
+                }
+            }
+            Ok(())
+        })?;
+        return Ok((vec![counts], others));
+    };
+    // Each core puts the solutions of the blocks it reads by key; those of the other keys,
+    // few, are grouped after, as their order doesn't change their groups.
+    let found = blocks
+        .into_par_iter()
+        .fold(
+            || {
+                let counts = Counts::new(key, counted, limit);
+                Ok((counts, Vec::new(), 0, pipeline.batches()))
+            },
+            |state: Result<_>, block| {
+                let (mut counts, mut rest, mut width, mut batches) = state?;
+                pipeline.run_part(context, block, &mut batches, &mut |batch| {
+                    for solution in batch.rows() {
+                        if !counts.add(solution) {
+                            width = solution.len();
+                            rest.extend_from_slice(solution);
+                        }
+                    }
+                    Ok(())
+                })?;
+                Ok((counts, rest, width, batches))
+            },
+        )
+        .map(|state| state.map(|(counts, rest, width, _)| (counts, rest, width)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut counts = Vec::with_capacity(found.len());
+    for (core, rest, width) in found {
+        for solution in rest.chunks_exact(width.max(1)) {
+            others.add_solution(solution, numbering, predicate)?;
+        }
+        counts.push(core);
+    }
+    Ok((counts, others))
 }
 
 /// What a rule's head does with its body's solutions.
@@ -1043,12 +1243,64 @@ impl Evaluation<'_> {
                 }
                 Ok(())
             }
+            Sink::Aggregate(aggregating) if self.bound > 0 && aggregating.counting().is_some() => {
+                let predicate = &compiled.predicates[rule.head];
+                let counting = aggregating.counting().expect("a count by one key");
+                let (counts, others) = count_solutions(
+                    pipeline,
+                    &context,
+                    aggregating,
+                    counting,
+                    self.bound,
+                    predicate,
+                )?;
+                let key_first = matches!(aggregating.terms.first(), Some(Term::Key));
+                let key_at = usize::from(!key_first);
+                let row = |key, count| {
+                    if key_first {
+                        [key, count]
+                    } else {
+                        [count, key]
+                    }
+                };
+                let (mut counted, largest) = Counts::finish(&counts, row);
+                drop(counts);
+                let numbering = &mut self.numbering;
+                if largest >= NUMBERED {
+                    // A count past the integers that are their own numbers is numbered.
+                    for row in counted.iter_mut().flat_map(|rows| rows.chunks_exact_mut(2)) {
+                        let count = &mut row[1 - key_at];
+                        if *count >= NUMBERED {
+                            *count = numbering.number(&Value::Integer(i64::from(*count)));
+                        }
+                    }
+                }
+                let others = others.rows(numbering);
+                let fresh = self.fresh[rule.head];
+                // Keys below the limit are integers in their numbers' order; the others,
+                // in their values' order, are integers below 0, before them, or integers
+                // above them or strings, after.
+                let negative = (0..others.len())
+                    .take_while(|&at| {
+                        let key = others.row(at)[key_at];
+                        matches!(numbering.value(key).as_ref(), Value::Integer(n) if *n < 0)
+                    })
+                    .count();
+                stage_rows(others.each(0..negative), table, staged, fresh);
+                for rows in &counted {
+                    if fresh {
+                        staged.push_new_rows(rows, rows.len() / 2);
+                    } else {
+                        stage_rows(rows.chunks_exact(2), table, staged, false);
+                    }
+                }
+                stage_rows(others.each(negative..others.len()), table, staged, fresh);
+                Ok(())
+            }
             Sink::Aggregate(aggregating) => {
                 let predicate = &compiled.predicates[rule.head];
-                let mut groups = Groups::new(aggregating, self.bound);
-                pipeline.run(&context, &mut |batch| {
-                    groups.add(batch, context.numbering, predicate)
-                })?;
+                let groups =
+                    group_solutions(pipeline, &context, aggregating, self.bound, predicate)?;
                 let fresh = self.fresh[rule.head];
                 groups.finish(&mut self.numbering, table, staged, fresh);
                 Ok(())
@@ -1198,5 +1450,47 @@ mod tests {
             vec![Value::integer(-5), Value::integer(1)],
             "a negative key first"
         );
+    }
+
+    #[test]
+    fn aggregates_found_on_every_core_answer_as_on_one() {
+        // Enough rows for cores to share them, some twice, with keys of every kind.
+        let mut facts: Vec<FactTuple> = Vec::new();
+        for n in 0..30_000_i64 {
+            let key = match n % 5 {
+                0 => Value::integer(-(n % 7)),
+                1 => Value::string(format!("k{}", n % 11)),
+                2 => Value::integer((1 << 40) + n % 3),
+                _ => Value::integer(n % 2_000),
+            };
+            let row = vec![key, Value::integer(n % 13), Value::integer(n % 17 - 8)];
+            if n % 3 == 0 {
+                facts.push(row.clone());
+            }
+            facts.push(row);
+        }
+        let storage = InMemoryStorage::from_facts([("item".to_owned(), facts)]);
+        let program = parse_program(
+            "kinds(K, count(V)) :- item(K, V, _).\n\
+             counted(count(V), K) :- item(K, V, _).\n\
+             least(K, min(W)) :- item(K, _, W).\n\
+             most(K, max(W)) :- item(K, _, W).\n\
+             every(count(V)) :- item(_, V, _).\n\
+             spread(K, V, count(W)) :- item(K, V, W).\n\
+             total(K, sum(W)) :- item(K, _, W).",
+        )
+        .unwrap();
+        let numbered = evaluate(&program, &storage, None).unwrap();
+        let values = evaluate(&program, &Values(storage), None).unwrap();
+        for predicate in [
+            "kinds", "counted", "least", "most", "every", "spread", "total",
+        ] {
+            assert_eq!(
+                numbered.tuples(predicate),
+                values.tuples(predicate),
+                "{predicate}"
+            );
+        }
+        assert!(numbered.len("kinds") > 800, "keys of every kind");
     }
 }
