@@ -5,7 +5,7 @@
 //! bench run [--workloads tc-chain,reach] [--sizes s,m] [--engines datafox,souffle]
 //!           [--runs 5] [--warmup 1] [--timeout 300] [--machine mac_studio] [--name NAME]
 //! bench generate [--workloads tc-chain] [--sizes s]
-//! bench report <results.json>
+//! bench report <results.json>... [--against LABEL]
 //! bench list
 //! ```
 
@@ -34,10 +34,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let outcome = match args.next().as_deref() {
         Some("run") => Options::parse(args).and_then(run),
-        Some("report") => match args.next() {
-            Some(path) => report(Path::new(&path)),
-            None => Err(usage("report needs a results file")),
-        },
+        Some("report") => report_args(args).and_then(|(paths, against)| report(&paths, against)),
         Some("list") => {
             list();
             Ok(())
@@ -54,7 +51,8 @@ fn main() {
 fn usage(problem: &str) -> io::Error {
     let text = "usage:\n  bench run [--workloads a,b] [--sizes s,m,l] [--engines e,f] [--runs 5] \
                 [--warmup 1] [--timeout 300] [--machine LABEL] [--name NAME]\n  bench generate \
-                [--workloads a,b] [--sizes s,m,l]\n  bench report <results.json>\n  bench list";
+                [--workloads a,b] [--sizes s,m,l]\n  bench report <results.json>... \
+                [--against LABEL]\n  bench list";
     io::Error::new(io::ErrorKind::InvalidInput, format!("{problem}\n{text}"))
 }
 
@@ -1013,12 +1011,91 @@ fn engine_versions(engines: &[Engine]) -> BTreeMap<String, String> {
 
 /// Prints the median wall time of each engine on each workload as a Markdown table, and
 /// the evaluation time by the engine's own clock where it has one.
-fn report(path: &Path) -> io::Result<()> {
-    let results = Results::load(path)?;
-    let engines = &results.config.engines;
-    let mut rows: Vec<(String, String)> = Vec::new();
-    for point in &results.points {
-        let key = (point.workload.clone(), point.size.clone());
+/// The results files to report, and the column the others are compared with, if given.
+fn report_args(args: impl Iterator<Item = String>) -> io::Result<(Vec<PathBuf>, Option<String>)> {
+    let mut paths = Vec::new();
+    let mut against = None;
+    let mut args = args;
+    while let Some(arg) = args.next() {
+        if arg == "--against" {
+            against = Some(
+                args.next()
+                    .ok_or_else(|| usage("--against needs a column"))?,
+            );
+        } else {
+            paths.push(PathBuf::from(arg));
+        }
+    }
+    if paths.is_empty() {
+        return Err(usage("report needs a results file"));
+    }
+    Ok((paths, against))
+}
+
+/// An engine's points in one results file: a column of a report.
+struct Column<'r> {
+    /// The engine, and the commit its file ran datafox at if another file has it too.
+    label: String,
+    engine: &'r str,
+    results: &'r Results,
+}
+
+impl Column<'_> {
+    fn point(&self, workload: &str, size: &str) -> Option<&Point> {
+        self.results
+            .points
+            .iter()
+            .find(|p| p.workload == workload && p.size == size && p.engine == self.engine)
+    }
+
+    /// The median wall time of the point, if it finished with the oracle's answers.
+    fn wall_ms(&self, workload: &str, size: &str) -> Option<f64> {
+        let point = self.point(workload, size)?;
+        let answered = matches!(point.status, Status::Ok)
+            && !matches!(point.verification, Verification::Different { .. });
+        answered
+            .then(|| median(point.runs.iter().map(|run| run.wall_ms)))
+            .flatten()
+    }
+}
+
+/// Prints Markdown tables of the results in `paths`: each file's engines are columns, and
+/// an engine in more than one file is labelled by the commit each ran datafox at.
+fn report(paths: &[PathBuf], against: Option<String>) -> io::Result<()> {
+    let all = paths
+        .iter()
+        .map(|path| Results::load(path))
+        .collect::<io::Result<Vec<_>>>()?;
+    let commit =
+        |results: &Results| results.git.commit[..results.git.commit.len().min(7)].to_owned();
+    let pairs: Vec<(&str, &Results)> = all
+        .iter()
+        .flat_map(|results| {
+            results
+                .config
+                .engines
+                .iter()
+                .map(move |engine| (engine.as_str(), results))
+        })
+        .collect();
+    let columns: Vec<Column> = pairs
+        .iter()
+        .map(|&(engine, results)| {
+            let repeated = pairs.iter().filter(|(other, _)| *other == engine).count() > 1;
+            Column {
+                label: if repeated {
+                    format!("{engine}@{}", commit(results))
+                } else {
+                    engine.to_owned()
+                },
+                engine,
+                results,
+            }
+        })
+        .collect();
+    let mut rows: Vec<(&str, &str)> = Vec::new();
+    for point in all.iter().flat_map(|results| &results.points) {
+        let key = (point.workload.as_str(), point.size.as_str());
         if !rows.contains(&key) {
             rows.push(key);
         }
@@ -1041,17 +1118,21 @@ fn report(path: &Path) -> io::Result<()> {
             }
         }
     };
+    let labels: Vec<&str> = columns.iter().map(|column| column.label.as_str()).collect();
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "{} on {} ({}), datafox {}{}; median of {} runs, ms\n",
-        path.file_name().map_or("".into(), |n| n.to_string_lossy()),
-        results.machine.label,
-        results.machine.cpu,
-        &results.git.commit[..results.git.commit.len().min(7)],
-        if results.git.dirty { " (dirty)" } else { "" },
-        results.config.runs,
-    );
+    for (path, results) in paths.iter().zip(&all) {
+        let _ = writeln!(
+            out,
+            "{} on {} ({}), datafox {}{}; median of {} runs, ms",
+            path.file_name().map_or("".into(), |n| n.to_string_lossy()),
+            results.machine.label,
+            results.machine.cpu,
+            commit(results),
+            if results.git.dirty { " (dirty)" } else { "" },
+            results.config.runs,
+        );
+    }
+    let _ = writeln!(out);
     for (title, pick) in [
         (
             "Wall time, per process",
@@ -1062,24 +1143,101 @@ fn report(path: &Path) -> io::Result<()> {
         }),
     ] {
         let _ = writeln!(out, "{title}\n");
-        let _ = writeln!(out, "| workload | size | {} |", engines.join(" | "));
-        let _ = writeln!(out, "|---|---|{}", "---:|".repeat(engines.len()));
-        for (workload, size) in &rows {
-            let cells: Vec<String> = engines
+        let _ = writeln!(out, "| workload | size | {} |", labels.join(" | "));
+        let _ = writeln!(out, "|---|---|{}", "---:|".repeat(columns.len()));
+        for &(workload, size) in &rows {
+            let cells: Vec<String> = columns
                 .iter()
-                .map(|engine| {
-                    let point = results.points.iter().find(|p| {
-                        &p.workload == workload && &p.size == size && &p.engine == engine
-                    });
-                    cell(point, pick)
-                })
+                .map(|column| cell(column.point(workload, size), pick))
                 .collect();
             let _ = writeln!(out, "| {workload} | {size} | {} |", cells.join(" | "));
         }
         let _ = writeln!(out);
     }
+    // The column the others are compared with: the one asked for, or the last datafox.
+    let reference = match &against {
+        Some(label) => columns
+            .iter()
+            .position(|column| &column.label == label)
+            .ok_or_else(|| {
+                usage(&format!(
+                    "--against {label}: no such column, of {}",
+                    labels.join(", ")
+                ))
+            })?,
+        None => match columns
+            .iter()
+            .rposition(|column| column.engine == "datafox")
+        {
+            Some(at) => at,
+            None => {
+                print!("{out}");
+                return Ok(());
+            }
+        },
+    };
+    let others: Vec<&Column> = columns
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| *at != reference)
+        .map(|(_, column)| column)
+        .collect();
+    let base = &columns[reference];
+    let _ = writeln!(
+        out,
+        "{}'s wall time over each engine's: above 1, {} takes longer\n",
+        base.label, base.label
+    );
+    let _ = writeln!(
+        out,
+        "| workload | size | {} |",
+        others
+            .iter()
+            .map(|c| c.label.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+    let _ = writeln!(out, "|---|---|{}", "---:|".repeat(others.len()));
+    let mut logs: Vec<Vec<f64>> = vec![Vec::new(); others.len()];
+    for &(workload, size) in &rows {
+        let ours = base.wall_ms(workload, size);
+        let cells: Vec<String> = others
+            .iter()
+            .zip(&mut logs)
+            .map(
+                |(column, logs)| match (ours, column.wall_ms(workload, size)) {
+                    (Some(ours), Some(theirs)) if theirs > 0.0 => {
+                        logs.push((ours / theirs).ln());
+                        ratio(ours / theirs)
+                    }
+                    _ => String::new(),
+                },
+            )
+            .collect();
+        let _ = writeln!(out, "| {workload} | {size} | {} |", cells.join(" | "));
+    }
+    let means: Vec<String> = logs
+        .iter()
+        .map(|logs| match logs.len() {
+            0 => String::new(),
+            n => format!(
+                "{} ({n})",
+                ratio((logs.iter().sum::<f64>() / n as f64).exp())
+            ),
+        })
+        .collect();
+    let _ = writeln!(out, "| geometric mean (points) | | {} |", means.join(" | "));
     print!("{out}");
     Ok(())
+}
+
+/// A ratio to two decimals, or three below a tenth, so a small one isn't printed as 0.
+fn ratio(value: f64) -> String {
+    if value < 0.1 {
+        format!("{value:.3}")
+    } else {
+        format!("{value:.2}")
+    }
 }
 
 /// Generates the datasets of the chosen workloads and sizes, and prints where they are.

@@ -64,6 +64,11 @@ Each measured run records:
   evaluating (`evalMs`). Soufflé reports neither, so its wall time also includes reading
   and compiling the program.
 
+`bench report` prints the median wall time and evaluation time of each point, and the
+wall time of one datafox column over each other engine's (`--against` picks another
+column), with their geometric mean. Given several results files, it reads each file's
+engines as more columns, labelling an engine two files have by the commit each ran.
+
 Every engine runs on one thread. `souffle-compiled`'s `compileMs` is the one-off cost of
 compiling the program to a binary, not part of its runs. A run that takes longer than
 `--timeout` is killed and the point marked as timed out.
@@ -76,6 +81,7 @@ cargo gc build --release
 ./target/release/bench run --machine mac_studio            # everything, 5 runs each
 ./target/release/bench run --workloads tc-chain,reach --sizes s,m --engines datafox,souffle
 ./target/release/bench report results/<run>.json           # Markdown tables from a run
+./target/release/bench report results/a.json results/b.json # b's engines as more columns
 ./target/release/oracle --cases 1000                       # datafox against Soufflé
 ```
 
