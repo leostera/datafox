@@ -252,20 +252,26 @@ impl Distinct {
     /// Adds a tuple of `values`, whose [`hash_values`] is `hash`, unless it's in already:
     /// returns whether it's new. Only a new tuple is copied.
     pub(crate) fn insert(&mut self, hash: u64, values: &[&Value]) -> bool {
+        self.position(hash, values).1
+    }
+
+    /// Where the tuple of `values`, whose [`hash_values`] is `hash`, is in the order tuples
+    /// were first inserted, and whether it's new: a new one is added, and copied.
+    pub(crate) fn position(&mut self, hash: u64, values: &[&Value]) -> (u32, bool) {
         let tuples = &self.tuples;
         let same = |&at: &u32| {
             let (_, tuple) = &tuples[at as usize];
             tuple.len() == values.len() && tuple.iter().zip(values).all(|(a, b)| a == *b)
         };
-        if self.members.find(hash, same).is_some() {
-            return false;
+        if let Some(&at) = self.members.find(hash, same) {
+            return (at, false);
         }
         let at = u32::try_from(self.tuples.len()).expect("fewer than 2^32 distinct tuples");
         self.members
             .insert_unique(hash, at, |&at| tuples[at as usize].0);
         self.tuples
             .push((hash, values.iter().map(|&value| value.clone()).collect()));
-        true
+        (at, true)
     }
 
     /// Each tuple, with its hash.

@@ -11,14 +11,15 @@ use std::hash::BuildHasher;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::body::{Body, Keep, Plan, Reader, Source, run};
-use crate::program::{Derived, Heads, body_query};
+use crate::error::Error;
+use crate::program::{Derived, body_query};
 use crate::relation::{Distinct, Relation, hash_values};
 use crate::{
-    DatafoxEnvironment, FactStore, FactTuple, HeadTerm, Prelude, Program, Query, Result, Rule,
-    Term, Value,
+    Aggregate, DatafoxEnvironment, FactStore, FactTuple, HeadTerm, Prelude, Program, Query, Result,
+    Rule, Term, Value,
 };
 
 /// A program, compiled.
@@ -43,8 +44,8 @@ struct CompiledRule {
     rule: usize,
     /// The number of its head's relation.
     head: usize,
-    /// Its head's terms, unless it aggregates.
-    projection: Option<Vec<Projected>>,
+    /// How its head's tuples are made of its body's solutions.
+    made: Made,
     body: Body,
     /// The atoms of its body that read a relation of its own stratum, and the number of
     /// that relation: each reads the last round's tuples in a round of its own.
@@ -55,6 +56,135 @@ struct CompiledRule {
 enum Projected {
     Slot(usize),
     Const(Value),
+}
+
+/// How a rule's head tuples are made of its body's solutions.
+enum Made {
+    /// One of each solution.
+    Projected(Vec<Projected>),
+    /// One of each group of solutions.
+    Aggregated(Aggregation),
+}
+
+/// An aggregating head: its solutions are grouped by its other terms, and each aggregate
+/// folds its variable's values over a group's distinct solutions.
+struct Aggregation {
+    terms: Vec<Aggregated>,
+    /// The slots of the body's named variables, if a sum needs the solutions themselves
+    /// distinct: a count counts distinct values, and a minimum or maximum is the same over
+    /// a value seen twice.
+    distinct: Option<Vec<usize>>,
+}
+
+/// An aggregating head's term: a group's key, or an aggregate of a slot.
+enum Aggregated {
+    Key(Projected),
+    Of { aggregate: Aggregate, slot: usize },
+}
+
+impl Aggregation {
+    /// `rule`'s aggregating head, over `body`'s slots.
+    fn of(rule: &Rule, body: &Body) -> Self {
+        let slot = |variable: &str| {
+            body.slot(variable)
+                .expect("a safe rule binds its head's variables in its body")
+        };
+        let terms: Vec<Aggregated> = rule
+            .head
+            .args
+            .iter()
+            .map(|term| match term {
+                HeadTerm::Term(Term::Var(variable)) => {
+                    Aggregated::Key(Projected::Slot(slot(variable)))
+                }
+                HeadTerm::Term(term) => Aggregated::Key(Projected::Const(
+                    term.const_value()
+                        .cloned()
+                        .expect("a head's terms are checked in strata"),
+                )),
+                HeadTerm::Aggregate {
+                    aggregate,
+                    variable,
+                } => Aggregated::Of {
+                    aggregate: *aggregate,
+                    slot: slot(variable),
+                },
+            })
+            .collect();
+        let sums = terms.iter().any(|term| {
+            matches!(
+                term,
+                Aggregated::Of {
+                    aggregate: Aggregate::Sum,
+                    ..
+                }
+            )
+        });
+        let distinct = sums.then(|| {
+            let named: std::collections::BTreeSet<usize> = rule
+                .positive_atoms()
+                .flat_map(crate::Atom::variables)
+                .map(slot)
+                .collect();
+            named.into_iter().collect()
+        });
+        Self { terms, distinct }
+    }
+
+    /// The slots its solutions are told apart by: a group's key and its aggregates' values,
+    /// or, for a sum, every named variable's.
+    fn keep(&self) -> Keep {
+        if let Some(distinct) = &self.distinct {
+            return Keep::Slots(distinct.clone());
+        }
+        let mut slots: Vec<usize> = self
+            .terms
+            .iter()
+            .filter_map(|term| match term {
+                Aggregated::Key(Projected::Slot(slot)) | Aggregated::Of { slot, .. } => Some(*slot),
+                Aggregated::Key(Projected::Const(_)) => None,
+            })
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        Keep::Slots(slots)
+    }
+}
+
+/// What an aggregate has folded of a group's values so far.
+#[derive(Clone, Copy)]
+enum Fold {
+    Count(i64),
+    Sum(i64),
+    Min(i64),
+    Max(i64),
+}
+
+impl Fold {
+    fn new(aggregate: Aggregate) -> Self {
+        match aggregate {
+            Aggregate::Count => Self::Count(0),
+            Aggregate::Sum => Self::Sum(0),
+            Aggregate::Min => Self::Min(i64::MAX),
+            Aggregate::Max => Self::Max(i64::MIN),
+        }
+    }
+
+    /// Folds in an integer: what every aggregate but a count reads.
+    fn add(&mut self, value: i64) {
+        match self {
+            Self::Count(_) => {}
+            Self::Sum(sum) => *sum = sum.wrapping_add(value),
+            Self::Min(min) => *min = (*min).min(value),
+            Self::Max(max) => *max = (*max).max(value),
+        }
+    }
+
+    fn value(self) -> Value {
+        match self {
+            Self::Count(n) | Self::Sum(n) | Self::Min(n) | Self::Max(n) => Value::integer(n),
+        }
+    }
 }
 
 impl CompiledProgram {
@@ -122,18 +252,24 @@ impl CompiledProgram {
                         })
                         .collect::<Vec<_>>()
                 });
-                let body = match &projection {
-                    Some(terms) => body.keeping(Keep::Slots(
-                        terms
-                            .iter()
-                            .filter_map(|term| match term {
-                                Projected::Slot(slot) => Some(*slot),
-                                Projected::Const(_) => None,
-                            })
-                            .collect(),
-                    )),
-                    // An aggregate reads the body's distinct solutions: every slot.
-                    None => body,
+                let (made, body) = match projection {
+                    Some(terms) => {
+                        let keep = Keep::Slots(
+                            terms
+                                .iter()
+                                .filter_map(|term| match term {
+                                    Projected::Slot(slot) => Some(*slot),
+                                    Projected::Const(_) => None,
+                                })
+                                .collect(),
+                        );
+                        (Made::Projected(terms), body.keeping(keep))
+                    }
+                    None => {
+                        let aggregation = Aggregation::of(rule, &body);
+                        let keep = aggregation.keep();
+                        (Made::Aggregated(aggregation), body.keeping(keep))
+                    }
                 };
                 let recursive = body
                     .derived_atoms()
@@ -142,7 +278,7 @@ impl CompiledProgram {
                 rules.push(CompiledRule {
                     rule: at,
                     head: numbers[rule.head.predicate.as_str()],
-                    projection,
+                    made,
                     body,
                     recursive,
                 });
@@ -255,9 +391,12 @@ impl<S: FactStore + ?Sized> Fixpoint<'_, S> {
             relation: derived.relation(rule.head),
             staged: &mut self.staged[rule.head],
         };
-        match &rule.projection {
-            Some(projection) => head.project(&plan, &reader, projection),
-            None => head.aggregate(&plan, &reader, &self.program.rules[rule.rule], &rule.body),
+        match &rule.made {
+            Made::Projected(projection) => head.project(&plan, &reader, projection),
+            Made::Aggregated(aggregation) => {
+                let predicate = &self.program.rules[rule.rule].head.predicate;
+                head.aggregate(&plan, &reader, predicate, aggregation)
+            }
         }
     }
 
@@ -331,23 +470,82 @@ impl Head<'_> {
         })
     }
 
-    /// Stages the tuples `rule`'s aggregating head gives `plan`'s solutions.
-    fn aggregate<S: FactStore + ?Sized>(
+    /// Stages the tuples an aggregating head gives `plan`'s solutions: one per group, in
+    /// the order of their keys. Each solution is folded in as it's found.
+    fn aggregate<'a, S: FactStore + ?Sized>(
         mut self,
-        plan: &Plan,
-        reader: &Reader<'_, S>,
-        rule: &Rule,
-        body: &Body,
+        plan: &'a Plan,
+        reader: &Reader<'a, S>,
+        predicate: &str,
+        aggregation: &'a Aggregation,
     ) -> Result<()> {
-        let mut heads = Heads::new(rule);
+        let of: Vec<(Aggregate, usize)> = aggregation
+            .terms
+            .iter()
+            .filter_map(|term| match term {
+                Aggregated::Of { aggregate, slot } => Some((*aggregate, *slot)),
+                Aggregated::Key(_) => None,
+            })
+            .collect();
+        let mut groups = Distinct::default();
+        // Each group's folds, one per aggregate, in the order of the groups' numbers.
+        let mut folds: Vec<Fold> = Vec::new();
+        // The values each count has seen: by group, aggregate, and value.
+        let mut counted: FxHashSet<(u32, usize, &'a Value)> = FxHashSet::default();
+        let mut solutions: FxHashSet<Vec<&'a Value>> = FxHashSet::default();
+        let mut key: Vec<&'a Value> = Vec::new();
         run(plan, reader, &mut |frame| {
-            heads.add(&|variable| {
-                let slot = body.slot(variable).expect("a safe rule binds its head");
-                frame[slot].clone()
-            });
+            if let Some(distinct) = &aggregation.distinct
+                && !solutions.insert(distinct.iter().map(|&slot| frame[slot]).collect())
+            {
+                return Ok(());
+            }
+            key.clear();
+            key.extend(aggregation.terms.iter().filter_map(|term| match term {
+                Aggregated::Key(Projected::Slot(slot)) => Some(frame[*slot]),
+                Aggregated::Key(Projected::Const(value)) => Some(value),
+                Aggregated::Of { .. } => None,
+            }));
+            let (group, new) = groups.position(hash_values(key.iter().copied()), &key);
+            if new {
+                folds.extend(of.iter().map(|&(aggregate, _)| Fold::new(aggregate)));
+            }
+            let first = group as usize * of.len();
+            for (at, &(aggregate, slot)) in of.iter().enumerate() {
+                let value = frame[slot];
+                match (&mut folds[first + at], value) {
+                    (Fold::Count(n), _) => {
+                        if counted.insert((group, at, value)) {
+                            *n += 1;
+                        }
+                    }
+                    (fold, Value::Integer(n)) => fold.add(*n),
+                    (_, Value::String(_)) => {
+                        return Err(Error::InvalidProgram {
+                            message: format!(
+                                "`{}` in a head of `{predicate}` reads integers",
+                                aggregate.as_str()
+                            ),
+                        });
+                    }
+                }
+            }
             Ok(())
         })?;
-        for tuple in heads.finish()? {
+        let groups = groups.into_tuples();
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_unstable_by(|&a, &b| groups[a].1.cmp(&groups[b].1));
+        let mut tuple: Vec<Value> = Vec::with_capacity(aggregation.terms.len());
+        for group in order {
+            let mut keys = groups[group].1.iter();
+            let mut folded = folds[group * of.len()..].iter();
+            tuple.clear();
+            for term in &aggregation.terms {
+                tuple.push(match term {
+                    Aggregated::Key(_) => keys.next().expect("one per key term").clone(),
+                    Aggregated::Of { .. } => folded.next().expect("one per aggregate").value(),
+                });
+            }
             let values: Vec<&Value> = tuple.iter().collect();
             self.stage(&values);
         }

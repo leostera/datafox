@@ -106,7 +106,7 @@ impl Head {
 }
 
 impl Rule {
-    fn positive_atoms(&self) -> impl Iterator<Item = &Atom> {
+    pub(crate) fn positive_atoms(&self) -> impl Iterator<Item = &Atom> {
         self.body.iter().filter_map(|clause| match clause {
             Clause::Atom(atom) => Some(atom),
             _ => None,
@@ -1130,6 +1130,59 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_count_counts_distinct_values_and_a_sum_adds_distinct_solutions() -> Result<()> {
+        // 1 reaches 4 two ways, through 2 and through 3; 2 and 3 both go on to 5.
+        let store = InMemoryStorage::from_facts([(
+            "edge".to_owned(),
+            [(1, 2), (1, 3), (2, 4), (3, 4), (4, 5)]
+                .into_iter()
+                .map(|(from, to)| vec![Value::integer(from), Value::integer(to)])
+                .collect(),
+        )]);
+        let found = answers(
+            "two(X, count(Z)) :- edge(X, Y), edge(Y, Z).\n\
+             via(X, Z, count(Y), sum(Y), min(Y), max(Y)) :- edge(X, Y), edge(Y, Z).\n\
+             far(sum(Z)) :- edge(_, Y), edge(Y, Z).\n\
+             tagged(hop, X, count(Y)) :- edge(X, Y).\n\
+             two(X, N); via(X, Z, C, S, L, H); far(F); tagged(T, X, M)",
+            &store,
+        )?;
+        assert_eq!(
+            found,
+            [
+                // `far` adds 4 + 4 + 5: the solutions of `Y, Z` are distinct, not its `Z`s.
+                "C=1 H=4 L=4 S=4 X=2 Z=5",
+                "C=1 H=4 L=4 S=4 X=3 Z=5",
+                "C=2 H=3 L=2 S=5 X=1 Z=4",
+                "F=13",
+                "M=1 T=hop X=2",
+                "M=1 T=hop X=3",
+                "M=1 T=hop X=4",
+                "M=2 T=hop X=1",
+                // Two paths from 1 reach one `Z`.
+                "N=1 X=1",
+                "N=1 X=2",
+                "N=1 X=3",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_sum_of_a_string_is_an_error() {
+        let store = InMemoryStorage::from_facts([(
+            "name".to_owned(),
+            vec![vec![Value::string("a")]],
+        )]);
+        let program = parse_program("total(sum(N)) :- name(N).\ntotal(T)").unwrap();
+        let failed = evaluate(&program, &store, None);
+        assert!(
+            matches!(&failed, Err(Error::InvalidProgram { message }) if message.contains("reads integers")),
+            "{failed:?}"
+        );
     }
 
     #[test]
