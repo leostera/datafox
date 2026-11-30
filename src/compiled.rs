@@ -310,6 +310,9 @@ struct Head<'h> {
 
 impl Head<'_> {
     /// Stages a tuple of `projection` from each solution of `plan`.
+    ///
+    /// Inlined: run once per solution, it was ~10% slower on mac_studio when it wasn't.
+    #[inline]
     fn project<'a, S: FactStore + ?Sized>(
         mut self,
         plan: &'a Plan,
@@ -352,6 +355,7 @@ impl Head<'_> {
     }
 
     /// Stages `values`, unless the relation has them.
+    #[inline]
     fn stage(&mut self, values: &[&Value]) {
         let hash = hash_values(values.iter().copied());
         if !self.relation.contains(hash, values) {
