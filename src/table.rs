@@ -13,6 +13,7 @@
 //! comparison, never a wrong answer.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hashbrown::HashTable;
@@ -39,7 +40,7 @@ fn fold(word: u64) -> u64 {
 #[inline]
 pub(crate) fn hash_row(row: &[u32]) -> u64 {
     match row {
-        [] => fold(0x51ed_270b_27e5_7a63),
+        [] => fold(0),
         [a] => fold(u64::from(*a)),
         [a, b] => fold(u64::from(*a) | (u64::from(*b) << 32)),
         _ => row.chunks(2).fold(0, |hash, pair| {
@@ -439,12 +440,141 @@ fn grouping(groupings: &mut Vec<Arc<Grouped>>, rows: &Rows, columns: &[usize]) -
     grouped
 }
 
+/// The most bits an evaluation keeps its relations' rows as: 32 MiB of them.
+pub(crate) const BITS: usize = 1 << 28;
+
+/// A bit for each row a relation can have: rows of no column, or of one or two numbers
+/// below `bound`. A row's bit is set by whoever finds the row first, on any thread.
+#[derive(Debug)]
+pub(crate) struct Bits {
+    bound: u32,
+    words: Vec<AtomicU64>,
+}
+
+impl Bits {
+    /// How many bits rows of `arity` numbers below `bound` take: `None` if they can't be
+    /// bits.
+    pub(crate) fn size(arity: usize, bound: u32) -> Option<usize> {
+        match arity {
+            0 => Some(1),
+            1 => Some(bound as usize),
+            2 => (bound as usize).checked_mul(bound as usize),
+            _ => None,
+        }
+    }
+
+    fn new(arity: usize, bound: u32) -> Self {
+        let size = Self::size(arity, bound).expect("rows of at most two numbers");
+        Self {
+            bound,
+            words: (0..size.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// The bit of `row`, if it has one.
+    #[inline]
+    fn bit(&self, row: &[u32]) -> Option<usize> {
+        let bound = self.bound;
+        match *row {
+            [] => Some(0),
+            [a] if a < bound => Some(a as usize),
+            [a, b] if a < bound && b < bound => Some(a as usize * bound as usize + b as usize),
+            _ => None,
+        }
+    }
+
+    /// Sets `row`'s bit: whether it wasn't set. `None` if `row` has no bit.
+    #[inline]
+    fn insert(&self, row: &[u32]) -> Option<bool> {
+        let bit = self.bit(row)?;
+        let mask = 1 << (bit % 64);
+        Some(self.words[bit / 64].fetch_or(mask, Ordering::Relaxed) & mask == 0)
+    }
+}
+
+/// A row of at most two numbers, as one: what [`hash_row`] hashes.
+#[inline]
+fn pack(row: &[u32]) -> u64 {
+    match *row {
+        [] => 0,
+        [a] => u64::from(a),
+        [a, b] => u64::from(a) | (u64::from(b) << 32),
+        _ => unreachable!("only rows of two numbers or fewer are packed"),
+    }
+}
+
+/// Whether two rows have the same numbers: a comparison of a few, not a call to compare
+/// memory.
+#[inline]
+fn same(a: &[u32], b: &[u32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b)
+}
+
+/// Rows by their hash, each once.
+#[derive(Debug, Clone)]
+enum Hashed {
+    /// Rows of at most two numbers, each packed into one: found without reading the rows.
+    Packed(HashTable<u64>),
+    /// Rows of more: their positions among the relation's rows.
+    Positions(HashTable<u32>),
+}
+
+impl Hashed {
+    fn new(arity: usize, capacity: usize) -> Self {
+        if arity <= 2 {
+            Self::Packed(HashTable::with_capacity(capacity))
+        } else {
+            Self::Positions(HashTable::with_capacity(capacity))
+        }
+    }
+
+    /// Whether it has `row`, whose [`hash_row`] is `hash`, of `rows`.
+    #[inline]
+    fn contains(&self, rows: &Rows, hash: u64, row: &[u32]) -> bool {
+        match self {
+            Self::Packed(packed) => {
+                let row = pack(row);
+                packed.find(hash, |&other| other == row).is_some()
+            }
+            Self::Positions(positions) => positions
+                .find(hash, |&at| same(rows.row(at as usize), row))
+                .is_some(),
+        }
+    }
+
+    /// Adds the row at `at` of `rows`, whose [`hash_row`] is `hash`, known not to be in.
+    #[inline]
+    fn insert_new(&mut self, rows: &Rows, hash: u64, at: usize) {
+        match self {
+            Self::Packed(packed) => {
+                packed.insert_unique(hash, pack(rows.row(at)), |&other| fold(other));
+            }
+            Self::Positions(positions) => {
+                let at = u32::try_from(at).expect("fewer than 2^32 rows");
+                positions.insert_unique(hash, at, |&at| hash_row(rows.row(at as usize)));
+            }
+        }
+    }
+
+    fn reserve(&mut self, rows: &Rows, additional: usize) {
+        match self {
+            Self::Packed(packed) => packed.reserve(additional, |&other| fold(other)),
+            Self::Positions(positions) => {
+                positions.reserve(additional, |&at| hash_row(rows.row(at as usize)));
+            }
+        }
+    }
+}
+
 /// A derived relation: each row once, with what its lookups read.
 #[derive(Debug)]
 pub(crate) struct Table {
     rows: Rows,
-    /// Each row's position, by its hash: each row once.
-    members: HashTable<u32>,
+    /// A bit for each row it can have, while every row it has fits them: then `hashed`
+    /// has none.
+    bits: Option<Bits>,
+    /// Each row, by its hash, when it has no bits.
+    hashed: Hashed,
     /// By the columns a lookup knows while it grows, kept up to date as rows are added.
     chains: Vec<Chains>,
     /// By the columns a lookup knows once it's complete: built when one first needs it,
@@ -453,10 +583,13 @@ pub(crate) struct Table {
 }
 
 impl Table {
-    pub(crate) fn new(arity: usize) -> Self {
+    /// An empty relation of rows of `arity` numbers, kept as bits for rows below `bound`,
+    /// if it has one.
+    pub(crate) fn new(arity: usize, bits: Option<u32>) -> Self {
         Self {
             rows: Rows::new(arity),
-            members: HashTable::new(),
+            bits: bits.map(|bound| Bits::new(arity, bound)),
+            hashed: Hashed::new(arity, 0),
             chains: Vec::new(),
             groupings: Vec::new(),
         }
@@ -475,48 +608,59 @@ impl Table {
         self.rows
     }
 
-    /// Whether it has `row`, whose [`hash_row`] is `hash`.
-    #[inline]
-    pub(crate) fn contains(&self, hash: u64, row: &[u32]) -> bool {
-        let rows = &self.rows;
-        self.members
-            .find(hash, |&at| rows.row(at as usize) == row)
-            .is_some()
-    }
-
-    /// Adds `row`, whose [`hash_row`] is `hash`, known not to be in it.
-    pub(crate) fn push_new(&mut self, hash: u64, row: &[u32]) {
-        debug_assert!(!self.contains(hash, row), "a row is added once");
+    /// Adds `row`, known not to be in it, to its rows and their chains: not to what tells
+    /// whether it has a row.
+    fn append(&mut self, row: &[u32]) {
         debug_assert!(
             self.groupings.is_empty(),
             "a relation is grouped once it's complete"
         );
         let at = u32::try_from(self.rows.len()).expect("fewer than 2^32 rows");
         self.rows.push(row);
-        let rows = &self.rows;
-        self.members
-            .insert_unique(hash, at, |&at| hash_row(rows.row(at as usize)));
         for chains in &mut self.chains {
-            chains.add(rows, at);
+            chains.add(&self.rows, at);
         }
+    }
+
+    /// Keeps its rows by their hash from now on: a row it's to have doesn't fit its bits.
+    fn give_up_bits(&mut self) {
+        if self.bits.take().is_none() {
+            return;
+        }
+        let mut hashed = Hashed::new(self.rows.arity(), self.rows.len());
+        for at in 0..self.rows.len() {
+            hashed.insert_new(&self.rows, hash_row(self.rows.row(at)), at);
+        }
+        self.hashed = hashed;
     }
 
     /// Adds `row`: whether it's new.
     pub(crate) fn insert(&mut self, row: &[u32]) -> bool {
+        if let Some(bits) = &self.bits {
+            if let Some(new) = bits.insert(row) {
+                if new {
+                    self.append(row);
+                }
+                return new;
+            }
+            self.give_up_bits();
+        }
         let hash = hash_row(row);
-        if self.contains(hash, row) {
+        if self.hashed.contains(&self.rows, hash, row) {
             return false;
         }
-        self.push_new(hash, row);
+        self.append(row);
+        self.hashed
+            .insert_new(&self.rows, hash, self.rows.len() - 1);
         true
     }
 
     /// Makes room for `rows` more rows.
-    pub(crate) fn reserve(&mut self, rows: usize) {
+    fn reserve(&mut self, rows: usize) {
         self.rows.reserve(rows);
-        let all = &self.rows;
-        self.members
-            .reserve(rows, |&at| hash_row(all.row(at as usize)));
+        if self.bits.is_none() {
+            self.hashed.reserve(&self.rows, rows);
+        }
         for chains in &mut self.chains {
             chains.previous.reserve(rows);
         }
@@ -548,6 +692,8 @@ impl Table {
     /// Marks it complete: no row is added after, so what finds rows as they're added goes.
     pub(crate) fn complete(&mut self) {
         self.chains = Vec::new();
+        self.hashed = Hashed::new(self.rows.arity(), 0);
+        self.bits = None;
     }
 }
 
@@ -581,48 +727,50 @@ impl Stored {
     }
 }
 
-/// The rows a round finds that its relation doesn't have: each once, with its hash.
+/// The rows a round finds that its relation doesn't have: each once.
 #[derive(Debug)]
 pub(crate) struct Staged {
     rows: Rows,
-    hashes: Vec<u64>,
-    members: HashTable<u32>,
+    /// The rows staged that their relation has no bits for, by their hash.
+    hashed: Hashed,
+    /// Whether a row didn't fit the bits its relation has: it gives them up on commit.
+    overflowed: bool,
 }
 
 impl Staged {
     pub(crate) fn new(arity: usize) -> Self {
         Self {
             rows: Rows::new(arity),
-            hashes: Vec::new(),
-            members: HashTable::new(),
+            hashed: Hashed::new(arity, 0),
+            overflowed: false,
         }
     }
 
-    /// Each row, in the order staged.
-    pub(crate) fn rows(&self) -> &Rows {
-        &self.rows
-    }
-
-    /// Where `row`, whose [`hash_row`] is `hash`, is among the rows staged, staging it if
-    /// it isn't: and whether it's new.
-    pub(crate) fn position(&mut self, hash: u64, row: &[u32]) -> (u32, bool) {
-        let rows = &self.rows;
-        if let Some(&at) = self.members.find(hash, |&at| rows.row(at as usize) == row) {
-            return (at, false);
-        }
-        let at = u32::try_from(self.rows.len()).expect("fewer than 2^32 staged rows");
-        self.rows.push(row);
-        self.hashes.push(hash);
-        let hashes = &self.hashes;
-        self.members
-            .insert_unique(hash, at, |&at| hashes[at as usize]);
-        (at, true)
-    }
-
-    /// Adds `row`, whose [`hash_row`] is `hash`, unless it has it: whether it's new.
+    /// Stages `row` for `table`, unless either has it: whether it's new. A row its bits
+    /// fit is marked in them now, so the round finds it new once.
     #[inline]
-    pub(crate) fn insert(&mut self, hash: u64, row: &[u32]) -> bool {
-        self.position(hash, row).1
+    pub(crate) fn stage(&mut self, table: &Table, row: &[u32]) -> bool {
+        if let Some(bits) = &table.bits {
+            if let Some(new) = bits.insert(row) {
+                if new {
+                    self.rows.push(row);
+                }
+                return new;
+            }
+            // Every row the table has fits its bits: this one isn't among them.
+            self.overflowed = true;
+        }
+        let hash = hash_row(row);
+        if table.bits.is_none() && table.hashed.contains(&table.rows, hash, row) {
+            return false;
+        }
+        if self.hashed.contains(&self.rows, hash, row) {
+            return false;
+        }
+        self.rows.push(row);
+        self.hashed
+            .insert_new(&self.rows, hash, self.rows.len() - 1);
+        true
     }
 
     /// Adds each row it has to `table`, which has none of them, in the order staged, and
@@ -633,14 +781,61 @@ impl Staged {
     /// table, kept, wouldn't for the smaller rounds after it.
     pub(crate) fn commit(&mut self, table: &mut Table) -> Range<usize> {
         let start = table.len();
-        table.reserve(self.rows.len());
-        for (row, &hash) in self.rows.each(0..self.rows.len()).zip(&self.hashes) {
-            table.push_new(hash, row);
+        if self.overflowed {
+            table.give_up_bits();
         }
-        self.members = HashTable::with_capacity(self.rows.len());
+        table.reserve(self.rows.len());
+        for row in self.rows.each(0..self.rows.len()) {
+            table.append(row);
+            if table.bits.is_none() {
+                let at = table.rows.len() - 1;
+                table.hashed.insert_new(&table.rows, hash_row(row), at);
+            }
+        }
+        self.hashed = Hashed::new(self.rows.arity(), self.rows.len());
         self.rows.clear();
-        self.hashes.clear();
+        self.overflowed = false;
         start..table.len()
+    }
+}
+
+/// Rows, each once, numbered in the order first added: an aggregate's groups, by their
+/// keys.
+#[derive(Debug)]
+pub(crate) struct Keys {
+    rows: Rows,
+    positions: HashTable<u32>,
+}
+
+impl Keys {
+    pub(crate) fn new(arity: usize) -> Self {
+        Self {
+            rows: Rows::new(arity),
+            positions: HashTable::new(),
+        }
+    }
+
+    pub(crate) fn rows(&self) -> &Rows {
+        &self.rows
+    }
+
+    /// The number of `row`, adding it if it's new: and whether it is.
+    #[inline]
+    pub(crate) fn position(&mut self, row: &[u32]) -> (u32, bool) {
+        let hash = hash_row(row);
+        let rows = &self.rows;
+        if let Some(&at) = self
+            .positions
+            .find(hash, |&at| same(rows.row(at as usize), row))
+        {
+            return (at, false);
+        }
+        let at = u32::try_from(self.rows.len()).expect("fewer than 2^32 keys");
+        self.rows.push(row);
+        let rows = &self.rows;
+        self.positions
+            .insert_unique(hash, at, |&at| hash_row(rows.row(at as usize)));
+        (at, true)
     }
 }
 
@@ -656,28 +851,72 @@ mod tests {
         rows
     }
 
+    fn has(table: &Table, row: &[u32]) -> bool {
+        table.rows().each(0..table.len()).any(|other| other == row)
+    }
+
     #[test]
-    fn a_row_is_kept_once() {
-        let mut table = Table::new(2);
-        assert!(table.insert(&[1, 2]));
-        assert!(!table.insert(&[1, 2]));
-        assert!(table.insert(&[2, 1]));
-        assert_eq!(table.len(), 2);
-        assert!(table.contains(hash_row(&[2, 1]), &[2, 1]));
-        assert!(!table.contains(hash_row(&[1, 1]), &[1, 1]));
+    fn a_row_is_kept_once_as_bits_or_by_its_hash() {
+        for bits in [Some(4), None] {
+            let mut table = Table::new(2, bits);
+            assert!(table.insert(&[1, 2]));
+            assert!(!table.insert(&[1, 2]));
+            assert!(table.insert(&[2, 1]));
+            assert_eq!(table.len(), 2);
+            let mut staged = Staged::new(2);
+            assert!(!staged.stage(&table, &[2, 1]), "the table has it");
+            assert!(staged.stage(&table, &[3, 3]));
+            assert!(!staged.stage(&table, &[3, 3]), "staged once");
+            assert_eq!(staged.commit(&mut table), 2..3);
+            assert!(has(&table, &[3, 3]));
+        }
+    }
+
+    #[test]
+    fn a_row_its_bits_dont_fit_gives_them_up() {
+        let mut table = Table::new(1, Some(8));
+        table.insert(&[7]);
+        let mut staged = Staged::new(1);
+        assert!(
+            staged.stage(&table, &[NUMBERED + 1]),
+            "a dictionary's number"
+        );
+        assert!(!staged.stage(&table, &[NUMBERED + 1]));
+        assert!(staged.stage(&table, &[9]), "past the bound");
+        assert!(staged.stage(&table, &[5]));
+        assert_eq!(staged.commit(&mut table), 1..4);
+        assert!(table.bits.is_none(), "kept by hash from now on");
+        for row in [[7], [NUMBERED + 1], [9], [5]] {
+            assert!(!table.insert(&row), "{row:?} is in");
+        }
+        assert!(table.insert(&[6]));
+    }
+
+    #[test]
+    fn rows_of_many_numbers_are_found_by_their_positions() {
+        let mut table = Table::new(3, None);
+        assert!(table.insert(&[1, 2, 3]));
+        assert!(!table.insert(&[1, 2, 3]));
+        let mut staged = Staged::new(3);
+        assert!(!staged.stage(&table, &[1, 2, 3]));
+        assert!(staged.stage(&table, &[3, 2, 1]));
+        staged.commit(&mut table);
+        assert!(!table.insert(&[3, 2, 1]));
     }
 
     #[test]
     fn a_relation_of_no_columns_holds_one_row_at_most() {
-        let mut table = Table::new(0);
-        assert!(table.insert(&[]));
-        assert!(!table.insert(&[]));
-        assert_eq!(table.rows().each(0..table.len()).count(), 1);
+        for bits in [Some(0), None] {
+            let mut table = Table::new(0, bits);
+            assert!(table.insert(&[]));
+            assert!(!table.insert(&[]));
+            assert_eq!(table.rows().each(0..table.len()).count(), 1);
+        }
     }
 
     #[test]
     fn chains_find_a_keys_rows_in_a_range_newest_first() {
-        let mut table = Table::new(2);
+        let mut table = Table::new(2, None);
         table.insert(&[1, 10]);
         table.insert(&[2, 20]);
         let chains = table.chained(&[0]);
@@ -718,15 +957,11 @@ mod tests {
     }
 
     #[test]
-    fn staged_rows_are_committed_once_each() {
-        let mut table = Table::new(1);
-        table.insert(&[1]);
-        let mut staged = Staged::new(1);
-        assert!(staged.insert(hash_row(&[2]), &[2]));
-        assert!(!staged.insert(hash_row(&[2]), &[2]));
-        assert!(staged.insert(hash_row(&[3]), &[3]));
-        assert_eq!(staged.commit(&mut table), 1..3);
-        assert!(staged.rows().is_empty());
-        assert!(table.contains(hash_row(&[3]), &[3]));
+    fn keys_are_numbered_in_the_order_first_added() {
+        let mut keys = Keys::new(2);
+        assert_eq!(keys.position(&[5, 6]), (0, true));
+        assert_eq!(keys.position(&[1, 2]), (1, true));
+        assert_eq!(keys.position(&[5, 6]), (0, false));
+        assert_eq!(keys.rows().row(1), [1, 2]);
     }
 }

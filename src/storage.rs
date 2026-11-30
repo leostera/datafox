@@ -245,6 +245,8 @@ pub struct NumberedFacts {
     dictionary: Arc<Dictionary>,
     /// Each predicate's rows, one relation for each arity its tuples have.
     relations: BTreeMap<String, Vec<Arc<Stored>>>,
+    /// One past the largest integer that is its own number in any row.
+    bound: u32,
 }
 
 impl NumberedFacts {
@@ -252,6 +254,7 @@ impl NumberedFacts {
     fn of(relations: &BTreeMap<String, StoredRelation>) -> Self {
         let mut dictionary = Dictionary::default();
         let mut numbered = BTreeMap::new();
+        let mut bound = 0;
         for (predicate, relation) in relations {
             let mut by_arity: Vec<Rows> = Vec::new();
             for tuple in &relation.tuples {
@@ -262,11 +265,13 @@ impl NumberedFacts {
                         by_arity.len() - 1
                     }
                 };
-                by_arity[at].push_numbers(
-                    tuple
-                        .iter()
-                        .map(|value| own_number(value).unwrap_or_else(|| dictionary.number(value))),
-                );
+                by_arity[at].push_numbers(tuple.iter().map(|value| match own_number(value) {
+                    Some(number) => {
+                        bound = bound.max(number + 1);
+                        number
+                    }
+                    None => dictionary.number(value),
+                }));
             }
             let stored = by_arity
                 .into_iter()
@@ -277,7 +282,13 @@ impl NumberedFacts {
         Self {
             dictionary: Arc::new(dictionary),
             relations: numbered,
+            bound,
         }
+    }
+
+    /// One past the largest integer that is its own number in any of its rows.
+    pub(crate) fn bound(&self) -> u32 {
+        self.bound
     }
 
     /// The dictionary that numbers the values the store's rows don't number themselves.

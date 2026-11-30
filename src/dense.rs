@@ -18,10 +18,10 @@ use crate::body::{self, Source};
 use crate::compiled::{
     Aggregated, Aggregation, CompiledProgram, CompiledRule, Fold, Made, Projected, Stratum,
 };
-use crate::numbers::Numbering;
+use crate::numbers::{Numbering, own_number};
 use crate::pipeline::{Batch, Context, Pipeline, Relation, Relations};
 use crate::program::{Derived, DerivedNumbers};
-use crate::table::{Grouped, Rows, Staged, Stored, Table, hash_row};
+use crate::table::{BITS, Bits, Grouped, Keys, Rows, Staged, Stored, Table};
 use crate::{Aggregate, Error, FactStore, InMemoryStorage, NumberedFacts, Program, Result, Value};
 
 /// Evaluates the relations `wanted` need (every one, if `None`) of `compiled`, which
@@ -45,11 +45,7 @@ pub(crate) fn evaluate(
             relations: Vec::new(),
             positions: FxHashMap::default(),
         },
-        tables: compiled
-            .arities
-            .iter()
-            .map(|&arity| Table::new(arity))
-            .collect(),
+        tables: tables(compiled, facts),
         staged: compiled
             .arities
             .iter()
@@ -78,6 +74,61 @@ pub(crate) fn evaluate(
     Ok(Derived::of_numbers(DerivedNumbers::new(
         numbering, names, rows,
     )))
+}
+
+/// An empty table for each relation `compiled` defines. A relation is kept as bits while
+/// its rows' numbers are below the largest integer in the store's rows or the program's,
+/// as many relations as the evaluation's bits allow, a recursive stratum's first: those
+/// find the most rows already found.
+fn tables(compiled: &CompiledProgram, facts: &NumberedFacts) -> Vec<Table> {
+    let constants = compiled.strata.iter().flat_map(|stratum| {
+        let facts = stratum.facts.iter().flat_map(|(_, tuple)| tuple.iter());
+        let heads = stratum.rules.iter().flat_map(|rule| match &rule.made {
+            Made::Projected(terms) => terms
+                .iter()
+                .filter_map(|term| match term {
+                    Projected::Const(value) => Some(value),
+                    Projected::Slot(_) => None,
+                })
+                .collect::<Vec<_>>(),
+            Made::Aggregated(aggregation) => aggregation
+                .terms
+                .iter()
+                .filter_map(|term| match term {
+                    Aggregated::Key(Projected::Const(value)) => Some(value),
+                    _ => None,
+                })
+                .collect(),
+        });
+        facts.chain(heads)
+    });
+    let bound = constants
+        .filter_map(own_number)
+        .map(|number| number + 1)
+        .fold(facts.bound(), u32::max);
+    let recursive =
+        |stratum: &&Stratum| stratum.rules.iter().any(|rule| !rule.recursive.is_empty());
+    let by_need = compiled
+        .strata
+        .iter()
+        .filter(recursive)
+        .chain(compiled.strata.iter().filter(|stratum| !recursive(stratum)));
+    let mut bits = vec![None; compiled.arities.len()];
+    let mut left = BITS;
+    for &(_, number) in by_need.flat_map(|stratum| &stratum.relations) {
+        if let Some(size) = Bits::size(compiled.arities[number], bound)
+            && size <= left
+        {
+            bits[number] = Some(bound);
+            left -= size;
+        }
+    }
+    compiled
+        .arities
+        .iter()
+        .zip(bits)
+        .map(|(&arity, bits)| Table::new(arity, bits))
+        .collect()
 }
 
 /// The store's relations an evaluation reads, each found once, by predicate and arity,
@@ -209,13 +260,13 @@ impl Aggregating {
 struct Groups<'a> {
     aggregating: &'a Aggregating,
     /// Each group's key, once, numbered in the order first found.
-    keys: Staged,
+    keys: Keys,
     /// Each group's folds, one per aggregate, in the order of the groups' numbers.
     folds: Vec<Fold>,
     /// The values each count has seen: by group, aggregate, and number.
     counted: FxHashSet<(u32, u32, u32)>,
     /// The distinct solutions, if a sum needs them.
-    solutions: Option<Staged>,
+    solutions: Option<Keys>,
     key: Vec<u32>,
     solution: Vec<u32>,
 }
@@ -224,13 +275,13 @@ impl<'a> Groups<'a> {
     fn new(aggregating: &'a Aggregating) -> Self {
         Self {
             aggregating,
-            keys: Staged::new(aggregating.keys.len()),
+            keys: Keys::new(aggregating.keys.len()),
             folds: Vec::new(),
             counted: FxHashSet::default(),
             solutions: aggregating
                 .distinct
                 .as_ref()
-                .map(|positions| Staged::new(positions.len())),
+                .map(|positions| Keys::new(positions.len())),
             key: Vec::new(),
             solution: Vec::new(),
         }
@@ -243,14 +294,14 @@ impl<'a> Groups<'a> {
             {
                 self.solution.clear();
                 self.solution.extend(positions.iter().map(|&at| row[at]));
-                if !solutions.insert(hash_row(&self.solution), &self.solution) {
+                if !solutions.position(&self.solution).1 {
                     continue;
                 }
             }
             self.key.clear();
             self.key
                 .extend(aggregating.keys.iter().map(|number| number.of(row)));
-            let (group, new) = self.keys.position(hash_row(&self.key), &self.key);
+            let (group, new) = self.keys.position(&self.key);
             if new {
                 self.folds.extend(
                     aggregating
@@ -313,10 +364,7 @@ impl<'a> Groups<'a> {
                     }
                 });
             }
-            let hash = hash_row(&row);
-            if !table.contains(hash, &row) {
-                staged.insert(hash, &row);
-            }
+            staged.stage(table, &row);
         }
     }
 }
@@ -530,10 +578,7 @@ impl Evaluation<'_> {
                     for solution in batch.rows() {
                         row.clear();
                         row.extend(head.iter().map(|number| number.of(solution)));
-                        let hash = hash_row(&row);
-                        if !table.contains(hash, &row) {
-                            staged.insert(hash, &row);
-                        }
+                        staged.stage(table, &row);
                     }
                     Ok(())
                 })
