@@ -8,9 +8,11 @@
 //!
 //! Ordering:
 //! - a builtin or a negated atom runs as soon as its variables are bound;
-//! - else the positive atom with the most columns known goes next (a constant, a bound
-//!   variable, an expression of bound variables), then the one the store estimates
-//!   smallest, then the one written first.
+//! - a body starts from the positive atom the store estimates smallest;
+//! - then the next is an atom that joins what's bound (one with a bound variable, or none
+//!   unbound), with the most columns bound (by a variable or an expression of them), then
+//!   the most constants, then the one estimated smallest, then the one written first.
+//!   Joining comes first, as a small atom that doesn't join multiplies everything after it.
 //!
 //! Two rewrites:
 //! - **Equality as a key.** `(Above + 1) = Line`, where `Line` is first bound by the atom
@@ -128,6 +130,27 @@ impl Clause {
             Self::Negated { args, .. } => args.iter().all(|arg| arg.is_bound(bound)),
             Self::Test { left, right, .. } => left.is_bound(bound) && right.is_bound(bound),
         }
+    }
+
+    /// How much of a positive atom is known once `bound` is, as atoms are ordered by it:
+    /// whether it joins what's bound (or binds nothing new), then how many of its columns
+    /// are bound variables or expressions of them, then how many are constants.
+    fn known(&self, bound: &[bool]) -> (bool, usize, usize) {
+        let Self::Atom { args, .. } = self else {
+            unreachable!("only positive atoms are ordered")
+        };
+        let variable = |arg: &&Term| !matches!(arg, Term::Wildcard | Term::Const(_));
+        let joined = args
+            .iter()
+            .filter(variable)
+            .filter(|arg| arg.is_bound(bound))
+            .count();
+        let constants = args
+            .iter()
+            .filter(|arg| matches!(arg, Term::Const(_)))
+            .count();
+        let connected = joined > 0 || !args.iter().any(|arg| variable(&arg));
+        (connected, joined, constants)
     }
 
     fn name(&self) -> String {
@@ -268,49 +291,53 @@ impl Body {
             return Ok(Arc::clone(plan));
         }
         let plan = Arc::new(self.build(&key, keep, prelude));
+        tracing::debug!(plan = %PlanShown { plan: &plan, names: &self.names }, "planned a body");
         plans.push((key, Arc::clone(&plan)));
         Ok(plan)
     }
 
-    /// The positive atoms, in the order they run.
+    /// The positive atoms, in the order they run: see the module's documentation.
     fn order(&self, delta: Option<usize>, estimate: &mut Estimate<'_>) -> Result<Vec<usize>> {
         let mut bound = vec![false; self.names.len()];
         let mut left: Vec<usize> = (0..self.clauses.len())
             .filter(|&at| !self.clauses[at].is_filter())
             .collect();
         let mut rows: Vec<Option<usize>> = vec![None; self.clauses.len()];
+        let mut rows_of = |at: usize| {
+            let Clause::Atom {
+                predicate,
+                source,
+                args,
+            } = &self.clauses[at]
+            else {
+                unreachable!("only atoms are ordered")
+            };
+            *rows[at].get_or_insert_with(|| {
+                estimate(predicate, source, delta == Some(at), &constants(args))
+            })
+        };
         let mut picks = Vec::with_capacity(left.len());
         while !left.is_empty() {
-            let known = |at: usize| match &self.clauses[at] {
-                Clause::Atom { args, .. } if self.clauses[at].is_ready(&bound) => Some(
-                    args.iter()
-                        .filter(|arg| !matches!(arg, Term::Wildcard) && arg.is_bound(&bound))
-                        .count(),
-                ),
-                _ => None,
-            };
-            let most = left.iter().filter_map(|&at| known(at)).max();
-            let tied: Vec<usize> = (0..left.len())
-                .filter(|&position| most.is_some() && known(left[position]) == most)
+            let ready: Vec<usize> = (0..left.len())
+                .filter(|&position| self.clauses[left[position]].is_ready(&bound))
+                .collect();
+            // A body starts from the atom estimated smallest: nothing is known of any.
+            let starting = picks.is_empty();
+            let known =
+                |position: usize| (!starting).then(|| self.clauses[left[position]].known(&bound));
+            let most = ready.iter().map(|&position| known(position)).max();
+            let tied: Vec<usize> = ready
+                .iter()
+                .copied()
+                .filter(|&position| Some(known(position)) == most)
                 .collect();
             // Only atoms tied on what's known are told apart by the store's estimates.
             let best = match tied.as_slice() {
-                [] => None,
                 [only] => Some(*only),
-                _ => tied.iter().copied().min_by_key(|&position| {
-                    let at = left[position];
-                    let Clause::Atom {
-                        predicate,
-                        source,
-                        args,
-                    } = &self.clauses[at]
-                    else {
-                        unreachable!("only atoms are left to order")
-                    };
-                    *rows[at].get_or_insert_with(|| {
-                        estimate(predicate, source, delta == Some(at), &constants(args))
-                    })
-                }),
+                _ => tied
+                    .iter()
+                    .copied()
+                    .min_by_key(|&position| rows_of(left[position])),
             };
             let Some(position) = best else {
                 return Err(Error::UngroundedBuiltin {
@@ -809,6 +836,57 @@ impl Plan {
             },
             Step::Test { .. } => None,
         })
+    }
+}
+
+/// A plan, as its steps and the variables they bind (`X`), read (`=X`) or look up by
+/// (`X:key`): `?` before a semi-join, `Δ` before an atom that reads the last round's tuples.
+struct PlanShown<'p> {
+    plan: &'p Plan,
+    names: &'p [String],
+}
+
+impl std::fmt::Display for PlanShown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = |slot: &usize| &self.names[*slot];
+        let atom = |f: &mut std::fmt::Formatter<'_>, atom: &Atom| {
+            let args: Vec<String> = atom
+                .args
+                .iter()
+                .map(|arg| match arg {
+                    Arg::Const(value) => value.to_string(),
+                    Arg::Bound(slot) | Arg::Same(slot) => format!("={}", name(slot)),
+                    Arg::Bind(slot) => name(slot).clone(),
+                    Arg::Key(slot, _) => format!("{}:key", name(slot)),
+                    Arg::Any => "_".to_owned(),
+                    Arg::Expr(_) => "(..)".to_owned(),
+                })
+                .collect();
+            let delta = if atom.delta { "Δ" } else { "" };
+            write!(f, "{delta}{}({})", atom.predicate, args.join(", "))
+        };
+        for (at, step) in self.plan.steps.iter().enumerate() {
+            if at > 0 {
+                f.write_str(", ")?;
+            }
+            match step {
+                Step::Scan {
+                    atom: scanned,
+                    exists,
+                } => {
+                    if *exists {
+                        f.write_str("?")?;
+                    }
+                    atom(f, scanned)?;
+                }
+                Step::Not(negated) => {
+                    f.write_str("!")?;
+                    atom(f, negated)?;
+                }
+                Step::Test { name, .. } => write!(f, "{name}(..)")?,
+            }
+        }
+        Ok(())
     }
 }
 
