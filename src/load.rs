@@ -8,7 +8,7 @@
 
 use rayon::prelude::*;
 
-use crate::numbers::{Dictionary, Found, NUMBERED, Unnumbered};
+use crate::numbers::{Dictionary, Found, NUMBERED, Unnumbered, hash_integer, hash_text};
 
 /// What a column of facts holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,10 +133,16 @@ struct Part<'t> {
 
 /// The rows of `text`, whole lines: or where in it a line goes wrong, and how.
 fn read<'t>(columns: &[FactColumn], text: &'t [u8]) -> Result<Part<'t>, (usize, String)> {
+    // About a value for every dozen bytes of symbols: room for those found once each.
+    let symbols = columns
+        .iter()
+        .filter(|&&column| column == FactColumn::Symbol)
+        .count();
+    let found = text.len() / 12 * symbols / columns.len().max(1);
     let mut part = Part {
         numbers: Vec::with_capacity(text.len() / 4),
         rows: 0,
-        found: Found::new(),
+        found: Found::with_capacity(found),
         bound: 0,
     };
     let mut at = 0;
@@ -159,7 +165,8 @@ fn read<'t>(columns: &[FactColumn], text: &'t [u8]) -> Result<Part<'t>, (usize, 
                     }
                     let symbol = std::str::from_utf8(&text[start..end])
                         .map_err(|_| (line, "a symbol isn't UTF-8".to_owned()))?;
-                    part.found.number(Unnumbered::Text(symbol))
+                    part.found
+                        .number(Unnumbered::text(symbol), hash_text(symbol))
                 }
             };
             part.numbers.push(number);
@@ -223,7 +230,10 @@ fn integer<'t>(text: &'t [u8], at: &mut usize, part: &mut Part<'t>) -> Option<u3
     } else {
         i64::try_from(value).ok()?
     };
-    Some(part.found.number(Unnumbered::Integer(integer)))
+    Some(
+        part.found
+            .number(Unnumbered::Integer(integer), hash_integer(integer)),
+    )
 }
 
 #[cfg(test)]

@@ -35,11 +35,38 @@ fn hash(value: &Value) -> u64 {
     }
 }
 
-fn hash_text(text: &str) -> u64 {
+pub(crate) fn hash_text(text: &str) -> u64 {
     FxBuildHasher.hash_one(text)
 }
 
-fn hash_integer(integer: i64) -> u64 {
+/// The most bytes a text kept as two words has: [`Unnumbered::Short`].
+const SHORT: usize = 15;
+
+/// A text of at most [`SHORT`] bytes as two words: its bytes, then zeros, with its length
+/// in the last byte. Two are the same text exactly when their words are.
+#[inline]
+fn pack(text: &str) -> [u64; 2] {
+    debug_assert!(text.len() <= SHORT, "a short text");
+    let mut bytes = [0_u8; 16];
+    bytes[..text.len()].copy_from_slice(text.as_bytes());
+    bytes[15] = u8::try_from(text.len()).expect("a short text");
+    let (low, high) = bytes.split_at(8);
+    [
+        u64::from_le_bytes(low.try_into().expect("eight bytes")),
+        u64::from_le_bytes(high.try_into().expect("eight bytes")),
+    ]
+}
+
+/// The text [`pack`] made `words` of.
+fn unpack(words: [u64; 2]) -> Arc<str> {
+    let mut bytes = [0_u8; 16];
+    bytes[..8].copy_from_slice(&words[0].to_le_bytes());
+    bytes[8..].copy_from_slice(&words[1].to_le_bytes());
+    let len = usize::from(bytes[15]);
+    Arc::from(std::str::from_utf8(&bytes[..len]).expect("packed from a text"))
+}
+
+pub(crate) fn hash_integer(integer: i64) -> u64 {
     FxBuildHasher.hash_one(integer)
 }
 
@@ -57,25 +84,35 @@ fn shard(hash: u64, shards: usize) -> usize {
     high & (shards - 1)
 }
 
-/// A value read from text, not numbered yet: borrowed from the text it was read from.
+/// A value read from text, not numbered yet: borrowed from the text it was read from, or
+/// a short text, kept as two words, so telling two apart reads no text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Unnumbered<'t> {
+    /// A text of more than [`SHORT`] bytes.
     Text(&'t str),
+    /// A text of at most [`SHORT`] bytes, [`pack`]ed.
+    Short([u64; 2]),
     /// An integer that isn't its own number.
     Integer(i64),
 }
 
-impl Unnumbered<'_> {
-    fn hash(self) -> u64 {
-        match self {
-            Self::Text(text) => hash_text(text),
-            Self::Integer(integer) => hash_integer(integer),
+impl<'t> Unnumbered<'t> {
+    /// `text`, short or not: two texts are the same exactly when theirs are.
+    #[inline]
+    pub(crate) fn text(text: &'t str) -> Self {
+        if text.len() <= SHORT {
+            Self::Short(pack(text))
+        } else {
+            Self::Text(text)
         }
     }
 
     fn is(self, value: &Value) -> bool {
         match (self, value) {
             (Self::Text(text), Value::String(other)) => text == &**other,
+            (Self::Short(words), Value::String(other)) => {
+                other.len() <= SHORT && pack(other) == words
+            }
             (Self::Integer(integer), Value::Integer(other)) => integer == *other,
             _ => false,
         }
@@ -84,6 +121,7 @@ impl Unnumbered<'_> {
     fn value(self) -> Value {
         match self {
             Self::Text(text) => Value::String(Arc::from(text)),
+            Self::Short(words) => Value::String(unpack(words)),
             Self::Integer(integer) => Value::Integer(integer),
         }
     }
@@ -100,18 +138,19 @@ pub(crate) struct Found<'t> {
 }
 
 impl<'t> Found<'t> {
-    pub(crate) fn new() -> Self {
+    /// Room for `values` values: finding more grows it.
+    pub(crate) fn with_capacity(values: usize) -> Self {
         Self {
-            values: Vec::new(),
-            hashes: Vec::new(),
-            positions: HashTable::new(),
+            values: Vec::with_capacity(values),
+            hashes: Vec::with_capacity(values),
+            positions: HashTable::with_capacity(values),
         }
     }
 
-    /// The number this part gives `value`: [`NUMBERED`] and up, in the order found.
+    /// The number this part gives `value`, whose hash, of its text ([`hash_text`]) or
+    /// integer ([`hash_integer`]), is `hash`: [`NUMBERED`] and up, in the order found.
     #[inline]
-    pub(crate) fn number(&mut self, value: Unnumbered<'t>) -> u32 {
-        let hash = value.hash();
+    pub(crate) fn number(&mut self, value: Unnumbered<'t>, hash: u64) -> u32 {
         let values = &self.values;
         let at = match self
             .positions
@@ -246,8 +285,10 @@ impl Dictionary {
             .par_iter()
             .enumerate()
             .map(|(at, table)| {
-                let mut new: Vec<(Unnumbered<'_>, u64)> = Vec::new();
-                let mut new_positions: HashTable<u32> = HashTable::new();
+                // Sized for every value of the part at once: at most that many are new.
+                let most: usize = by_shard.iter().map(|by_shard| by_shard[at].len()).sum();
+                let mut new: Vec<(Unnumbered<'_>, u64)> = Vec::with_capacity(most);
+                let mut new_positions: HashTable<u32> = HashTable::with_capacity(most);
                 let numbers = found
                     .iter()
                     .zip(&by_shard)
@@ -461,9 +502,10 @@ mod tests {
         let found: Vec<Found<'_>> = parts
             .iter()
             .map(|values| {
-                let mut found = Found::new();
+                let mut found = Found::with_capacity(0);
                 for &value in values {
-                    found.number(value);
+                    // A text read hashes as the value it is.
+                    found.number(value, hash(&value.value()));
                 }
                 found
             })
@@ -490,7 +532,7 @@ mod tests {
                     .iter()
                     .skip(part * 3000)
                     .take(8000)
-                    .map(|text| Unnumbered::Text(text))
+                    .map(|text| Unnumbered::text(text))
                     .chain([Unnumbered::Integer(-1), Unnumbered::Integer(1 << 40)])
                     .collect()
             })
@@ -505,7 +547,7 @@ mod tests {
             }
         }
         assert_eq!(
-            of[&Unnumbered::Text("symbol-7")],
+            of[&Unnumbered::text("symbol-7")],
             before,
             "the number it had"
         );
@@ -518,7 +560,7 @@ mod tests {
         assert_eq!(dictionary.end() - NUMBERED, 20_000 + 2);
         assert_eq!(
             dictionary.number(&Value::string("symbol-19999")),
-            of[&Unnumbered::Text("symbol-19999")],
+            of[&Unnumbered::text("symbol-19999")],
             "found as any value is"
         );
     }
@@ -529,8 +571,8 @@ mod tests {
         let numbers = number_parts(
             &mut dictionary,
             &[
-                vec![Unnumbered::Text("a"), Unnumbered::Text("b")],
-                vec![Unnumbered::Text("b"), Unnumbered::Integer(-3)],
+                vec![Unnumbered::text("a"), Unnumbered::text("b")],
+                vec![Unnumbered::text("b"), Unnumbered::Integer(-3)],
             ],
         );
         assert_eq!(numbers[0][1], numbers[1][0], "`b` once");
