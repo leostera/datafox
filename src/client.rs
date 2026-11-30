@@ -3,7 +3,8 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde::{Deserialize, Serialize};
 
-use crate::compiled::{Compiled, CompiledProgram};
+use crate::body::Body;
+use crate::compiled::{Compiled, CompiledProgram, compile_query};
 use crate::evaluator::{Answer, Evaluator, eval_plan_streaming, stream_plan};
 use crate::{
     Error, Evaluation, EvaluationStrategy, FactStore, InMemoryStorage,
@@ -59,8 +60,16 @@ impl DatafoxEnvironment {
     /// `program`, compiled: once, with a planning cache.
     pub(crate) fn compiled(&self, program: &Program) -> Result<Arc<CompiledProgram>> {
         match &self.compiled {
-            Some(compiled) => compiled.get(self, program),
+            Some(compiled) => compiled.program(self, program),
             None => Ok(Arc::new(CompiledProgram::new(self, program)?)),
+        }
+    }
+
+    /// `query`'s body, compiled: once, with a planning cache.
+    pub(crate) fn compiled_query(&self, query: &Query) -> Result<Arc<Body>> {
+        match &self.compiled {
+            Some(compiled) => compiled.query(self, query),
+            None => Ok(Arc::new(compile_query(self, query)?)),
         }
     }
 
@@ -282,11 +291,15 @@ impl<'store, S: ?Sized> DatafoxClient<'store, S> {
     where
         S: FactStore,
     {
+        if self.strategy == EvaluationStrategy::Serial {
+            let body = self.environment.compiled_query(query)?;
+            return self.evaluator()?.eval_body(&body);
+        }
         let prepared = self.prepare(query)?;
         self.eval_prepared(&prepared)
     }
 
-    pub fn eval_prepared(&self, prepared: &PreparedQuery) -> Result<Evaluation>
+    fn evaluator(&self) -> Result<Evaluator<'store, S>>
     where
         S: FactStore,
     {
@@ -295,8 +308,14 @@ impl<'store, S: ?Sized> DatafoxClient<'store, S> {
             self.environment.prelude.clone(),
             self.strategy,
             self.threads,
-        )?
-        .eval_plan(prepared)
+        )
+    }
+
+    pub fn eval_prepared(&self, prepared: &PreparedQuery) -> Result<Evaluation>
+    where
+        S: FactStore,
+    {
+        self.evaluator()?.eval_plan(prepared)
     }
 
     pub fn eval_plan(&self, plan: &Plan) -> Result<Evaluation>

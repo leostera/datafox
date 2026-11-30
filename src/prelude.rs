@@ -1,8 +1,9 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
+use rustc_hash::FxHashMap;
 
 use crate::{FactTuple, InMemoryStorage, Value};
 
@@ -45,9 +46,23 @@ impl OperatorOutcome {
 pub struct BinaryRelation {
     name: String,
     relation: Arc<BinaryRelationFn>,
-    /// Whether it holds exactly when its arguments are the same value: the default `=`
-    /// and `eq`, which a body may look an atom up by instead of testing after it.
-    equality: bool,
+    /// What the relation is known to be, if it's one of the default prelude's that a
+    /// body is compiled to run without calling it.
+    known: Known,
+}
+
+/// A default relation a compiled body runs itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Known {
+    Opaque,
+    /// Holds exactly when its arguments are the same value: `=` and `eq`. A body may look
+    /// an atom up by it instead of testing after it.
+    Equality,
+    /// `matchesRegex` (`negated: false`) or `notMatchesRegex`: whether a string matches a
+    /// pattern. A body compiles a constant pattern once.
+    Regex {
+        negated: bool,
+    },
 }
 
 impl BinaryRelation {
@@ -58,20 +73,20 @@ impl BinaryRelation {
         Self {
             name: name.into(),
             relation: Arc::new(relation),
-            equality: false,
+            known: Known::Opaque,
         }
     }
 
-    /// Equality: holds exactly when its arguments are the same value.
-    fn equality(name: &str) -> Self {
-        Self {
-            equality: true,
-            ..Self::from_bool(name, |left, right| left == right)
-        }
+    fn known(self, known: Known) -> Self {
+        Self { known, ..self }
+    }
+
+    pub(crate) fn kind(&self) -> Known {
+        self.known
     }
 
     pub(crate) fn is_equality(&self) -> bool {
-        self.equality
+        self.known == Known::Equality
     }
 
     pub fn from_bool(
@@ -240,8 +255,8 @@ impl Default for Prelude {
 
 fn default_relations() -> Vec<BinaryRelation> {
     vec![
-        BinaryRelation::equality("="),
-        BinaryRelation::equality("eq"),
+        BinaryRelation::from_bool("=", |left, right| left == right).known(Known::Equality),
+        BinaryRelation::from_bool("eq", |left, right| left == right).known(Known::Equality),
         BinaryRelation::from_bool("!=", |left, right| left != right),
         BinaryRelation::from_bool("<", |left, right| {
             values_are_ordered_compatibly(left, right) && left < right
@@ -294,11 +309,13 @@ fn default_relations() -> Vec<BinaryRelation> {
         BinaryRelation::from_bool("matchesRegex", |left, right| {
             string_args(left, right)
                 .is_some_and(|(haystack, pattern)| regex_is_match(haystack, pattern))
-        }),
+        })
+        .known(Known::Regex { negated: false }),
         BinaryRelation::from_bool("notMatchesRegex", |left, right| {
             string_args(left, right)
                 .is_some_and(|(haystack, pattern)| !regex_is_match(haystack, pattern))
-        }),
+        })
+        .known(Known::Regex { negated: true }),
     ]
 }
 
@@ -365,17 +382,29 @@ fn string_args<'a>(left: &'a Value, right: &'a Value) -> Option<(&'a str, &'a st
 }
 
 thread_local! {
-    static REGEX_CACHE: RefCell<HashMap<String, Option<Regex>>> = RefCell::new(HashMap::new());
+    static REGEX_CACHE: RefCell<FxHashMap<String, Option<Regex>>> = RefCell::default();
 }
 
-fn regex_is_match(haystack: &str, pattern: &str) -> bool {
+/// What `read` says of `pattern`, compiled once per thread: `None` if it isn't a regex,
+/// which no string matches.
+fn with_regex<T>(pattern: &str, read: impl FnOnce(Option<&Regex>) -> T) -> T {
     REGEX_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if !cache.contains_key(pattern) {
             cache.insert(pattern.to_owned(), Regex::new(pattern).ok());
         }
-        cache[pattern]
-            .as_ref()
-            .is_some_and(|regex| regex.is_match(haystack))
+        read(cache[pattern].as_ref())
+    })
+}
+
+/// `pattern`, compiled; `None` if it isn't a regex. A copy keeps its own search caches:
+/// one is made per compiled body, not per match.
+pub(crate) fn regex(pattern: &str) -> Option<Regex> {
+    with_regex(pattern, |regex| regex.cloned())
+}
+
+fn regex_is_match(haystack: &str, pattern: &str) -> bool {
+    with_regex(pattern, |regex| {
+        regex.is_some_and(|regex| regex.is_match(haystack))
     })
 }

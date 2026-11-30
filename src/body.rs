@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use rustc_hash::FxBuildHasher;
 
 use crate::plan::{ExecutablePlan, PlannedClause, PlannedTerm};
+use crate::prelude::Known;
 use crate::relation::{Columns, KEYED_COLUMNS, Relations};
 use crate::{
     BinaryOperator, BinaryRelation, Error, FactStore, InMemoryStorage, OperatorOutcome, Prelude,
@@ -280,39 +281,38 @@ impl Body {
         let mut rows: Vec<Option<usize>> = vec![None; self.clauses.len()];
         let mut picks = Vec::with_capacity(left.len());
         while !left.is_empty() {
-            let mut best: Option<(usize, usize, usize)> = None;
-            for (position, &at) in left.iter().enumerate() {
-                let clause = &self.clauses[at];
-                if !clause.is_ready(&bound) {
-                    continue;
-                }
-                let Clause::Atom {
-                    predicate,
-                    source,
-                    args,
-                } = clause
-                else {
-                    unreachable!("only atoms are left to order")
-                };
-                let known = args
-                    .iter()
-                    .filter(|arg| !matches!(arg, Term::Wildcard) && arg.is_bound(&bound))
-                    .count();
-                if best.is_some_and(|(_, most, _)| known < most) {
-                    continue;
-                }
-                let rows = *rows[at].get_or_insert_with(|| {
-                    estimate(predicate, source, delta == Some(at), &constants(args))
-                });
-                let better = match best {
-                    None => true,
-                    Some((_, most, fewest)) => known > most || rows < fewest,
-                };
-                if better {
-                    best = Some((position, known, rows));
-                }
-            }
-            let Some((position, _, _)) = best else {
+            let known = |at: usize| match &self.clauses[at] {
+                Clause::Atom { args, .. } if self.clauses[at].is_ready(&bound) => Some(
+                    args.iter()
+                        .filter(|arg| !matches!(arg, Term::Wildcard) && arg.is_bound(&bound))
+                        .count(),
+                ),
+                _ => None,
+            };
+            let most = left.iter().filter_map(|&at| known(at)).max();
+            let tied: Vec<usize> = (0..left.len())
+                .filter(|&position| most.is_some() && known(left[position]) == most)
+                .collect();
+            // Only atoms tied on what's known are told apart by the store's estimates.
+            let best = match tied.as_slice() {
+                [] => None,
+                [only] => Some(*only),
+                _ => tied.iter().copied().min_by_key(|&position| {
+                    let at = left[position];
+                    let Clause::Atom {
+                        predicate,
+                        source,
+                        args,
+                    } = &self.clauses[at]
+                    else {
+                        unreachable!("only atoms are left to order")
+                    };
+                    *rows[at].get_or_insert_with(|| {
+                        estimate(predicate, source, delta == Some(at), &constants(args))
+                    })
+                }),
+            };
+            let Some(position) = best else {
                 return Err(Error::UngroundedBuiltin {
                     name: self.clauses[left[0]].name(),
                 });
@@ -424,7 +424,7 @@ impl Body {
                 right,
             } => Step::Test {
                 name: name.clone(),
-                relation: relation.clone(),
+                test: Test::new(relation, right),
                 left: left.expr(),
                 right: right.expr(),
             },
@@ -748,10 +748,48 @@ enum Step {
     Not(Atom),
     Test {
         name: String,
-        relation: BinaryRelation,
+        test: Test,
         left: Expr,
         right: Expr,
     },
+}
+
+/// What a builtin step tests.
+enum Test {
+    /// Calls the relation.
+    Relation(BinaryRelation),
+    /// Whether a string matches a constant pattern (`negated: false`), or doesn't:
+    /// compiled once. `None` if the pattern isn't a regex, which no string matches.
+    Regex {
+        regex: Option<regex::Regex>,
+        negated: bool,
+    },
+}
+
+impl Test {
+    /// The test of `relation` on `left` and `right`, compiled if it's a known one.
+    fn new(relation: &BinaryRelation, right: &Term) -> Self {
+        match (relation.kind(), right) {
+            (Known::Regex { negated }, Term::Const(Value::String(pattern))) => Self::Regex {
+                regex: crate::prelude::regex(pattern),
+                negated,
+            },
+            _ => Self::Relation(relation.clone()),
+        }
+    }
+
+    fn holds(&self, left: &Value, right: &Value) -> bool {
+        match self {
+            Self::Relation(relation) => relation.evaluate(left, right).is_match(),
+            Self::Regex { regex, negated } => match left {
+                Value::String(haystack) => {
+                    let matches = regex.as_ref().is_some_and(|regex| regex.is_match(haystack));
+                    matches != *negated
+                }
+                Value::Integer(_) => false,
+            },
+        }
+    }
 }
 
 /// A body's steps, in one order.
@@ -857,7 +895,7 @@ where
             }
             Step::Test {
                 name,
-                relation,
+                test,
                 left,
                 right,
             } => {
@@ -866,9 +904,7 @@ where
                     (Evaluated::Ungrounded, _) | (_, Evaluated::Ungrounded) => {
                         return Err(Error::UngroundedBuiltin { name: name.clone() });
                     }
-                    (Evaluated::Value(left), Evaluated::Value(right)) => {
-                        relation.evaluate(&left, &right).is_match()
-                    }
+                    (Evaluated::Value(left), Evaluated::Value(right)) => test.holds(&left, &right),
                 };
                 if holds {
                     self.step(at + 1, frame, patterns)?;

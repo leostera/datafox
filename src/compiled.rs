@@ -7,7 +7,7 @@
 //! atom at a time. A rule's head is projected from a solution's slots, and a tuple is
 //! copied only when it's new.
 
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hash};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +18,8 @@ use crate::body::{Body, Keep, Reader, Source, run};
 use crate::program::{Derived, Heads, body_query};
 use crate::relation::hash_values;
 use crate::{
-    DatafoxEnvironment, FactStore, FactTuple, HeadTerm, Prelude, Program, Result, Term, Value,
+    DatafoxEnvironment, FactStore, FactTuple, HeadTerm, Prelude, Program, Query, Result, Term,
+    Value,
 };
 
 /// A program, compiled.
@@ -355,13 +356,46 @@ impl Staged {
     }
 }
 
-/// Compiled programs, by the hash of the program: each with its program.
-type ByHash = FxHashMap<u64, Vec<(Program, Arc<CompiledProgram>)>>;
+/// What was compiled of a program or a query, by its hash: each with what it was compiled
+/// from, and the prelude it was compiled with.
+type ByHash<K, V> = FxHashMap<u64, Vec<(K, Prelude, Arc<V>)>>;
 
-/// Programs an environment compiled, by the program and its prelude.
+/// The programs and queries an environment compiled.
 #[derive(Default)]
 pub(crate) struct Compiled {
-    programs: Mutex<ByHash>,
+    programs: Mutex<ByHash<Program, CompiledProgram>>,
+    queries: Mutex<ByHash<Query, Body>>,
+}
+
+/// What `compiled` has of `key` with `prelude`, compiling it with `compile` if nothing.
+fn cached<K: Hash + Eq + Clone, V>(
+    compiled: &Mutex<ByHash<K, V>>,
+    key: &K,
+    prelude: &Prelude,
+    compile: impl FnOnce() -> Result<V>,
+) -> Result<Arc<V>> {
+    let lock = || {
+        compiled
+            .lock()
+            .expect("what's compiled is never locked across a panic")
+    };
+    let hash = FxBuildHasher.hash_one(key);
+    let found = lock().get(&hash).and_then(|same_hash| {
+        same_hash
+            .iter()
+            .find(|(known, with, _)| with.same(prelude) && known == key)
+            .map(|(_, _, value)| Arc::clone(value))
+    });
+    if let Some(value) = found {
+        return Ok(value);
+    }
+    // Compiled without the lock: another thread may compile it too, and both are the same.
+    let value = Arc::new(compile()?);
+    lock()
+        .entry(hash)
+        .or_default()
+        .push((key.clone(), prelude.clone(), Arc::clone(&value)));
+    Ok(value)
 }
 
 impl Compiled {
@@ -369,35 +403,38 @@ impl Compiled {
     ///
     /// # Errors
     /// As [`CompiledProgram::new`].
-    pub(crate) fn get(
+    pub(crate) fn program(
         &self,
         environment: &DatafoxEnvironment,
         program: &Program,
     ) -> Result<Arc<CompiledProgram>> {
-        let hash = FxBuildHasher.hash_one(program);
-        let prelude = environment.prelude();
-        let found = |programs: &ByHash| {
-            programs.get(&hash).and_then(|same_hash| {
-                same_hash
-                    .iter()
-                    .find(|(known, compiled)| compiled.prelude.same(prelude) && known == program)
-                    .map(|(_, compiled)| Arc::clone(compiled))
-            })
-        };
-        if let Some(compiled) = found(&self.lock()) {
-            return Ok(compiled);
-        }
-        let compiled = Arc::new(CompiledProgram::new(environment, program)?);
-        self.lock()
-            .entry(hash)
-            .or_default()
-            .push((program.clone(), Arc::clone(&compiled)));
-        Ok(compiled)
+        cached(&self.programs, program, environment.prelude(), || {
+            CompiledProgram::new(environment, program)
+        })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ByHash> {
-        self.programs
-            .lock()
-            .expect("compiled programs are never locked across a panic")
+    /// `query`'s body, compiled in `environment`, compiling it if it wasn't yet.
+    ///
+    /// # Errors
+    /// If it can't be planned.
+    pub(crate) fn query(
+        &self,
+        environment: &DatafoxEnvironment,
+        query: &Query,
+    ) -> Result<Arc<Body>> {
+        cached(&self.queries, query, environment.prelude(), || {
+            compile_query(environment, query)
+        })
     }
+}
+
+/// `query`'s body, every atom reading the store.
+///
+/// # Errors
+/// If it can't be planned.
+pub(crate) fn compile_query(environment: &DatafoxEnvironment, query: &Query) -> Result<Body> {
+    let prepared = environment.prepare(query)?;
+    Ok(Body::lower(&prepared.bind(environment.prelude())?, &|_| {
+        Source::Store
+    }))
 }

@@ -224,7 +224,7 @@ impl<'store, S: FactStore + ?Sized> Evaluator<'store, S> {
     pub(crate) fn eval_plan(&self, plan: &Plan) -> Result<Evaluation> {
         let executable = plan.bind(&self.prelude)?;
         let EvaluationStrategy::Parallel { seed_threshold } = self.strategy else {
-            return self.eval_compiled(&executable);
+            return self.eval_body(&Body::lower(&executable, &|_| Source::Store));
         };
         let Some(pool) = &self.pool else {
             return Err(Error::EvaluatorBuild {
@@ -241,10 +241,8 @@ impl<'store, S: FactStore + ?Sized> Evaluator<'store, S> {
         Ok(Evaluation::new(substitutions))
     }
 
-    /// Evaluates `executable` compiled to steps, on this thread: every solution, each with
-    /// every variable it binds.
-    fn eval_compiled(&self, executable: &ExecutablePlan<'_>) -> Result<Evaluation> {
-        let body = Body::lower(executable, &|_| Source::Store);
+    /// Evaluates `body`, on this thread: every solution, each with every variable it binds.
+    pub(crate) fn eval_body(&self, body: &Body) -> Result<Evaluation> {
         let (storage, prelude) = (self.storage, &self.prelude);
         let mut estimate = |predicate: &str, _: &Source, _: bool, pattern: &[Option<Value>]| {
             storage.estimate(predicate, pattern).rows
