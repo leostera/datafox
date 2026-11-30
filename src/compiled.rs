@@ -438,3 +438,182 @@ pub(crate) fn compile_query(environment: &DatafoxEnvironment, query: &Query) -> 
         Source::Store
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::{
+        BinaryRelation, DatafoxClient, DatafoxConfig, DatafoxEnvironment, FactEstimate, FactStore,
+        FactTuple, InMemoryStorage, Layered, Prelude, Result, Value, evaluate, evaluate_in,
+        parse_program,
+    };
+
+    /// A store that counts the tuples read from it.
+    struct Counting {
+        facts: InMemoryStorage,
+        read: AtomicUsize,
+    }
+
+    impl Counting {
+        fn new(facts: impl IntoIterator<Item = (&'static str, Vec<FactTuple>)>) -> Self {
+            let facts = facts
+                .into_iter()
+                .map(|(predicate, tuples)| (predicate.to_owned(), tuples));
+            Self {
+                facts: InMemoryStorage::from_facts(facts),
+                read: AtomicUsize::new(0),
+            }
+        }
+
+        fn read(&self) -> usize {
+            self.read.load(Ordering::Relaxed)
+        }
+    }
+
+    impl FactStore for Counting {
+        type Scan<'store, 'pattern>
+            = Box<dyn Iterator<Item = &'store FactTuple> + 'store>
+        where
+            Self: 'store;
+
+        fn scan<'store, 'pattern>(
+            &'store self,
+            predicate: &str,
+            pattern: &'pattern [Option<Value>],
+        ) -> Self::Scan<'store, 'pattern> {
+            let found = self.facts.facts_matching(predicate, pattern);
+            Box::new(found.into_iter().inspect(|_| {
+                self.read.fetch_add(1, Ordering::Relaxed);
+            }))
+        }
+
+        fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate {
+            self.facts.estimate(predicate, pattern)
+        }
+    }
+
+    fn ints(values: &[i64]) -> FactTuple {
+        values.iter().copied().map(Value::integer).collect()
+    }
+
+    fn sorted(derived: &crate::Derived, predicate: &str) -> Vec<FactTuple> {
+        let mut tuples = derived.tuples(predicate).to_vec();
+        tuples.sort();
+        tuples
+    }
+
+    #[test]
+    fn an_atom_whose_bindings_nothing_reads_stops_at_its_first_match() -> Result<()> {
+        // Each `a` has ten `b`s: `has(X)` needs one.
+        let b = (1..=3)
+            .flat_map(|x| (0..10).map(move |y| ints(&[x, y])))
+            .collect();
+        let store = Counting::new([("a", vec![ints(&[1]), ints(&[2]), ints(&[3])]), ("b", b)]);
+        let program = parse_program("has(X) :- a(X), b(X, Y).")?;
+        let derived = evaluate(&program, &store, None)?;
+        assert_eq!(
+            sorted(&derived, "has"),
+            [ints(&[1]), ints(&[2]), ints(&[3])]
+        );
+        // Three `a`s, and one `b` for each: a scan that kept going would read thirty.
+        assert_eq!(store.read(), 3 + 3);
+        let all = DatafoxClient::new(DatafoxConfig::new(&store))?
+            .eval(&crate::parse_query("a(X), b(X, Y)")?)?
+            .count();
+        assert_eq!(all, 30, "a query keeps every binding: no semi-join");
+        Ok(())
+    }
+
+    #[test]
+    fn an_equality_with_a_fresh_variable_is_a_key_to_look_up_by() -> Result<()> {
+        let lines = (1..=100).map(|line| ints(&[line])).collect();
+        let store = Counting::new([("line", lines)]);
+        let program = parse_program("next(A, B) :- line(A), line(B), (A + 1) = B.")?;
+        let derived = evaluate(&program, &store, None)?;
+        assert_eq!(derived.len("next"), 99);
+        // One scan of `line`, then one lookup per line, each matching at most one: not a
+        // hundred lines per line.
+        assert!(store.read() <= 200, "read {} tuples", store.read());
+        Ok(())
+    }
+
+    #[test]
+    fn an_equality_the_prelude_redefines_is_tested_not_looked_up_by() -> Result<()> {
+        let store = Counting::new([("n", vec![ints(&[1]), ints(&[2])])]);
+        let prelude = Prelude::new()
+            .with_relation(BinaryRelation::from_bool("=", |left, right| left != right));
+        let environment = DatafoxEnvironment::builder().with_prelude(prelude).build();
+        let program = parse_program("other(A, B) :- n(A), n(B), A = B.")?;
+        let derived = evaluate_in(&environment, &program, &store, None)?;
+        assert_eq!(sorted(&derived, "other"), [ints(&[1, 2]), ints(&[2, 1])]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_compiled_regex_reads_strings_and_an_invalid_one_matches_nothing() -> Result<()> {
+        let text = |text: &str| vec![Value::string(text)];
+        let store = InMemoryStorage::from_facts([(
+            "text".to_owned(),
+            vec![text("todo: x"), text("done"), vec![Value::integer(7)]],
+        )]);
+        let program = parse_program(
+            "todo(T) :- text(T), matchesRegex(T, \"^todo\").\n\
+             rest(T) :- text(T), notMatchesRegex(T, \"^todo\").\n\
+             broken(T) :- text(T), matchesRegex(T, \"[\").\n\
+             not_broken(T) :- text(T), notMatchesRegex(T, \"[\").",
+        )?;
+        let derived = evaluate(&program, &store, None)?;
+        assert_eq!(sorted(&derived, "todo"), [text("todo: x")]);
+        assert_eq!(
+            sorted(&derived, "rest"),
+            [text("done")],
+            "an integer isn't a string"
+        );
+        assert!(derived.tuples("broken").is_empty());
+        assert_eq!(
+            sorted(&derived, "not_broken"),
+            [text("done"), text("todo: x")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mutually_recursive_relations_reach_a_fixpoint() -> Result<()> {
+        let edges = vec![ints(&[1, 2]), ints(&[2, 3]), ints(&[3, 4]), ints(&[4, 5])];
+        let store = InMemoryStorage::from_facts([("edge".to_owned(), edges)]);
+        let program = parse_program(
+            "odd(X, Y) :- edge(X, Y).\n\
+             odd(X, Z) :- even(X, Y), edge(Y, Z).\n\
+             even(X, Z) :- odd(X, Y), edge(Y, Z).",
+        )?;
+        let derived = evaluate(&program, &store, None)?;
+        let odd = [[1, 2], [1, 4], [2, 3], [2, 5], [3, 4], [4, 5]].map(|t| ints(&t));
+        assert_eq!(sorted(&derived, "odd"), odd);
+        let even = [[1, 3], [1, 5], [2, 4], [3, 5]].map(|t| ints(&t));
+        assert_eq!(sorted(&derived, "even"), even);
+        Ok(())
+    }
+
+    #[test]
+    fn a_program_compiled_once_is_evaluated_over_each_store() -> Result<()> {
+        let environment = DatafoxEnvironment::builder()
+            .with_planning_cache(crate::PlanningCache::unbounded())
+            .build();
+        let program = parse_program("big(X) :- n(X), X > 1.")?;
+        for top in [3, 5] {
+            let store = InMemoryStorage::from_facts([(
+                "n".to_owned(),
+                (1..=top).map(|n| ints(&[n])).collect(),
+            )]);
+            let derived = evaluate_in(&environment, &program, &store, None)?;
+            assert_eq!(derived.len("big"), usize::try_from(top - 1).unwrap());
+            let layered = Layered::new(&store, &derived);
+            let found = DatafoxClient::new(DatafoxConfig::new(&layered))?
+                .eval(&crate::parse_query("big(X), !n(X)")?)?
+                .count();
+            assert_eq!(found, 0);
+        }
+        Ok(())
+    }
+}
