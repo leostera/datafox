@@ -1,0 +1,15 @@
+// Reachability, then the nodes it doesn't reach: stratified negation.
+.decl node(x: number)
+.input node
+.decl edge(x: number, y: number)
+.input edge
+.decl source(x: number)
+.input source
+.decl reach(x: number)
+.output reach
+.decl unreachable(x: number)
+.output unreachable
+
+reach(x) :- source(x).
+reach(y) :- reach(x), edge(x, y).
+unreachable(x) :- node(x), !reach(x).

@@ -1,0 +1,8 @@
+// Same generation: nodes as far from a common ancestor as each other.
+.decl parent(p: number, c: number)
+.input parent
+.decl sg(x: number, y: number)
+.output sg
+
+sg(x, y) :- parent(p, x), parent(p, y), x != y.
+sg(x, y) :- parent(a, x), sg(a, b), parent(b, y).

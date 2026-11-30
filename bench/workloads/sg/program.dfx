@@ -1,0 +1,3 @@
+% Same generation: nodes as far from a common ancestor as each other.
+sg(X, Y) :- parent(P, X), parent(P, Y), X != Y.
+sg(X, Y) :- parent(A, X), sg(A, B), parent(B, Y).

@@ -1,0 +1,10 @@
+// Each node's out-degree, and the largest: aggregates.
+.decl edge(x: number, y: number)
+.input edge
+.decl outdeg(x: number, n: number)
+.output outdeg
+.decl maxout(n: number)
+.output maxout
+
+outdeg(x, n) :- edge(x, _), n = count : { edge(x, _) }.
+maxout(m) :- outdeg(_, _), m = max n : { outdeg(_, n) }.

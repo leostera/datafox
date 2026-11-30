@@ -1,0 +1,3 @@
+% Each node's out-degree, and the largest: aggregates.
+outdeg(X, count(Y)) :- edge(X, Y).
+maxout(max(N)) :- outdeg(X, N).

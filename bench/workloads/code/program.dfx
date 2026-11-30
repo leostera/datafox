@@ -1,0 +1,6 @@
+% Joins over symbols, shaped like a code analysis: unused definitions, test names, and
+% uses across files.
+used(S) :- uses(_, S).
+unused(S, F) :- defined(S, F), !used(S).
+testName(S) :- name(S, T), startsWith(T, "test_").
+crossFile(S, F, G) :- uses(G, S), defined(S, F), F != G.

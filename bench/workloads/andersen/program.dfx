@@ -1,0 +1,5 @@
+% Andersen's points-to analysis: p = &a, p = q, p = *q and *p = q.
+pointsTo(P, A) :- addressOf(P, A).
+pointsTo(P, A) :- assign(P, Q), pointsTo(Q, A).
+pointsTo(P, A) :- load(P, Q), pointsTo(Q, R), pointsTo(R, A).
+pointsTo(R, A) :- store(P, Q), pointsTo(P, R), pointsTo(Q, A).

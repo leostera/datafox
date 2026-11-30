@@ -1,0 +1,20 @@
+// Joins over symbols, shaped like a code analysis: unused definitions, test names, and
+// uses across files.
+.decl defined(s: symbol, f: symbol)
+.input defined
+.decl uses(f: symbol, s: symbol)
+.input uses
+.decl name(s: symbol, t: symbol)
+.input name
+.decl used(s: symbol)
+.decl unused(s: symbol, f: symbol)
+.output unused
+.decl testName(s: symbol)
+.output testName
+.decl crossFile(s: symbol, f: symbol, g: symbol)
+.output crossFile
+
+used(s) :- uses(_, s).
+unused(s, f) :- defined(s, f), !used(s).
+testName(s) :- name(s, t), match("test_.*", t).
+crossFile(s, f, g) :- uses(g, s), defined(s, f), f != g.

@@ -1,0 +1,3 @@
+% The nodes reachable from a source.
+reach(X) :- source(X).
+reach(Y) :- reach(X), edge(X, Y).

@@ -1,0 +1,108 @@
+# datafox benchmarks and oracles
+
+How fast is datafox at evaluating Datalog, against the other engines people use, and does
+it give the same answers? This crate answers both:
+
+- `bench` runs every engine on every workload, as a process, checks each engine's answers
+  against Soufflé's, and saves every measurement to `results/`.
+- `oracle` generates random programs and facts, and checks datafox's answers against
+  Soufflé's on each.
+
+It's its own Cargo workspace, so the engines it compares against stay out of datafox's
+build.
+
+## Engines
+
+| Engine | What runs | Version |
+|---|---|---|
+| `datafox` | `run-datafox`: facts into an `InMemoryStorage`, then `evaluate_in` | this repository |
+| `souffle` | Soufflé's interpreter, `souffle -j1 program.dl` | Homebrew `souffle` |
+| `souffle-compiled` | Soufflé's C++ (`souffle -g`), compiled with `c++ -O3`, run with `-j1` | Homebrew `souffle` |
+| `ascent` | `run-ascent`: the programs compiled in with `ascent!` | `Cargo.lock` |
+| `crepe` | `run-crepe`: the programs compiled in with `crepe!`; no aggregates | `Cargo.lock` |
+| `datafrog` | `run-datafrog`: the joins written by hand, for the recursive graph programs | `Cargo.lock` |
+
+Soufflé's interpreter is the oracle: every other engine's answers are compared with its.
+
+## Workloads
+
+Each program is written once per engine: `workloads/<program>/program.dl` (Soufflé),
+`program.dfx` (datafox), and Rust in `src/bin/run-*.rs`. `bench list` prints every
+workload and the parameters of each size.
+
+| Workload | Program | Sizes (s, m, l) |
+|---|---|---|
+| `tc-chain` | transitive closure | chains of 500, 1,000 and 2,000 nodes |
+| `tc-random` | transitive closure | random graphs, 500 to 2,000 nodes, 2 edges a node |
+| `reach` | reachability from 10 sources | random graphs, 100k to 4M nodes, 4 edges a node |
+| `sg` | same generation | complete binary trees of depth 9, 10 and 11 |
+| `andersen` | Andersen's points-to analysis | 10k, 20k and 40k variables (0.3M to 4M points-to tuples) |
+| `unreachable` | reachability, then stratified negation | random graphs, 100k to 4M nodes, 2 edges a node |
+| `degrees` | count and max aggregates | random graphs, 100k to 4M nodes, 4 edges a node |
+| `code` | joins over symbols, negation, a prefix test | 50k to 2M symbols |
+
+Datasets are generated from their parameters and a fixed seed (`src/workload.rs`,
+`src/data.rs`), into `data/` (not committed): every machine gets the same facts, and each
+results file records each dataset's row counts and fingerprint.
+
+## What a run measures
+
+For each workload, size and engine, the harness:
+
+1. runs the oracle once, writing its outputs;
+2. runs the engine once, writing its outputs, and compares them with the oracle's as sets
+   of rows: a point whose answers differ is marked, and its timings aren't a result;
+3. runs the engine `--warmup` times unmeasured, then `--runs` times measured, each run a
+   fresh process that reads the facts, evaluates the program, and prints each output's
+   size.
+
+Each measured run records:
+
+- wall time, from spawning the process to reaping it, by the harness's monotonic clock;
+- user and system CPU time, and peak RSS, from `wait4`;
+- for the Rust engines, their own clock around reading the facts (`loadMs`) and
+  evaluating (`evalMs`). Soufflé reports neither, so its wall time also includes reading
+  and compiling the program.
+
+Every engine runs on one thread. `souffle-compiled`'s `compileMs` is the one-off cost of
+compiling the program to a binary, not part of its runs. A run that takes longer than
+`--timeout` is killed and the point marked as timed out.
+
+## Running it
+
+```sh
+cd bench
+cargo gc build --release
+./target/release/bench run --machine mac_studio            # everything, 5 runs each
+./target/release/bench run --workloads tc-chain,reach --sizes s,m --engines datafox,souffle
+./target/release/bench report results/<run>.json           # Markdown tables from a run
+./target/release/oracle --cases 1000                       # datafox against Soufflé
+```
+
+Soufflé must be on the `PATH` (`brew install souffle`). Homebrew's bottle has a second
+copy of Soufflé's headers in `include/souffle/souffle`, which breaks `souffle -o`; the
+harness compiles Soufflé's C++ itself against a copy of the headers without it.
+
+Each run writes `results/<timestamp>-<machine>-<commit>.json` after every point, so an
+interrupted run keeps what it measured. The file carries the schema version, the commit
+and whether the tree was dirty, the machine, each engine's version, the configuration,
+and notes on the method.
+
+## The oracle
+
+`oracle` generates programs in the language datafox and Soufflé share: joins, repeated
+variables, constants, wildcards, recursion (mutual recursion when nothing is negated),
+stratified negation, comparisons and `X + 1`. Facts are small random relations over a
+small domain. A case where the two disagree, or where datafox fails, is shrunk (rules,
+literals and facts removed while it still fails) and saved under `oracle-failures/`.
+
+## Caveats
+
+- Numbers from a laptop measure the laptop: claims come from runs on a quiet machine,
+  named in the results file.
+- Every engine reads the same tab-separated files, but each with its own loader: the
+  Rust runners' loaders are part of this crate, and are part of the wall time.
+- Ascent, Crepe and datafrog compile their programs in; datafox and Soufflé's interpreter
+  read them when they run, which is what datafox is for.
+- The datasets are synthetic. They're chosen to stress what each program stresses, not to
+  look like any real input.

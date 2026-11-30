@@ -1,0 +1,4 @@
+% Reachability, then the nodes it doesn't reach: stratified negation.
+reach(X) :- source(X).
+reach(Y) :- reach(X), edge(X, Y).
+unreachable(X) :- node(X), !reach(X).

@@ -1,0 +1,16 @@
+// Andersen's points-to analysis: p = &a, p = q, p = *q and *p = q.
+.decl addressOf(p: number, a: number)
+.input addressOf
+.decl assign(p: number, q: number)
+.input assign
+.decl load(p: number, q: number)
+.input load
+.decl store(p: number, q: number)
+.input store
+.decl pointsTo(p: number, a: number)
+.output pointsTo
+
+pointsTo(p, a) :- addressOf(p, a).
+pointsTo(p, a) :- assign(p, q), pointsTo(q, a).
+pointsTo(p, a) :- load(p, q), pointsTo(q, r), pointsTo(r, a).
+pointsTo(r, a) :- store(p, q), pointsTo(p, r), pointsTo(q, a).
