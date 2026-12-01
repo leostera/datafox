@@ -466,7 +466,7 @@ impl<S: FactStore + ?Sized> Fixpoint<'_, S> {
                 }
             };
         rule.body
-            .plan(delta.map(|(at, _)| *at), prelude, &mut estimate)
+            .plan(delta.map(|(at, _)| *at), None, prelude, &mut estimate)
     }
 
     /// Adds what was staged to each relation of `stratum`: returns the tuples each was

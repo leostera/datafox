@@ -7,6 +7,10 @@
 //! before the round, through chains kept up to date as rows are added, and stages what it
 //! finds that the relation doesn't have. A store's relation, and one an earlier stratum
 //! derived, are complete: a round reads them grouped by what it knows of a row.
+//!
+//! A relation of two columns that a rule takes whole rows of, as `p(X, A) :- e(X, Y),
+//! p(Y, A)` takes `Y`'s, is a matrix of bits ([`crate::table::Matrix`]): the rule ORs `Y`'s
+//! row into `X`'s, a word at a time, rather than staging each of its rows.
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -25,7 +29,8 @@ use crate::numbers::{NUMBERED, Numbering, own_number};
 use crate::pipeline::{Batch, Context, Pipeline, Relation, Relations};
 use crate::program::{Derived, DerivedNumbers};
 use crate::table::{
-    BITS, Bits, Candidates, Grouped, Keys, Positions, Rows, Staged, Stored, Table, hash_row,
+    BITS, Bits, Candidates, Grouped, Keys, Matrix, Positions, Rows, Staged, Stored, Table,
+    hash_row, ones,
 };
 use crate::{Aggregate, Error, FactStore, InMemoryStorage, NumberedFacts, Program, Result, Value};
 
@@ -44,6 +49,16 @@ pub(crate) fn evaluate(
     let bound = bound(compiled, facts);
     let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
     let tables = tables(compiled, facts, bound, &mut numbering);
+    let staged = compiled
+        .arities
+        .iter()
+        .zip(&tables)
+        .map(|(&arity, table)| {
+            let mut staged = Staged::new(arity);
+            staged.stage_matrix(table);
+            staged
+        })
+        .collect();
     let mut evaluation = Evaluation {
         compiled,
         numbering,
@@ -55,11 +70,7 @@ pub(crate) fn evaluate(
         },
         tables,
         bound,
-        staged: compiled
-            .arities
-            .iter()
-            .map(|&arity| Staged::new(arity))
-            .collect(),
+        staged,
         growing: vec![false; compiled.predicates.len()],
         fresh: vec![false; compiled.predicates.len()],
         pipelines: FxHashMap::default(),
@@ -119,10 +130,26 @@ fn bound(compiled: &CompiledProgram, facts: &NumberedFacts) -> u32 {
 /// The most numbers a column's positions span: what indexing them takes, four bytes each.
 const MOST_SPANNED: usize = 1 << 24;
 
+/// The atom of `rule`'s body its head takes whole rows of, as the second term of a head
+/// of two ([`body::Body::carried`]): `None` if there's none.
+fn carried(rule: &CompiledRule) -> Option<usize> {
+    let Made::Projected(terms) = &rule.made else {
+        return None;
+    };
+    let [first, Projected::Slot(slot)] = terms.as_slice() else {
+        return None;
+    };
+    if matches!(first, Projected::Slot(key) if key == slot) {
+        return None;
+    }
+    rule.body.carried(rule.head, *slot)
+}
+
 /// An empty table for each relation `compiled` defines, over `facts`. A relation of at
 /// most two columns is kept as bits while each number of its rows has a position of its
 /// column's, as many relations as the evaluation's bits allow, a recursive stratum's
-/// first: those find the most rows already found.
+/// first: those find the most rows already found. One that a rule takes whole rows of
+/// ([`carried`]) is kept as a matrix of them.
 ///
 /// A column's positions are every number below `bound`, if those fit, each its own; or
 /// the numbers the column can hold, if the program says which, the store's and its
@@ -140,6 +167,12 @@ fn tables(
         .iter()
         .filter(recursive)
         .chain(compiled.strata.iter().filter(|stratum| !recursive(stratum)));
+    let mut matrices = vec![false; compiled.arities.len()];
+    for rule in compiled.strata.iter().flat_map(|stratum| &stratum.rules) {
+        if carried(rule).is_some() {
+            matrices[rule.head] = true;
+        }
+    }
     let mut origins = None;
     let mut bits = vec![None; compiled.arities.len()];
     let mut left = BITS;
@@ -148,24 +181,37 @@ fn tables(
         if arity > 2 {
             continue;
         }
-        let below = vec![Positions::Below(bound); arity];
-        let columns = match Bits::size(&below) {
-            Some(size) if size <= left && (bound > 0 || arity == 0) => Some(below),
-            _ => {
-                let origins = origins.get_or_insert_with(|| Origins::of(compiled));
-                // Reading a store's column to place its numbers is no use unless every
-                // column gets positions.
-                if (0..arity).all(|column| origins.known(number, column)) {
-                    (0..arity)
-                        .map(|column| origins.positions(number, column, facts, numbering))
-                        .collect()
-                } else {
-                    None
-                }
+        let size = |columns: &[Positions]| {
+            if matrices[number] {
+                Matrix::size(columns)
+            } else {
+                Bits::size(columns)
             }
         };
+        let below = vec![Positions::Below(bound); arity];
+        let fits = |columns: &[Positions]| size(columns).is_some_and(|size| size <= left);
+        let mut of_origins = || {
+            let origins = origins.get_or_insert_with(|| Origins::of(compiled));
+            // Reading a store's column to place its numbers is no use unless every column
+            // gets positions.
+            if (0..arity).all(|column| origins.known(number, column)) {
+                (0..arity)
+                    .map(|column| origins.positions(number, column, facts, numbering))
+                    .collect()
+            } else {
+                None
+            }
+        };
+        let columns = if matrices[number] {
+            // A row of a matrix is ORed whole: as few bits as its column can hold.
+            of_origins().or_else(|| (fits(&below) && bound > 0).then_some(below))
+        } else if fits(&below) && (bound > 0 || arity == 0) {
+            Some(below)
+        } else {
+            of_origins()
+        };
         if let Some(columns) = columns
-            && let Some(size) = Bits::size(&columns)
+            && let Some(size) = size(&columns)
             && size <= left
         {
             left -= size;
@@ -176,7 +222,13 @@ fn tables(
         .arities
         .iter()
         .zip(bits)
-        .map(|(&arity, bits)| Table::new(arity, bits))
+        .zip(matrices)
+        .map(|((&arity, bits), matrix)| match bits {
+            Some(columns) if matrix => {
+                Table::matrix(<[Positions; 2]>::try_from(columns).expect("a matrix's two"))
+            }
+            bits => Table::new(arity, bits),
+        })
         .collect()
 }
 
@@ -948,6 +1000,44 @@ enum Sink {
     /// Stages a row of these numbers of each solution.
     Project(Vec<Number>),
     Aggregate(Aggregating),
+    /// Stages the rows of the head's relation whose first number is `key`'s, the last
+    /// round's if `delta`, as rows of `target`'s: for a head that takes whole rows of an
+    /// atom of its own relation, which the pipeline doesn't run ([`carried`]).
+    Row {
+        target: Number,
+        key: Number,
+        delta: bool,
+    },
+}
+
+/// Stages the rows of `table`'s matrix whose first number is `key` (those the last round
+/// added, if `delta`) as rows whose first is `target`: their bits ORed into `target`'s row,
+/// or, if the matrix has none, a row at a time, which it doesn't fit.
+#[inline]
+fn take_row(table: &Table, staged: &mut Staged, target: u32, key: u32, delta: bool) {
+    let matrix = table
+        .as_matrix()
+        .expect("a head that takes whole rows keeps a matrix");
+    let Some(from) = matrix.row_of(key) else {
+        return;
+    };
+    let words = if delta {
+        match matrix.delta_row(from) {
+            Some(words) => words,
+            None => return,
+        }
+    } else {
+        matrix.row(from)
+    };
+    if let Some(into) = matrix.row_of(target)
+        && let Some(rows) = staged.as_matrix()
+    {
+        rows.or_row(into, words);
+        return;
+    }
+    for bit in ones(words) {
+        staged.stage(table, &[target, matrix.column_number(bit)]);
+    }
 }
 
 /// The slots of a body's solutions that a head made `made` reads.
@@ -1017,6 +1107,10 @@ impl Relations for Resolver<'_, '_> {
 
     fn chained(&mut self, number: usize, columns: &[usize]) -> usize {
         self.tables[number].chained(columns, self.bound)
+    }
+
+    fn matrix(&self, number: usize) -> bool {
+        self.tables[number].as_matrix().is_some()
     }
 }
 
@@ -1097,6 +1191,7 @@ impl Evaluation<'_> {
         for &(_, number) in &stratum.relations {
             self.growing[number] = false;
             self.tables[number].complete();
+            self.staged[number].stage_matrix(&self.tables[number]);
         }
         Ok(())
     }
@@ -1108,7 +1203,12 @@ impl Evaluation<'_> {
             .relations
             .iter()
             .map(|&(_, number)| {
+                let matrix = self.tables[number].as_matrix().is_some();
                 let range = self.staged[number].commit(&mut self.tables[number]);
+                if matrix && self.tables[number].as_matrix().is_none() {
+                    // A row didn't fit its matrix: what read the matrix reads its rows now.
+                    self.pipelines.clear();
+                }
                 (number, range)
             })
             .collect()
@@ -1155,8 +1255,13 @@ impl Evaluation<'_> {
     fn solve(&mut self, rule: &CompiledRule, delta: Option<(usize, Range<usize>)>) -> Result<()> {
         let compiled = self.compiled;
         let delta_rows = delta.as_ref().map(|(_, range)| range.len());
+        // An atom the head takes whole rows of runs last, as the sink.
+        let last = self.tables[rule.head]
+            .as_matrix()
+            .and_then(|_| carried(rule));
         let plan = rule.body.plan(
             delta.as_ref().map(|(at, _)| *at),
+            last,
             &compiled.prelude,
             &mut |predicate, source, reads_delta, pattern| {
                 let rows = if reads_delta { delta_rows } else { None };
@@ -1189,6 +1294,8 @@ impl Evaluation<'_> {
                 let mut row = Vec::with_capacity(head.len());
                 let delta = context.delta.len();
                 let parts = pipeline.first_scan(&context);
+                // A matrix stages what a round finds by its bits, on one core.
+                let parts = parts.filter(|_| table.as_matrix().is_none());
                 let Some(blocks) = parts.and_then(|first| blocks(first, delta)) else {
                     return pipeline.run(&context, &mut |batch| {
                         project(batch, staged, &mut row);
@@ -1307,11 +1414,20 @@ impl Evaluation<'_> {
                 groups.finish(&mut self.numbering, table, staged, fresh);
                 Ok(())
             }
+            Sink::Row { target, key, delta } => pipeline.run(&context, &mut |batch| {
+                for solution in batch.rows() {
+                    take_row(table, staged, target.of(solution), key.of(solution), *delta);
+                }
+                Ok(())
+            }),
         }
     }
 
     /// The pipeline of `plan`, `rule`'s, and what its head does with its solutions.
     fn build(&mut self, rule: &CompiledRule, plan: &body::Plan) -> (Pipeline, Sink) {
+        if let Some(built) = self.build_row(rule, plan) {
+            return built;
+        }
         let mut resolver = Resolver {
             store: &mut self.store,
             tables: &mut self.tables,
@@ -1337,6 +1453,91 @@ impl Evaluation<'_> {
             )),
         };
         (pipeline, sink)
+    }
+
+    /// The pipeline of `plan`'s steps but the last, and a sink that takes whole rows of
+    /// what that one reads: if it's the atom `rule`'s head takes them of ([`carried`]).
+    fn build_row(&mut self, rule: &CompiledRule, plan: &body::Plan) -> Option<(Pipeline, Sink)> {
+        self.tables[rule.head].as_matrix()?;
+        let Made::Projected(terms) = &rule.made else {
+            return None;
+        };
+        let [first, Projected::Slot(slot)] = terms.as_slice() else {
+            return None;
+        };
+        let (
+            body::Step::Scan {
+                atom,
+                exists: false,
+            },
+            steps,
+        ) = plan.steps().split_last()?
+        else {
+            return None;
+        };
+        let [key, body::Arg::Bind(carried)] = atom.args.as_slice() else {
+            return None;
+        };
+        if atom.source != Source::Derived(rule.head) || carried != slot {
+            return None;
+        }
+        let mut sink = Vec::new();
+        if let Projected::Slot(target) = first {
+            sink.push(*target);
+        }
+        match key {
+            body::Arg::Bound(key) => sink.push(*key),
+            body::Arg::Const(_) => {}
+            _ => return None,
+        }
+        // Of the rows the last round added, most keys have none: a key is tested as soon as
+        // it's bound, or, if the last step binds it from a row's bits, those bits are only
+        // the keys that have some.
+        let exists = atom.delta.then(|| atom.first_exists());
+        let mut ordered: Vec<&body::Step> = steps.iter().collect();
+        let mut masked = None;
+        match (&exists, key) {
+            (Some(exists), body::Arg::Const(_)) => ordered.insert(0, exists),
+            (Some(exists), body::Arg::Bound(key)) => {
+                let binds = |step: &body::Step| {
+                    match step {
+                    body::Step::Scan { atom, .. } => atom.args.iter().any(|arg| {
+                        matches!(arg, body::Arg::Bind(slot) | body::Arg::Key(slot, _) if slot == key)
+                    }),
+                    body::Step::Not(_) | body::Step::Test { .. } => false,
+                }
+                };
+                match steps.iter().position(binds) {
+                    Some(at) if at + 1 < steps.len() => ordered.insert(at + 1, exists),
+                    Some(_) => masked = Some(*key),
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+        let mut resolver = Resolver {
+            store: &mut self.store,
+            tables: &mut self.tables,
+            numbering: &mut self.numbering,
+            growing: &self.growing,
+            bound: self.bound,
+        };
+        let mut pipeline = Pipeline::of_steps(&ordered, plan.slots(), &sink, &mut resolver);
+        if let Some(key) = masked {
+            pipeline.only_changed(rule.head, key);
+        }
+        let mut number = |projected: &Projected| match projected {
+            Projected::Slot(slot) => Number::Position(pipeline.position(*slot)),
+            Projected::Const(value) => Number::Constant(self.numbering.number(value)),
+        };
+        let target = number(first);
+        let key = match key {
+            body::Arg::Bound(slot) => number(&Projected::Slot(*slot)),
+            body::Arg::Const(value) => number(&Projected::Const(value.clone())),
+            _ => unreachable!("a key bound before, or a constant"),
+        };
+        let delta = atom.delta;
+        Some((pipeline, Sink::Row { target, key, delta }))
     }
 }
 
@@ -1408,6 +1609,67 @@ mod tests {
             numbered.len("reach") > 10_000,
             "rounds large enough to split"
         );
+    }
+
+    #[test]
+    fn rules_that_take_whole_rows_derive_what_a_row_at_a_time_does() {
+        let mut state = 0x2545_f491_u64;
+        let mut next = |below: i64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as i64
+        };
+        let pairs = |next: &mut dyn FnMut(i64) -> i64, count: usize, below: i64| {
+            (0..count)
+                .map(|_| vec![Value::integer(next(below)), Value::integer(next(below))])
+                .collect::<Vec<FactTuple>>()
+        };
+        let mut facts: Vec<(String, Vec<FactTuple>)> = vec![
+            ("addressOf".to_owned(), pairs(&mut next, 60, 400)),
+            ("assign".to_owned(), pairs(&mut next, 500, 400)),
+            ("load".to_owned(), pairs(&mut next, 80, 400)),
+            ("store".to_owned(), pairs(&mut next, 80, 400)),
+            ("edge".to_owned(), pairs(&mut next, 300, 200)),
+            ("start".to_owned(), vec![vec![Value::integer(11)]]),
+            (
+                "hub".to_owned(),
+                vec![vec![Value::integer(5)], vec![Value::integer(6)]],
+            ),
+        ];
+        // A row whose second number has no position, and one whose first has none.
+        let mut seed = pairs(&mut next, 40, 50);
+        seed.push(vec![Value::integer(3), Value::string("far")]);
+        let mut link = pairs(&mut next, 60, 50);
+        link.push(vec![Value::string("near"), Value::integer(3)]);
+        facts.push(("seed".to_owned(), seed));
+        facts.push(("link".to_owned(), link));
+        let storage = InMemoryStorage::from_facts(facts);
+        let program = parse_program(
+            "pointsTo(P, A) :- addressOf(P, A).\n\
+             pointsTo(P, A) :- assign(P, Q), pointsTo(Q, A).\n\
+             pointsTo(P, A) :- load(P, Q), pointsTo(Q, R), pointsTo(R, A).\n\
+             pointsTo(R, A) :- store(P, Q), pointsTo(P, R), pointsTo(Q, A).\n\
+             reach(X, Z) :- edge(X, Z).\n\
+             reach(X, Z) :- edge(X, Y), reach(Y, Z).\n\
+             reach(X, Z) :- reach(3, Z), start(X).\n\
+             reach(7, Z) :- hub(Y), reach(Y, Z).\n\
+             mixed(X, A) :- seed(X, A).\n\
+             mixed(X, A) :- link(X, Y), mixed(Y, A).",
+        )
+        .unwrap();
+        let numbered = evaluate(&program, &storage, None).unwrap();
+        let values = evaluate(&program, &Values(storage), None).unwrap();
+        for predicate in ["pointsTo", "reach", "mixed"] {
+            let tuples = numbered.tuples(predicate);
+            let distinct: BTreeSet<&FactTuple> = tuples.iter().collect();
+            assert_eq!(distinct.len(), tuples.len(), "{predicate}: each tuple once");
+            let expected: BTreeSet<&FactTuple> = values.tuples(predicate).iter().collect();
+            assert_eq!(distinct, expected, "{predicate}");
+        }
+        assert!(numbered.len("pointsTo") > 1_000, "rounds that find rows");
+        let far = vec![Value::string("near"), Value::string("far")];
+        assert!(numbered.tuples("mixed").contains(&far));
     }
 
     #[test]

@@ -263,7 +263,7 @@ impl<'store, S: FactStore + ?Sized> Evaluator<'store, S> {
             storage.estimate(predicate, pattern).rows
                 + prelude.facts().estimate(predicate, pattern).rows
         };
-        let plan = body.plan(None, prelude, &mut estimate)?;
+        let plan = body.plan(None, None, prelude, &mut estimate)?;
         let reader = Reader {
             store: storage,
             prelude: prelude.facts(),

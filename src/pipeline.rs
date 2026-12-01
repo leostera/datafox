@@ -15,7 +15,7 @@ use std::sync::Arc;
 use crate::body::{self, Arg, Plan, Step};
 use crate::numbers::Numbering;
 use crate::prelude::Known;
-use crate::table::{Each, Grouped, Rows, Stored, Table};
+use crate::table::{Each, Grouped, Rows, Stored, Table, ones};
 use crate::{BinaryOperator, BinaryRelation, Error, OperatorOutcome, Result, Value};
 
 /// How many numbers a batch holds: its rows fit the nearest cache.
@@ -43,6 +43,8 @@ pub(crate) trait Relations {
     fn grouped(&mut self, relation: Relation, columns: &[usize]) -> Arc<Grouped>;
     /// The index of the chains by `columns` of the growing relation `number`.
     fn chained(&mut self, number: usize, columns: &[usize]) -> usize;
+    /// Whether the growing relation `number` keeps its rows as a matrix of bits.
+    fn matrix(&self, number: usize) -> bool;
 }
 
 /// What a pipeline runs over: the relations it reads, which don't change while it runs.
@@ -226,6 +228,16 @@ enum Read {
         chains: usize,
         delta: bool,
     },
+    /// The rows of a growing relation kept as a matrix that have a first number: its row's
+    /// bits, the last round's or every one before this round; if `changed`, only those
+    /// whose second number's own row the last round added to.
+    Row {
+        number: usize,
+        delta: bool,
+        changed: bool,
+    },
+    /// Whether a growing relation kept as a matrix has a row: its bit.
+    Bit { number: usize, delta: bool },
 }
 
 impl Read {
@@ -294,6 +306,56 @@ impl Read {
                     }
                 }
             }
+            Self::Row {
+                number,
+                delta,
+                changed,
+            } => {
+                let matrix = context.tables[*number]
+                    .as_matrix()
+                    .expect("a relation read by its rows' bits keeps them");
+                let Some(row) = matrix.row_of(key[0]) else {
+                    return Ok(());
+                };
+                let words = if *delta {
+                    match matrix.delta_row(row) {
+                        Some(words) => words,
+                        None => return Ok(()),
+                    }
+                } else {
+                    matrix.row(row)
+                };
+                let mut read = [key[0], 0];
+                if *changed {
+                    let masked = words.iter().zip(matrix.changed_columns());
+                    for (at, (&word, &mask)) in masked.enumerate() {
+                        let mut word = word & mask;
+                        while word != 0 {
+                            read[1] =
+                                matrix.column_number(at * 64 + word.trailing_zeros() as usize);
+                            word &= word - 1;
+                            if each(&read)? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                for bit in ones(words) {
+                    read[1] = matrix.column_number(bit);
+                    if each(&read)? {
+                        break;
+                    }
+                }
+            }
+            Self::Bit { number, delta } => {
+                let matrix = context.tables[*number]
+                    .as_matrix()
+                    .expect("a relation read by its rows' bits keeps them");
+                if matrix.has(key, *delta) {
+                    each(key)?;
+                }
+            }
         }
         Ok(())
     }
@@ -319,7 +381,11 @@ impl Read {
                 };
                 Some((table.rows(), range))
             }
-            Self::Nothing | Self::Grouped(_) | Self::Chained { .. } => None,
+            Self::Nothing
+            | Self::Grouped(_)
+            | Self::Chained { .. }
+            | Self::Row { .. }
+            | Self::Bit { .. } => None,
         }
     }
 
@@ -700,6 +766,19 @@ impl Builder<'_> {
                 number,
                 delta: atom.delta,
             },
+            Relation::Growing(number) if self.relations.matrix(number) && columns == [0] => {
+                Read::Row {
+                    number,
+                    delta: atom.delta,
+                    changed: false,
+                }
+            }
+            Relation::Growing(number) if self.relations.matrix(number) && columns == [0, 1] => {
+                Read::Bit {
+                    number,
+                    delta: atom.delta,
+                }
+            }
             Relation::Growing(number) => Read::Chained {
                 number,
                 chains: self.relations.chained(number, columns),
@@ -852,8 +931,44 @@ impl Pipeline {
     /// `plan`'s steps as operations over numbers, whose rows hold what later steps read and
     /// `sink`, the slots its answers read.
     pub(crate) fn new(plan: &Plan, sink: &[usize], relations: &mut dyn Relations) -> Self {
-        let steps = plan.steps();
-        let slots = plan.slots();
+        let steps: Vec<&Step> = plan.steps().iter().collect();
+        Self::of_steps(&steps, plan.slots(), sink, relations)
+    }
+
+    /// Makes its last operation, which reads the rows of relation `number`, kept as a
+    /// matrix, by their first number, read only those whose second number's row the last
+    /// round added to, if that's `slot`'s, which the sink reads: whether it does.
+    pub(crate) fn only_changed(&mut self, number: usize, slot: usize) -> bool {
+        let Some(position) = self.positions.get(slot).copied().flatten() else {
+            return false;
+        };
+        let Some(Op::Join(join)) = self.ops.last_mut() else {
+            return false;
+        };
+        let second = position
+            .checked_sub(join.carry.len())
+            .and_then(|at| join.take.get(at))
+            == Some(&1);
+        match &mut join.read {
+            Read::Row {
+                number: read,
+                delta: false,
+                changed,
+            } if *read == number && second && join.same.is_empty() => {
+                *changed = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// [`Pipeline::new`] of some of a plan's steps, the first, over its `slots`.
+    pub(crate) fn of_steps(
+        steps: &[&Step],
+        slots: usize,
+        sink: &[usize],
+        relations: &mut dyn Relations,
+    ) -> Self {
         // What each step's rows must hold: what it and the steps after it read, and the sink.
         let mut needed = vec![vec![false; slots]; steps.len() + 1];
         for &slot in sink {

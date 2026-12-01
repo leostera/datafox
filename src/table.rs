@@ -7,6 +7,8 @@
 //!   rows next to each other, for lookups once it's complete.
 //! - [`Stored`]: a store's relation, complete, with the groupings evaluations built of it.
 //! - [`Staged`]: what a round finds that its relation doesn't have yet.
+//! - [`Matrix`]: a relation of two columns as a row of bits for each number of its first,
+//!   for a rule that takes whole rows of it.
 //!
 //! Rows are hashed only to find them, never to resist an adversary, so with a fast hash.
 //! Every lookup compares the rows it finds with what it looks for, so a collision costs a
@@ -665,7 +667,8 @@ fn grouping(groupings: &mut Vec<Arc<Grouped>>, rows: &Rows, columns: &[usize]) -
     grouped
 }
 
-/// The most bits an evaluation keeps its relations' rows as: 32 MiB of them.
+/// The most bits an evaluation keeps its relations' rows as: 32 MiB of them, and a
+/// matrix's two other copies ([`Matrix::size`]).
 pub(crate) const BITS: usize = 1 << 28;
 
 /// What a column's position is not, for a number that has none.
@@ -678,8 +681,13 @@ pub(crate) enum Positions {
     /// Every number below this: each is its own position.
     Below(u32),
     /// Some numbers from `first` up: the position of `first + n` is `of[n]`, or
-    /// [`NO_POSITION`] if it has none, in the numbers' order.
-    Some { first: u32, of: Vec<u32>, len: u32 },
+    /// [`NO_POSITION`] if it has none, in the numbers' order; `numbers` holds the number at
+    /// each position.
+    Some {
+        first: u32,
+        of: Vec<u32>,
+        numbers: Vec<u32>,
+    },
 }
 
 impl Positions {
@@ -700,24 +708,37 @@ impl Positions {
         for number in numbers {
             of[(number - first) as usize] = 0;
         }
-        let mut len = 0;
-        for position in &mut of {
+        let mut held = Vec::new();
+        for (at, position) in (first..).zip(&mut of) {
             if *position == 0 {
-                *position = len;
-                len += 1;
+                *position = u32::try_from(held.len()).expect("fewer than 2^32 positions");
+                held.push(at);
             }
         }
-        if first == 0 && len as usize == span {
-            return Some(Self::Below(len));
+        if first == 0 && held.len() == span {
+            return Some(Self::Below(u32::try_from(span).expect("a span below 2^32")));
         }
-        Some(Self::Some { first, of, len })
+        Some(Self::Some {
+            first,
+            of,
+            numbers: held,
+        })
     }
 
     /// How many positions there are.
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Below(below) => *below as usize,
-            Self::Some { len, .. } => *len as usize,
+            Self::Some { numbers, .. } => numbers.len(),
+        }
+    }
+
+    /// The number at `position`.
+    #[inline]
+    fn number(&self, position: u32) -> u32 {
+        match self {
+            Self::Below(_) => position,
+            Self::Some { numbers, .. } => numbers[position as usize],
         }
     }
 
@@ -795,6 +816,316 @@ impl Bits {
             return Some(false);
         }
         Some(word.fetch_or(mask, Ordering::Relaxed) & mask == 0)
+    }
+}
+
+/// The bytes of a cache line of the cores datafox is tuned for: Apple's M-series'.
+const LINE_BYTES: usize = 128;
+
+/// The words of a cache line.
+const LINE_WORDS: usize = LINE_BYTES / 8;
+
+/// The most words a row of a [`Matrix`] takes: a row is ORed whole, however few its bits.
+const MOST_STRIDE: usize = 1 << 12;
+
+/// Zeroed words, the first of them at the start of a cache line: a matrix's rows start
+/// lines apart, so reading one reads no line another row fills.
+#[derive(Debug)]
+struct Lines {
+    words: Vec<u64>,
+    /// Where the first line starts in `words`.
+    offset: usize,
+}
+
+impl Lines {
+    fn new(len: usize) -> Self {
+        let words = vec![0; len + LINE_WORDS - 1];
+        let into_line = words.as_ptr().addr() % LINE_BYTES / 8;
+        Self {
+            words,
+            offset: (LINE_WORDS - into_line) % LINE_WORDS,
+        }
+    }
+
+    #[inline]
+    fn get(&self, range: Range<usize>) -> &[u64] {
+        &self.words[self.offset + range.start..self.offset + range.end]
+    }
+
+    #[inline]
+    fn get_mut(&mut self, range: Range<usize>) -> &mut [u64] {
+        &mut self.words[self.offset + range.start..self.offset + range.end]
+    }
+}
+
+/// The positions of the bits set in `words`, in order.
+#[inline]
+pub(crate) fn ones(words: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    words.iter().enumerate().flat_map(|(at, &word)| {
+        let mut word = word;
+        std::iter::from_fn(move || {
+            (word != 0).then(|| {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                at * 64 + bit
+            })
+        })
+    })
+}
+
+/// A relation of two columns as a matrix of bits: a row for each number its first column
+/// can hold, with a bit for each number its second can, so a rule that takes all of one
+/// row into another ORs words ([`StagedMatrix::or_row`]).
+///
+/// Its bits are those of the rows committed before the round, and `delta`'s those the last
+/// round committed: neither changes while a round reads them, so cores read their words
+/// as they are, not as atomics. A round stages what it finds in a [`StagedMatrix`].
+#[derive(Debug)]
+pub(crate) struct Matrix {
+    /// The first column's numbers: a row each.
+    rows: Positions,
+    /// The second column's numbers: a bit each.
+    columns: Positions,
+    /// The words of a row: enough for the second column's bits, a whole number of lines
+    /// when that's at most an eighth more.
+    stride: usize,
+    full: Lines,
+    delta: Lines,
+    /// A bit for each row: whether the last round committed bits to it.
+    changed: Vec<u64>,
+    /// For each bit of a row, the row of its number, or [`NO_POSITION`]: the second column
+    /// holds numbers the first does when a rule follows a row's bits to rows.
+    column_rows: Vec<u32>,
+    /// A bit for each bit of a row: whether the last round committed bits to its number's
+    /// row.
+    changed_columns: Vec<u64>,
+}
+
+impl Matrix {
+    /// The words of a row of `columns` bits.
+    fn stride(columns: usize) -> usize {
+        let words = columns.div_ceil(64).max(1);
+        let lines = words.next_multiple_of(LINE_WORDS);
+        if (lines - words) * 8 <= words {
+            lines
+        } else if words > 1 {
+            words.next_multiple_of(2)
+        } else {
+            words
+        }
+    }
+
+    /// How many bits a matrix of rows whose columns hold `columns`' numbers takes, of each
+    /// of its three copies (the rows committed, the last round's, and those a round stages):
+    /// `None` if they aren't of two columns, or its rows would be too long to OR whole.
+    pub(crate) fn size(columns: &[Positions]) -> Option<usize> {
+        let [rows, columns] = columns else {
+            return None;
+        };
+        let stride = Self::stride(columns.len());
+        if stride > MOST_STRIDE {
+            return None;
+        }
+        rows.len().checked_mul(stride * 64)
+    }
+
+    fn new(rows: Positions, columns: Positions) -> Self {
+        let stride = Self::stride(columns.len());
+        let words = rows.len() * stride;
+        let column_rows = (0..columns.len())
+            .map(|bit| {
+                let number = columns.number(u32::try_from(bit).expect("fewer than 2^32 columns"));
+                rows.position(number).unwrap_or(NO_POSITION)
+            })
+            .collect();
+        Self {
+            stride,
+            full: Lines::new(words),
+            delta: Lines::new(words),
+            changed: vec![0; rows.len().div_ceil(64)],
+            column_rows,
+            changed_columns: vec![0; stride],
+            rows,
+            columns,
+        }
+    }
+
+    /// A bit for each bit of a row: whether the last round committed bits to the row of its
+    /// number.
+    #[inline]
+    pub(crate) fn changed_columns(&self) -> &[u64] {
+        &self.changed_columns
+    }
+
+    /// The row of `number`, of the first column: `None` if no row of the relation has it.
+    #[inline]
+    pub(crate) fn row_of(&self, number: u32) -> Option<u32> {
+        self.rows.position(number)
+    }
+
+    /// The number of the second column whose bit `bit` is.
+    #[inline]
+    pub(crate) fn column_number(&self, bit: usize) -> u32 {
+        self.columns
+            .number(u32::try_from(bit).expect("fewer than 2^32 columns"))
+    }
+
+    /// The row and bit of `row`, of two numbers, if it has them.
+    #[inline]
+    fn place(&self, row: &[u32]) -> Option<(u32, usize)> {
+        let [a, b] = *row else {
+            return None;
+        };
+        Some((self.rows.position(a)?, self.columns.position(b)? as usize))
+    }
+
+    #[inline]
+    fn words(&self, row: u32) -> Range<usize> {
+        let start = row as usize * self.stride;
+        start..start + self.stride
+    }
+
+    /// The bits of `row`, committed before the round.
+    #[inline]
+    pub(crate) fn row(&self, row: u32) -> &[u64] {
+        self.full.get(self.words(row))
+    }
+
+    /// The bits the last round committed to `row`: `None` if it committed none.
+    #[inline]
+    pub(crate) fn delta_row(&self, row: u32) -> Option<&[u64]> {
+        let at = row as usize;
+        (self.changed[at / 64] & (1 << (at % 64)) != 0).then(|| self.delta.get(self.words(row)))
+    }
+
+    /// Whether it has `row`: whether it was committed before the round, or, if `delta`, by
+    /// the last round.
+    #[inline]
+    pub(crate) fn has(&self, row: &[u32], delta: bool) -> bool {
+        let Some((row, bit)) = self.place(row) else {
+            return false;
+        };
+        let words = if delta {
+            match self.delta_row(row) {
+                Some(words) => words,
+                None => return false,
+            }
+        } else {
+            self.row(row)
+        };
+        words[bit / 64] & (1 << (bit % 64)) != 0
+    }
+
+    /// Adds `row`, committed: whether it's new. `None` if it has no place.
+    fn insert(&mut self, row: &[u32]) -> Option<bool> {
+        let (row, bit) = self.place(row)?;
+        let range = self.words(row);
+        let word = &mut self.full.get_mut(range)[bit / 64];
+        let mask = 1 << (bit % 64);
+        let new = *word & mask == 0;
+        *word |= mask;
+        Some(new)
+    }
+
+    /// Commits what `staged` has that it doesn't: its bits are set, they're the delta the
+    /// next round reads, and a row of numbers is added to `rows` for each, a row of the
+    /// matrix at a time, in order. Empties `staged`.
+    fn commit(&mut self, staged: &mut StagedMatrix, rows: &mut Rows) {
+        let Self {
+            rows: numbers,
+            columns,
+            stride,
+            full,
+            delta,
+            changed,
+            column_rows,
+            changed_columns,
+        } = self;
+        let stride = *stride;
+        // The last round's delta goes.
+        for row in ones(changed) {
+            delta.get_mut(row * stride..(row + 1) * stride).fill(0);
+        }
+        changed.fill(0);
+        let StagedMatrix { words, marked, .. } = staged;
+        for row in ones(marked) {
+            let range = row * stride..(row + 1) * stride;
+            let delta = delta.get_mut(range.clone());
+            let mut any = 0;
+            for ((staged, full), delta) in words
+                .get_mut(range.clone())
+                .iter_mut()
+                .zip(full.get_mut(range))
+                .zip(delta.iter_mut())
+            {
+                let new = *staged & !*full;
+                *full |= new;
+                *delta = new;
+                *staged = 0;
+                any |= new;
+            }
+            if any == 0 {
+                continue;
+            }
+            changed[row / 64] |= 1 << (row % 64);
+            let number = numbers.number(u32::try_from(row).expect("fewer than 2^32 rows"));
+            for bit in ones(delta) {
+                let column = u32::try_from(bit).expect("fewer than 2^32 columns");
+                rows.push(&[number, columns.number(column)]);
+            }
+        }
+        marked.fill(0);
+        changed_columns.fill(0);
+        for (bit, &row) in column_rows.iter().enumerate() {
+            let at = row as usize;
+            if row != NO_POSITION && changed[at / 64] & (1 << (at % 64)) != 0 {
+                changed_columns[bit / 64] |= 1 << (bit % 64);
+            }
+        }
+    }
+}
+
+/// The bits a round stages into a [`Matrix`], laid out as the matrix's: a core ORs a whole
+/// row into one of them, and whether a bit is new is found once, when it's committed.
+#[derive(Debug)]
+pub(crate) struct StagedMatrix {
+    stride: usize,
+    words: Lines,
+    /// A bit for each row: whether it has bits staged.
+    marked: Vec<u64>,
+}
+
+impl StagedMatrix {
+    fn new(matrix: &Matrix) -> Self {
+        let rows = matrix.rows.len();
+        Self {
+            stride: matrix.stride,
+            words: Lines::new(rows * matrix.stride),
+            marked: vec![0; rows.div_ceil(64)],
+        }
+    }
+
+    /// ORs `from`, a row of the matrix's, into `row`'s.
+    #[inline]
+    pub(crate) fn or_row(&mut self, row: u32, from: &[u64]) {
+        let at = row as usize;
+        self.marked[at / 64] |= 1 << (at % 64);
+        let into = self.words.get_mut(at * self.stride..(at + 1) * self.stride);
+        for (into, &from) in into.iter_mut().zip(from) {
+            *into |= from;
+        }
+    }
+
+    /// Sets `bit` of `row`: whether it wasn't set.
+    #[inline]
+    fn set(&mut self, row: u32, bit: usize) -> bool {
+        let at = row as usize;
+        self.marked[at / 64] |= 1 << (at % 64);
+        let word = &mut self.words.get_mut(at * self.stride..(at + 1) * self.stride)[bit / 64];
+        let mask = 1 << (bit % 64);
+        let new = *word & mask == 0;
+        *word |= mask;
+        new
     }
 }
 
@@ -879,6 +1210,9 @@ pub(crate) struct Table {
     /// A bit for each row it can have, while every row it has fits them: then `hashed`
     /// has none.
     bits: Option<Bits>,
+    /// Its rows as a matrix of bits, for a rule that takes whole rows of it, while every
+    /// row it has fits: then it has no `bits`, and `hashed` has none.
+    matrix: Option<Matrix>,
     /// Each row, by its hash, when it has no bits.
     hashed: Hashed,
     /// By the columns a lookup knows while it grows, kept up to date as rows are added.
@@ -896,10 +1230,27 @@ impl Table {
         Self {
             rows: Rows::new(arity),
             bits: bits.map(Bits::new),
+            matrix: None,
             hashed: Hashed::new(arity, 0),
             chains: Vec::new(),
             groupings: Vec::new(),
         }
+    }
+
+    /// An empty relation of two columns, kept as a matrix of bits while each of its rows'
+    /// numbers has a position of its column's `columns`.
+    pub(crate) fn matrix(columns: [Positions; 2]) -> Self {
+        let [rows, columns] = columns;
+        Self {
+            matrix: Some(Matrix::new(rows, columns)),
+            ..Self::new(2, None)
+        }
+    }
+
+    /// Its matrix of bits, if it keeps one.
+    #[inline]
+    pub(crate) fn as_matrix(&self) -> Option<&Matrix> {
+        self.matrix.as_ref()
     }
 
     pub(crate) fn rows(&self) -> &Rows {
@@ -931,7 +1282,7 @@ impl Table {
 
     /// Keeps its rows by their hash from now on: a row it's to have doesn't fit its bits.
     fn give_up_bits(&mut self) {
-        if self.bits.take().is_none() {
+        if self.bits.take().is_none() && self.matrix.take().is_none() {
             return;
         }
         let mut hashed = Hashed::new(self.rows.arity(), self.rows.len());
@@ -945,6 +1296,9 @@ impl Table {
     /// reads, so cores can ask at once.
     #[inline]
     pub(crate) fn has(&self, row: &[u32]) -> bool {
+        if let Some(matrix) = &self.matrix {
+            return matrix.has(row, false);
+        }
         match &self.bits {
             // Every row it has fits its bits.
             Some(bits) => bits.bit(row).is_some_and(|bit| bits.is_set(bit)),
@@ -990,6 +1344,15 @@ impl Table {
 
     /// Adds `row`: whether it's new.
     pub(crate) fn insert(&mut self, row: &[u32]) -> bool {
+        if let Some(matrix) = &mut self.matrix {
+            if let Some(new) = matrix.insert(row) {
+                if new {
+                    self.append(row);
+                }
+                return new;
+            }
+            self.give_up_bits();
+        }
         if let Some(bits) = &self.bits {
             if let Some(new) = bits.insert(row) {
                 if new {
@@ -1012,7 +1375,7 @@ impl Table {
     /// Makes room for `rows` more rows.
     fn reserve(&mut self, rows: usize) {
         self.rows.reserve(rows);
-        if self.bits.is_none() {
+        if self.bits.is_none() && self.matrix.is_none() {
             self.hashed.reserve(&self.rows, rows);
         }
         for chains in &mut self.chains {
@@ -1051,6 +1414,7 @@ impl Table {
         self.chains = Vec::new();
         self.hashed = Hashed::new(self.rows.arity(), 0);
         self.bits = None;
+        self.matrix = None;
     }
 }
 
@@ -1302,6 +1666,8 @@ pub(crate) struct Staged {
     /// its last commit drops the rows found before: for a relation that a stratum which
     /// isn't recursive derives, whose rules run once.
     collect: bool,
+    /// What a round stages into its relation's matrix, if it keeps one: the rows that fit.
+    matrix: Option<StagedMatrix>,
 }
 
 impl Staged {
@@ -1311,7 +1677,19 @@ impl Staged {
             hashed: Hashed::new(arity, 0),
             overflowed: false,
             collect: false,
+            matrix: None,
         }
+    }
+
+    /// Stages rows that fit `table`'s matrix, if it keeps one, into a matrix of its own.
+    pub(crate) fn stage_matrix(&mut self, table: &Table) {
+        self.matrix = table.matrix.as_ref().map(StagedMatrix::new);
+    }
+
+    /// What it stages into its relation's matrix, if that keeps one.
+    #[inline]
+    pub(crate) fn as_matrix(&mut self) -> Option<&mut StagedMatrix> {
+        self.matrix.as_mut()
     }
 
     /// Keeps every row its relation's bits don't fit, found again or not, from now on if
@@ -1324,6 +1702,15 @@ impl Staged {
     /// fit is marked in them now, so the round finds it new once.
     #[inline]
     pub(crate) fn stage(&mut self, table: &Table, row: &[u32]) -> bool {
+        if let (Some(matrix), Some(staged)) = (&table.matrix, &mut self.matrix) {
+            if let Some((row, bit)) = matrix.place(row) {
+                let had = matrix.row(row)[bit / 64] & (1 << (bit % 64)) != 0;
+                return staged.set(row, bit) && !had;
+            }
+            // Every row the table has fits its matrix: this one isn't among them.
+            self.overflowed = true;
+            return self.stage_hashed(table, row);
+        }
         if let Some(bits) = &table.bits {
             if let Some(new) = bits.insert(row) {
                 if new {
@@ -1426,6 +1813,10 @@ impl Staged {
 
     /// Stages `row`, known to be new to its relation and to what it staged.
     pub(crate) fn push_new(&mut self, row: &[u32]) {
+        debug_assert!(
+            self.matrix.is_none(),
+            "rows staged into a matrix are its bits"
+        );
         self.rows.push(row);
     }
 
@@ -1436,6 +1827,11 @@ impl Staged {
     /// Rows it collected ([`Staged::collect`]) are added once each, unless `table` has
     /// them: what finds them is sized for every row at once, so it never grows.
     pub(crate) fn commit_last(&mut self, table: &mut Table) {
+        // The rows that fit its matrix, then those that don't, which no row it has is.
+        if let (Some(matrix), Some(staged)) = (&mut table.matrix, &mut self.matrix) {
+            matrix.commit(staged, &mut table.rows);
+        }
+        self.matrix = None;
         let many = self.rows.len() >= PARALLEL_COMMIT && self.rows.arity() > 0;
         if self.collect
             && (table.bits.is_none() || self.overflowed)
@@ -1474,15 +1870,22 @@ impl Staged {
     /// table, kept, wouldn't for the smaller rounds after it.
     pub(crate) fn commit(&mut self, table: &mut Table) -> Range<usize> {
         let start = table.len();
-        if self.overflowed {
-            table.give_up_bits();
+        if let (Some(matrix), Some(staged)) = (&mut table.matrix, &mut self.matrix) {
+            matrix.commit(staged, &mut table.rows);
         }
+        if self.overflowed {
+            // The rows its matrix had, the round's among them, are found by hash from now.
+            table.give_up_bits();
+            self.matrix = None;
+        }
+        let unhashed = table.len();
         table.reserve(self.rows.len());
         table.rows.extend(&self.rows.numbers, self.rows.len());
         let end = table.len();
         let Table {
             rows,
             bits,
+            matrix,
             hashed,
             chains,
             ..
@@ -1492,8 +1895,8 @@ impl Staged {
                 chains.add(rows, u32::try_from(at).expect("fewer than 2^32 rows"));
             }
         }
-        if bits.is_none() {
-            for at in start..end {
+        if bits.is_none() && matrix.is_none() {
+            for at in unhashed..end {
                 hashed.insert_new(rows, hash_row(rows.row(at)), at);
             }
         }
@@ -1623,6 +2026,66 @@ mod tests {
         for row in [[999, 905], [0, 7], [3, 8]] {
             assert!(!table.insert(&row), "{row:?} is in");
         }
+    }
+
+    #[test]
+    fn a_matrix_commits_the_rows_ored_into_it_once_a_row_at_a_time() {
+        let firsts = Positions::of([5, 9, 2].into_iter(), 100).unwrap();
+        let mut table = Table::matrix([firsts, Positions::Below(130)]);
+        assert!(table.insert(&[5, 1]));
+        assert!(table.insert(&[5, 129]));
+        assert!(!table.insert(&[5, 1]));
+        let mut staged = Staged::new(2);
+        staged.stage_matrix(&table);
+        let matrix = table.as_matrix().unwrap();
+        let row = |number| matrix.row_of(number).unwrap();
+        let five = matrix.row(row(5)).to_vec();
+        staged.as_matrix().unwrap().or_row(row(9), &five);
+        assert!(staged.stage(&table, &[2, 64]));
+        assert!(!staged.stage(&table, &[2, 64]), "staged once");
+        assert!(!staged.stage(&table, &[5, 1]), "committed");
+        assert_eq!(staged.commit(&mut table), 2..5);
+        let rows: Vec<Vec<u32>> = table
+            .rows()
+            .each(0..table.len())
+            .map(<[u32]>::to_vec)
+            .collect();
+        // Committed a row of the matrix at a time, in their numbers' order.
+        assert_eq!(rows, [[5, 1], [5, 129], [2, 64], [9, 1], [9, 129]]);
+        let matrix = table.as_matrix().unwrap();
+        let row = |number| matrix.row_of(number).unwrap();
+        assert!(matrix.delta_row(row(5)).is_none(), "nothing new");
+        let added = |number| ones(matrix.delta_row(row(number)).unwrap()).collect::<Vec<_>>();
+        assert_eq!(added(9), [1, 129]);
+        assert_eq!(added(2), [64]);
+        assert_eq!(
+            ones(matrix.changed_columns()).collect::<Vec<_>>(),
+            [2, 9],
+            "the columns whose numbers' rows changed"
+        );
+        assert!(matrix.has(&[9, 129], true) && !matrix.has(&[5, 1], true));
+        // A row that doesn't fit its matrix gives it up.
+        let five = matrix.row(row(5)).to_vec();
+        staged.as_matrix().unwrap().or_row(row(2), &five);
+        assert!(staged.stage(&table, &[7, 3]), "7 has no row");
+        assert_eq!(staged.commit(&mut table), 5..8);
+        assert!(table.as_matrix().is_none(), "kept by hash from then on");
+        for row in [[5, 1], [2, 64], [9, 129], [2, 1], [2, 129], [7, 3]] {
+            assert!(!table.insert(&row), "{row:?} is in");
+        }
+    }
+
+    #[test]
+    fn a_matrix_of_whole_lines_starts_each_row_on_a_line() {
+        let table = Table::matrix([Positions::Below(10), Positions::Below(3804)]);
+        let matrix = table.as_matrix().unwrap();
+        for row in 0..10 {
+            let words = matrix.row(row);
+            assert_eq!(words.len(), 64, "60 words, to whole lines");
+            assert_eq!(words.as_ptr().addr() % LINE_BYTES, 0, "row {row}");
+        }
+        assert_eq!(Matrix::stride(1), 1);
+        assert_eq!(Matrix::stride(130), 4, "lines would more than double it");
     }
 
     #[test]

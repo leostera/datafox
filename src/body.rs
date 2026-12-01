@@ -59,6 +59,15 @@ enum Term {
 }
 
 impl Term {
+    /// How many times it reads `slot`.
+    fn mentions(&self, slot: usize) -> usize {
+        match self {
+            Self::Var(held) => usize::from(*held == slot),
+            Self::Call { left, right, .. } => left.mentions(slot) + right.mentions(slot),
+            Self::Const(_) | Self::Wildcard => 0,
+        }
+    }
+
     fn has_wildcard(&self) -> bool {
         match self {
             Self::Wildcard => true,
@@ -115,6 +124,16 @@ enum Clause {
 }
 
 impl Clause {
+    /// How many times it reads `slot`.
+    fn mentions(&self, slot: usize) -> usize {
+        match self {
+            Self::Atom { args, .. } | Self::Negated { args, .. } => {
+                args.iter().map(|arg| arg.mentions(slot)).sum()
+            }
+            Self::Test { left, right, .. } => left.mentions(slot) + right.mentions(slot),
+        }
+    }
+
     /// Whether it only keeps or drops what's bound: a builtin, or a negated atom.
     fn is_filter(&self) -> bool {
         !matches!(self, Self::Atom { .. })
@@ -217,6 +236,40 @@ impl Body {
         columns
     }
 
+    /// The positive atom of relation `number` whose second column, of two, holds `slot`,
+    /// which no other clause reads: the atom a head of `number` whose second term is
+    /// `slot` can take whole rows of. Its first column must be a constant, or a variable
+    /// another positive atom binds, so it can run last.
+    pub(crate) fn carried(&self, number: usize, slot: usize) -> Option<usize> {
+        if self
+            .clauses
+            .iter()
+            .map(|clause| clause.mentions(slot))
+            .sum::<usize>()
+            != 1
+        {
+            return None;
+        }
+        let at = self.clauses.iter().position(|clause| {
+            matches!(
+                clause,
+                Clause::Atom { source: Source::Derived(of), args, .. }
+                    if *of == number && matches!(args.as_slice(), [_, Term::Var(held)] if *held == slot)
+            )
+        })?;
+        let Clause::Atom { args, .. } = &self.clauses[at] else {
+            unreachable!("the clause found is an atom")
+        };
+        let keyed = match &args[0] {
+            Term::Const(_) => true,
+            Term::Var(key) => self.clauses.iter().enumerate().any(|(other, clause)| {
+                other != at && matches!(clause, Clause::Atom { .. }) && clause.mentions(*key) > 0
+            }),
+            Term::Wildcard | Term::Call { .. } => false,
+        };
+        keyed.then_some(at)
+    }
+
     /// `plan`'s clauses, in its order, each atom reading where `source` says its predicate
     /// is, and every slot read by its answers until [`Body::keeping`] says otherwise.
     pub(crate) fn lower(plan: &ExecutablePlan<'_>, source: &dyn Fn(&str) -> Source) -> Self {
@@ -303,19 +356,21 @@ impl Body {
     }
 
     /// The plan of the body for this evaluation: in the order `estimate` makes best, with
-    /// the atom at `delta` reading only the last round's tuples. Planned once per order.
+    /// the atom at `delta` reading only the last round's tuples, and the one at `last`, if
+    /// there's one, after every other. Planned once per order.
     ///
     /// # Errors
     /// If no order binds every clause's variables before it runs.
     pub(crate) fn plan(
         &self,
         delta: Option<usize>,
+        last: Option<usize>,
         prelude: &Prelude,
         estimate: &mut Estimate<'_>,
     ) -> Result<Arc<Plan>> {
         let key = PlanKey {
             delta,
-            picks: self.order(delta, estimate)?,
+            picks: self.order(delta, last, estimate)?,
         };
         let mut plans = self
             .plans
@@ -330,11 +385,17 @@ impl Body {
         Ok(plan)
     }
 
-    /// The positive atoms, in the order they run: see the module's documentation.
-    fn order(&self, delta: Option<usize>, estimate: &mut Estimate<'_>) -> Result<Vec<usize>> {
+    /// The positive atoms, in the order they run: see the module's documentation. The atom
+    /// at `last`, if there's one, runs after every other.
+    fn order(
+        &self,
+        delta: Option<usize>,
+        last: Option<usize>,
+        estimate: &mut Estimate<'_>,
+    ) -> Result<Vec<usize>> {
         let mut bound = vec![false; self.names.len()];
         let mut left: Vec<usize> = (0..self.clauses.len())
-            .filter(|&at| !self.clauses[at].is_filter())
+            .filter(|&at| !self.clauses[at].is_filter() && Some(at) != last)
             .collect();
         let mut rows: Vec<Option<usize>> = vec![None; self.clauses.len()];
         let mut rows_of = |at: usize| {
@@ -385,6 +446,7 @@ impl Body {
             }
             picks.push(at);
         }
+        picks.extend(last);
         Ok(picks)
     }
 
@@ -711,6 +773,24 @@ impl Atom {
             columns,
             prelude: prelude.facts().has(predicate),
             delta: false,
+        }
+    }
+
+    /// A step that tests whether its relation has a row whose first column is its own
+    /// first column's: what a body runs before the atom, as soon as that's bound.
+    pub(crate) fn first_exists(&self) -> Step {
+        let mut args = vec![Arg::Any; self.args.len()];
+        args[0] = self.args[0].clone();
+        Step::Scan {
+            atom: Self {
+                predicate: self.predicate.clone(),
+                source: self.source.clone(),
+                columns: self.columns & 1,
+                args,
+                prelude: self.prelude,
+                delta: self.delta,
+            },
+            exists: true,
         }
     }
 
