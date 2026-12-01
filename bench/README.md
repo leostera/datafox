@@ -16,9 +16,10 @@ build.
 | Engine | What runs | Version |
 |---|---|---|
 | `datafox` | `run-datafox`: facts into an `InMemoryStorage`, then `evaluate_in` | this repository |
-| `souffle` | Soufflé's interpreter, `souffle -j1 program.dl` | Homebrew `souffle` |
-| `souffle-compiled` | Soufflé's C++ (`souffle -g`), compiled with `c++ -O3`, run with `-j1` | Homebrew `souffle` |
-| `ascent` | `run-ascent`: the programs compiled in with `ascent!` | `Cargo.lock` |
+| `souffle` | Soufflé's interpreter, `souffle -jN program.dl` | `$SOUFFLE`, or `souffle` on the `PATH` |
+| `souffle-compiled` | Soufflé's C++ (`souffle -g`), compiled with `c++ -O3` and `$SOUFFLE_CXXFLAGS`, run with `-jN` | as `souffle` |
+| `ascent` | `run-ascent`: the programs compiled in with `ascent!`, on one thread | `Cargo.lock` |
+| `ascent-par` | `run-ascent-par`: the same programs, compiled in with `ascent_par!`, on a rayon pool of N | `Cargo.lock` |
 | `crepe` | `run-crepe`: the programs compiled in with `crepe!`; no aggregates | `Cargo.lock` |
 | `datafrog` | `run-datafrog`: the joins written by hand, for the recursive graph programs | `Cargo.lock` |
 | `nemo` | Nemo's `nmo`, from `$NMO` or the `PATH` | `nmo --version` |
@@ -71,7 +72,10 @@ wall time of one datafox column over each other engine's (`--against` picks anot
 column), with their geometric mean. Given several results files, it reads each file's
 engines as more columns, labelling an engine two files have by the commit each ran.
 
-Every engine runs on one thread. `souffle-compiled`'s `compileMs` is the one-off cost of
+Every engine runs on one thread unless `--threads N` (or `--threads all`, for every
+core) says otherwise. Then Soufflé runs with `-jN`, which uses one thread unless it was
+built with OpenMP (Homebrew's isn't), and the Rust runners get a rayon pool of N, which
+datafox's evaluator and `ascent-par` use. `souffle-compiled`'s `compileMs` is the one-off cost of
 compiling the program to a binary, not part of its runs. A run that takes longer than
 `--timeout` is killed and the point marked as timed out.
 
@@ -82,14 +86,39 @@ cd bench
 cargo gc build --release
 ./target/release/bench run --machine mac_studio            # everything, 5 runs each
 ./target/release/bench run --workloads tc-chain,reach --sizes s,m --engines datafox,souffle
+./target/release/bench run --engines datafox --threads all  # datafox on every core
 ./target/release/bench report results/<run>.json           # Markdown tables from a run
 ./target/release/bench report results/a.json results/b.json # b's engines as more columns
 ./target/release/oracle --cases 1000                       # datafox against Soufflé
 ```
 
-Soufflé must be on the `PATH` (`brew install souffle`). Homebrew's bottle has a second
-copy of Soufflé's headers in `include/souffle/souffle`, which breaks `souffle -o`; the
-harness compiles Soufflé's C++ itself against a copy of the headers without it.
+Soufflé must be on the `PATH` (`brew install souffle`), or `$SOUFFLE` must name it.
+Homebrew's bottle has a second copy of Soufflé's headers in `include/souffle/souffle`,
+which breaks `souffle -o`; the harness compiles Soufflé's C++ itself against a copy of the
+headers without it.
+
+Homebrew's Soufflé is built without OpenMP, so it runs on one thread whatever `-j` says. To
+compare engines on every core, build Soufflé with OpenMP and point the harness at it:
+
+```sh
+brew install libomp mcpp bison cmake
+curl -LO https://github.com/souffle-lang/souffle/archive/refs/tags/2.5.tar.gz
+tar xzf 2.5.tar.gz && cd souffle-2.5
+OMP=$(brew --prefix libomp)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$HOME/souffle-omp \
+  -DSOUFFLE_DOMAIN_64BIT=ON -DSOUFFLE_GIT=OFF -DSOUFFLE_ENABLE_TESTING=OFF \
+  -DBISON_EXECUTABLE=$(brew --prefix bison)/bin/bison \
+  -DOpenMP_CXX_FLAGS="-Xpreprocessor -fopenmp -I$OMP/include" -DOpenMP_CXX_LIB_NAMES=omp \
+  -DOpenMP_omp_LIBRARY=$OMP/lib/libomp.dylib
+cmake --build build -j && cmake --install build
+
+export SOUFFLE=$HOME/souffle-omp/bin/souffle
+export SOUFFLE_CXXFLAGS="-Xpreprocessor -fopenmp -I$OMP/include -L$OMP/lib -lomp"
+```
+
+`souffle --version` then lists `openmp` among its options, and results files say `with
+OpenMP` in Soufflé's version. A Soufflé with OpenMP needs `$SOUFFLE_CXXFLAGS` to compile
+its C++ with it too, or `souffle-compiled` fails rather than run on one thread.
 
 Each run writes `results/<timestamp>-<machine>-<commit>.json` after every point, so an
 interrupted run keeps what it measured. The file carries the schema version, the commit

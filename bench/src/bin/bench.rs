@@ -72,6 +72,8 @@ enum Engine {
     /// Soufflé's compiler: the program compiled to C++ and to a binary first.
     SouffleCompiled,
     Ascent,
+    /// Ascent's parallel evaluator, `ascent_par!`, on a rayon pool of `--threads`.
+    AscentPar,
     Crepe,
     Datafrog,
     /// Nemo's `nmo`, from `$NMO` or the `PATH`: reads the program when it runs.
@@ -86,6 +88,7 @@ const ENGINES: &[Engine] = &[
     Engine::Souffle,
     Engine::SouffleCompiled,
     Engine::Ascent,
+    Engine::AscentPar,
     Engine::Crepe,
     Engine::Datafrog,
     Engine::Nemo,
@@ -99,6 +102,7 @@ impl Engine {
             Self::Souffle => "souffle",
             Self::SouffleCompiled => "souffle-compiled",
             Self::Ascent => "ascent",
+            Self::AscentPar => "ascent-par",
             Self::Crepe => "crepe",
             Self::Datafrog => "datafrog",
             Self::Nemo => "nemo",
@@ -130,6 +134,7 @@ impl Engine {
         let name = match self {
             Self::Datafox => "run-datafox",
             Self::Ascent => "run-ascent",
+            Self::AscentPar => "run-ascent-par",
             Self::Crepe => "run-crepe",
             Self::Datafrog => "run-datafrog",
             Self::Ceiling => "run-ceiling",
@@ -178,17 +183,29 @@ fn prepare(engine: Engine, program: &Program, work: &Path) -> io::Result<Prepare
         prepared.timing = Some(timing);
         return Ok(prepared);
     }
+    if souffle_has_openmp()
+        && !souffle_cxxflags()
+            .iter()
+            .any(|flag| flag.contains("openmp"))
+    {
+        return Err(io::Error::other(
+            "Soufflé was built with OpenMP, but SOUFFLE_CXXFLAGS doesn't compile its C++ with it: \
+             set it to the flags that do, such as `-Xpreprocessor -fopenmp -I<libomp>/include \
+             -L<libomp>/lib -lomp` with Apple's compiler",
+        ));
+    }
     let includes = souffle_includes(work)?;
     let compile = |dl: &Path, binary: &Path| -> io::Result<f64> {
         let start = Instant::now();
         let cpp = binary.with_extension("cpp");
-        succeed(Command::new("souffle").arg("-g").arg(&cpp).arg(dl))?;
+        succeed(Command::new(souffle_binary()).arg("-g").arg(&cpp).arg(dl))?;
         // 64-bit numbers, as the interpreter has them.
         succeed(
             Command::new("c++")
                 .args(["-std=c++17", "-O3", "-DRAM_DOMAIN_SIZE=64", "-I"])
                 .arg(&includes)
                 .arg(&cpp)
+                .args(souffle_cxxflags())
                 .arg("-o")
                 .arg(binary),
         )?;
@@ -221,8 +238,12 @@ fn succeed(command: &mut Command) -> io::Result<()> {
 /// `include/souffle/souffle`, and a quoted include then finds both, so the copy leaves
 /// that one out.
 fn souffle_includes(work: &Path) -> io::Result<PathBuf> {
-    let binary = command_line("which", &["souffle"])
-        .ok_or_else(|| io::Error::other("souffle isn't on the PATH"))?;
+    let binary = match std::env::var_os("SOUFFLE") {
+        Some(binary) => PathBuf::from(binary),
+        None => command_line("which", &["souffle"])
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::other("souffle isn't on the PATH"))?,
+    };
     let binary = fs::canonicalize(binary)?;
     let installed = binary
         .parent()
@@ -230,7 +251,13 @@ fn souffle_includes(work: &Path) -> io::Result<PathBuf> {
         .map(|prefix| prefix.join("include").join("souffle"))
         .filter(|dir| dir.join("CompiledSouffle.h").exists())
         .ok_or_else(|| io::Error::other("no Soufflé headers next to its binary"))?;
-    let copy = work.join("souffle-include");
+    // One copy for each Soufflé: a run with another one doesn't compile against these.
+    let copy = work.join(format!("souffle-include-{:016x}", {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        installed.hash(&mut hasher);
+        hasher.finish()
+    }));
     if copy.join("souffle").join("CompiledSouffle.h").exists() {
         return Ok(copy);
     }
@@ -286,7 +313,7 @@ fn command(
         let mut command = match binary {
             Some(_) => Command::new(file),
             None => {
-                let mut command = Command::new("souffle");
+                let mut command = Command::new(souffle_binary());
                 command.arg(file);
                 command
             }
@@ -331,6 +358,35 @@ fn command(
 
 fn nemo_binary() -> PathBuf {
     std::env::var_os("NMO").map_or_else(|| PathBuf::from("nmo"), PathBuf::from)
+}
+
+/// Soufflé's `souffle`, from `$SOUFFLE` or the `PATH`: the interpreter, and what writes the
+/// C++ of `souffle-compiled`.
+fn souffle_binary() -> PathBuf {
+    std::env::var_os("SOUFFLE").map_or_else(|| PathBuf::from("souffle"), PathBuf::from)
+}
+
+/// What `souffle --version` says, if it runs.
+fn souffle_version_text() -> Option<String> {
+    command_line(&souffle_binary().to_string_lossy(), &["--version"])
+}
+
+/// Whether Soufflé was built with OpenMP, so that `-jN` runs it on N threads.
+fn souffle_has_openmp() -> bool {
+    souffle_version_text().is_some_and(|text| {
+        text.lines().any(|line| {
+            line.trim()
+                .strip_prefix("Options enabled:")
+                .is_some_and(|options| options.split_whitespace().any(|o| o == "openmp"))
+        })
+    })
+}
+
+/// More flags for compiling Soufflé's C++, from `$SOUFFLE_CXXFLAGS`: OpenMP's, for one.
+fn souffle_cxxflags() -> Vec<String> {
+    std::env::var("SOUFFLE_CXXFLAGS")
+        .map(|flags| flags.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default()
 }
 
 /// The output sizes and phases an engine's run printed: a runner's [`Report`], Soufflé's
@@ -923,7 +979,7 @@ fn notes(threads: usize) -> Vec<String> {
             format!(
                 "Engines may use {threads} threads: Soufflé with -j{threads} (no more than one \
                  unless it was built with OpenMP), the Rust runners with a rayon pool of \
-                 {threads}, which only datafox's evaluator uses."
+                 {threads}, which datafox's evaluator and ascent-par use."
             )
         },
         "Before a point is timed, the engine writes its outputs once, and they're compared, as \
@@ -1007,10 +1063,18 @@ fn engine_versions(engines: &[Engine]) -> BTreeMap<String, String> {
         }
         None
     };
-    let souffle = command_line("souffle", &["--version"]).and_then(|text| {
-        text.lines()
-            .find_map(|line| line.trim().strip_prefix("Version: ").map(str::to_owned))
-    });
+    let souffle = souffle_version_text()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.trim().strip_prefix("Version: ").map(str::to_owned))
+        })
+        .map(|version| {
+            if souffle_has_openmp() {
+                format!("{version}, with OpenMP")
+            } else {
+                version
+            }
+        });
     // A Rust runner is as fast as the compiler that built it.
     let built = |version: Option<String>| {
         version.map(|version| format!("{version}, built by {}", env!("BENCH_RUSTC")))
@@ -1023,11 +1087,20 @@ fn engine_versions(engines: &[Engine]) -> BTreeMap<String, String> {
             Engine::SouffleCompiled => {
                 let compiler = command_line("c++", &["--version"])
                     .and_then(|text| text.lines().next().map(str::to_owned));
+                let flags = souffle_cxxflags();
+                let flags = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!(", with {}", flags.join(" "))
+                };
                 souffle
                     .clone()
-                    .map(|v| format!("{v}, {}", compiler.unwrap_or_default()))
+                    .map(|v| format!("{v}, {}{flags}", compiler.unwrap_or_default()))
             }
             Engine::Ascent => built(locked("ascent")),
+            Engine::AscentPar => {
+                built(locked("ascent").map(|version| format!("{version}, ascent_par!")))
+            }
             Engine::Crepe => built(locked("crepe")),
             Engine::Datafrog => built(locked("datafrog")),
             Engine::Ceiling => built(Some(format!(
