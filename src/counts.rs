@@ -238,11 +238,9 @@ mod tests {
             assert!(counts[at % cores].add(&[key, number]));
         }
         let (ranges, largest) = Counts::finish(&counts, |key, count| [key, count]);
-        let rows: Vec<(u32, u32)> = ranges
-            .concat()
-            .chunks_exact(2)
-            .map(|row| (row[0], row[1]))
-            .collect();
+        let numbers = ranges.concat();
+        let (pairs, _) = numbers.as_chunks::<2>();
+        let rows: Vec<(u32, u32)> = pairs.iter().map(|&[key, count]| (key, count)).collect();
         assert_eq!(largest, rows.iter().map(|row| row.1).max().unwrap_or(0));
         rows
     }

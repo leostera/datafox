@@ -1458,7 +1458,10 @@ impl Evaluation<'_> {
                 let numbering = &mut self.numbering;
                 if largest >= NUMBERED {
                     // A count past the integers that are their own numbers is numbered.
-                    for row in counted.iter_mut().flat_map(|rows| rows.chunks_exact_mut(2)) {
+                    for row in counted
+                        .iter_mut()
+                        .flat_map(|rows| rows.as_chunks_mut::<2>().0)
+                    {
                         let count = &mut row[1 - key_at];
                         if *count >= NUMBERED {
                             *count = numbering.number(&Value::Integer(i64::from(*count)));
@@ -1481,7 +1484,8 @@ impl Evaluation<'_> {
                     if fresh {
                         staged.push_new_rows(rows, rows.len() / 2);
                     } else {
-                        stage_rows(rows.chunks_exact(2), table, staged, false);
+                        let (pairs, _) = rows.as_chunks::<2>();
+                        stage_rows(pairs.iter().map(|row| &row[..]), table, staged, false);
                     }
                 }
                 stage_rows(others.each(negative..others.len()), table, staged, fresh);
