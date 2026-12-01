@@ -817,6 +817,19 @@ impl Bits {
         }
         Some(word.fetch_or(mask, Ordering::Relaxed) & mask == 0)
     }
+
+    /// [`Bits::insert`] with a plain read and write: for a core that sets its words' bits
+    /// alone, as one staging a run's rows or a part of them does ([`Parts`]). Cores that
+    /// set the same word at once would lose each other's bits.
+    #[inline]
+    fn insert_alone(&self, row: &[u32]) -> Option<bool> {
+        let bit = self.bit(row)?;
+        let mask = 1 << (bit % 64);
+        let word = &self.words[bit / 64];
+        let had = word.load(Ordering::Relaxed);
+        word.store(had | mask, Ordering::Relaxed);
+        Some(had & mask == 0)
+    }
 }
 
 /// The bytes of a cache line of the cores datafox is tuned for: Apple's M-series'.
@@ -1720,7 +1733,7 @@ impl Table {
             self.give_up_bits();
         }
         if let Some(bits) = &self.bits {
-            if let Some(new) = bits.insert(row) {
+            if let Some(new) = bits.insert_alone(row) {
                 if new {
                     self.append(row);
                 }
@@ -2103,7 +2116,7 @@ impl Staged {
             return !matrix.has(row, false);
         }
         if let Some(bits) = &table.bits {
-            if let Some(new) = bits.insert(row) {
+            if let Some(new) = bits.insert_alone(row) {
                 if new {
                     self.rows.push(row);
                 }
@@ -2140,7 +2153,7 @@ impl Staged {
     #[inline]
     pub(crate) fn stage_found(&mut self, table: &Table, staged: &Staged, row: &[u32]) {
         if let Some(bits) = &table.bits {
-            if let Some(new) = bits.insert(row) {
+            if let Some(new) = bits.insert_alone(row) {
                 if new {
                     self.rows.push(row);
                 }
