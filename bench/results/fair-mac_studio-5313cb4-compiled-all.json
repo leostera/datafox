@@ -1,0 +1,451 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-01T21:28:07Z",
+  "git": {
+    "commit": "5313cb493d1d9021e66e9f4be1ea5e56c231dd43",
+    "dirty": false
+  },
+  "machine": {
+    "label": "mac_studio",
+    "os": "macOS 26.5",
+    "cpu": "Apple M1 Ultra",
+    "cores": 20,
+    "memoryBytes": 137438953472
+  },
+  "engines": {
+    "souffle": "2.5, with OpenMP",
+    "souffle-compiled": "2.5, with OpenMP, Apple clang version 21.0.0 (clang-2100.1.1.101), with -Xpreprocessor -fopenmp -I/opt/homebrew/opt/libomp/include -L/opt/homebrew/opt/libomp/lib -lomp"
+  },
+  "config": {
+    "workloads": [
+      "tc-chain",
+      "tc-random",
+      "reach",
+      "sg",
+      "andersen",
+      "unreachable",
+      "degrees",
+      "code"
+    ],
+    "sizes": [
+      "l"
+    ],
+    "engines": [
+      "souffle-compiled"
+    ],
+    "runs": 3,
+    "warmup": 1,
+    "threads": 20,
+    "timeoutS": 300,
+    "oracle": "souffle"
+  },
+  "notes": [
+    "Each run is one process: the engine reads the dataset's facts, evaluates the program, and prints each output's size. Wall time is from spawning it to reaping it, by the harness's monotonic clock; CPU time and peak RSS come from wait4.",
+    "Engines may use 20 threads: Soufflé with -j20 (no more than one unless it was built with OpenMP; souffle-compiled's C++ is written with -j20 too), the Rust runners with a rayon pool of 20, which datafox's evaluator and ascent-par use.",
+    "Before a point is timed, the engine writes its outputs once, and they're compared, as sets of rows, with the oracle's (Soufflé's interpreter, on one thread).",
+    "loadMs and evalMs are the Rust runners' own clocks around reading the facts and evaluating; Soufflé reports neither, so its wall time includes reading the program.",
+    "souffle-compiled's compileMs is compiling the program to a binary (souffle -o), done once and not part of its runs."
+  ],
+  "points": [
+    {
+      "workload": "tc-chain",
+      "size": "l",
+      "dataset": {
+        "kind": "chain",
+        "nodes": 2000
+      },
+      "inputRows": {
+        "edge": 1999,
+        "node": 2000,
+        "source": 10
+      },
+      "datasetFingerprint": "dd3af0ee9e2393e0",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "failed",
+        "message": "exit status 256: in file verify.dl [8:1-8:38] |    edge(y,z). |    path(x,y), | path(x,z) :-  | Segmentation violation signal in rule:"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "not run"
+      },
+      "sizes": {},
+      "compileMs": null,
+      "runs": []
+    },
+    {
+      "workload": "tc-random",
+      "size": "l",
+      "dataset": {
+        "edges": 4000,
+        "kind": "random",
+        "nodes": 2000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 4000,
+        "node": 2000,
+        "source": 10
+      },
+      "datasetFingerprint": "347ec4f0347f94a1",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "path": 2537886
+      },
+      "compileMs": 4018.5285420000005,
+      "runs": [
+        {
+          "wallMs": 340.30679200000003,
+          "userMs": 1562.483,
+          "sysMs": 238.592,
+          "maxRssBytes": 79446016,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 341.773416,
+          "userMs": 1613.917,
+          "sysMs": 231.578,
+          "maxRssBytes": 79233024,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 348.60170899999997,
+          "userMs": 1559.685,
+          "sysMs": 203.811,
+          "maxRssBytes": 79396864,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "reach",
+      "size": "l",
+      "dataset": {
+        "edges": 16000000,
+        "kind": "random",
+        "nodes": 4000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 16000000,
+        "node": 4000000,
+        "source": 10
+      },
+      "datasetFingerprint": "6d81528cf10095ec",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 3920341
+      },
+      "compileMs": 4051.6344999999997,
+      "runs": [
+        {
+          "wallMs": 15730.965832999998,
+          "userMs": 23081.01,
+          "sysMs": 639.573,
+          "maxRssBytes": 527810560,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 15784.575209,
+          "userMs": 22949.667,
+          "sysMs": 582.985,
+          "maxRssBytes": 527548416,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 15609.836874999999,
+          "userMs": 22794.065,
+          "sysMs": 537.302,
+          "maxRssBytes": 527581184,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "sg",
+      "size": "l",
+      "dataset": {
+        "depth": 11,
+        "kind": "binaryTree"
+      },
+      "inputRows": {
+        "parent": 4094
+      },
+      "datasetFingerprint": "7d42ab4968d43676",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "sg": 5588310
+      },
+      "compileMs": 4044.9641669999996,
+      "runs": [
+        {
+          "wallMs": 305.76258299999995,
+          "userMs": 834.568,
+          "sysMs": 130.4,
+          "maxRssBytes": 189628416,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 310.229916,
+          "userMs": 827.412,
+          "sysMs": 138.093,
+          "maxRssBytes": 189628416,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 306.555083,
+          "userMs": 851.994,
+          "sysMs": 140.454,
+          "maxRssBytes": 189595648,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "andersen",
+      "size": "l",
+      "dataset": {
+        "address_of": 4000,
+        "assign": 32000,
+        "kind": "pointers",
+        "load": 4000,
+        "seed": 14318320,
+        "store": 4000,
+        "variables": 40000
+      },
+      "inputRows": {
+        "addressOf": 4000,
+        "assign": 32000,
+        "load": 4000,
+        "store": 4000
+      },
+      "datasetFingerprint": "00fbbec53a94cac2",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "pointsTo": 3848658
+      },
+      "compileMs": 4231.227208,
+      "runs": [
+        {
+          "wallMs": 1322.126334,
+          "userMs": 11088.449,
+          "sysMs": 467.536,
+          "maxRssBytes": 110772224,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 1322.7181249999999,
+          "userMs": 10900.056,
+          "sysMs": 474.302,
+          "maxRssBytes": 111558656,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 1362.2185419999998,
+          "userMs": 10859.193,
+          "sysMs": 470.994,
+          "maxRssBytes": 110919680,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "unreachable",
+      "size": "l",
+      "dataset": {
+        "edges": 8000000,
+        "kind": "random",
+        "nodes": 4000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 8000000,
+        "node": 4000000,
+        "source": 10
+      },
+      "datasetFingerprint": "5ffaf6e4a3ff9dd9",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "reach": 3187638,
+        "unreachable": 812362
+      },
+      "compileMs": 4329.131166,
+      "runs": [
+        {
+          "wallMs": 8090.825499999999,
+          "userMs": 12134.568,
+          "sysMs": 529.372,
+          "maxRssBytes": 313606144,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 8264.36725,
+          "userMs": 12277.446,
+          "sysMs": 522.81,
+          "maxRssBytes": 313638912,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 7320.274458,
+          "userMs": 11492.554,
+          "sysMs": 562.01,
+          "maxRssBytes": 313851904,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "degrees",
+      "size": "l",
+      "dataset": {
+        "edges": 16000000,
+        "kind": "random",
+        "nodes": 4000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 16000000,
+        "node": 4000000,
+        "source": 10
+      },
+      "datasetFingerprint": "6d81528cf10095ec",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "maxout": 1,
+        "outdeg": 3926411
+      },
+      "compileMs": 4268.2489590000005,
+      "runs": [
+        {
+          "wallMs": 14566.544,
+          "userMs": 15871.74,
+          "sysMs": 319.876,
+          "maxRssBytes": 525500416,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 14615.875042000001,
+          "userMs": 15906.849,
+          "sysMs": 330.663,
+          "maxRssBytes": 525598720,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 15019.037875,
+          "userMs": 16297.639,
+          "sysMs": 308.711,
+          "maxRssBytes": 525615104,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "code",
+      "size": "l",
+      "dataset": {
+        "kind": "code",
+        "seed": 14318320,
+        "symbols": 2000000
+      },
+      "inputRows": {
+        "defined": 2000000,
+        "name": 2000000,
+        "uses": 6000000
+      },
+      "datasetFingerprint": "73d581137a73a587",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "same"
+      },
+      "sizes": {
+        "crossFile": 5999855,
+        "testName": 199690,
+        "unused": 99554
+      },
+      "compileMs": 5326.341584,
+      "runs": [
+        {
+          "wallMs": 15208.647458,
+          "userMs": 23108.362,
+          "sysMs": 528.464,
+          "maxRssBytes": 848805888,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 15082.891791,
+          "userMs": 22877.773,
+          "sysMs": 510.031,
+          "maxRssBytes": 849281024,
+          "loadMs": null,
+          "evalMs": null
+        },
+        {
+          "wallMs": 15010.576125,
+          "userMs": 22967.923,
+          "sysMs": 540.483,
+          "maxRssBytes": 847740928,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    }
+  ]
+}

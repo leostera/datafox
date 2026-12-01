@@ -7,11 +7,11 @@ edges of a graph, the symbols of a codebase or the variables of a program, and r
 that say what follows from them. Then you ask questions: what reaches what, what points
 to what, what's never used. datafox finds every answer, fast.
 
-- **Fast.** On one thread, at the largest size of each of our benchmarks, datafox is up
-  to 11.6× faster than the fastest of Soufflé, Ascent, Crepe, datafrog and Nemo, and at
-  worst level with it. On every core, it's 3–23× faster than they are on one
-  ([numbers](#performance)). It reads your program when it runs, so there's no code to
-  generate and no build step.
+- **Fast.** At the largest size of each of our benchmarks, datafox on one thread is up
+  to 7.4× faster than the fastest of Soufflé, Ascent, Crepe, datafrog and Nemo on any
+  number of threads, and at worst level with it. On 16 or 20 threads, it's 3.7× to
+  23.4× faster ([numbers](#performance)). It reads your program when it runs, so
+  there's no code to generate and no build step.
 - **Correct.** Before timing anything, every benchmark run checks datafox's answers
   against Soufflé's. An oracle also compares the two on thousands of random programs.
 - **Works on your data.** Load facts from tab-separated text on every core, 16 million
@@ -255,30 +255,33 @@ fn main() -> datafox::Result<()> {
 
 ## Performance
 
-Time to answer at the largest size of each benchmark, in ms. That's from starting the
-process to having the answer: reading the facts, evaluating the program, and printing how
+Time to answer at the largest size of each benchmark, in ms: from starting the process to
+having the answer, which is reading the facts, evaluating the program, and printing how
 many answers there are. Each time is the median of 3 runs on a Mac Studio (M1 Ultra, 20
-cores), at commit `3c55d32`, while the machine was also running other work.
+cores) that was also running other work. Every engine ran on one thread, and the ones that
+can use more ran on 16 and 20 too: Soufflé, built with OpenMP (compiled Soufflé on 20
+only), and Ascent, as `ascent_par!`. The table shows each other engine at its fastest, and
+datafox at the faster of 16 and 20 in the last column.
 
-| Benchmark, largest size | Fastest other engine, 1 thread | datafox, 1 thread | datafox, every core |
+| Benchmark, largest size | Fastest other engine | datafox, 1 thread | datafox, 16 or 20 threads |
 | --- | --- | --- | --- |
-| Transitive closure of a 2,000-node chain | 172.5, Ascent | 42.3, 4.1× faster | 42.9, 4.0× faster |
-| Transitive closure of a random graph, 2,000 nodes | 231.2, Ascent | 91.0, 2.5× faster | 73.7, 3.1× faster |
-| Reachability in a random graph, 4M nodes and 16M edges | 1,702.4, datafrog | 1,379.5, 1.2× faster | 188.5, 9.0× faster |
-| Same generation in a binary tree of depth 11 | 347.1, datafrog | 131.5, 2.6× faster | 68.5, 5.1× faster |
-| Andersen's points-to analysis, 40,000 variables | 2,062.3, Ascent | 178.2, 11.6× faster | 117.4, 17.6× faster |
-| Unreachable nodes, 4M nodes and 8M edges | 990.0, datafrog | 1,013.6, 1.0× slower | 155.1, 6.4× faster |
-| Out-degrees, a count and a max, 4M nodes | 3,382.3, Ascent | 604.7, 5.6× faster | 147.5, 22.9× faster |
-| Unused and cross-file symbols in code, 2M symbols | 3,794.6, Ascent | 2,917.5, 1.3× faster | 460.1, 8.2× faster |
+| Transitive closure of a 2,000-node chain | 172.5, Ascent on 1 thread | 42.3, 4.1× faster | 43.7, 3.9× faster |
+| Transitive closure of a random graph, 2,000 nodes | 231.2, Ascent on 1 thread | 91.0, 2.5× faster | 62.3, 3.7× faster |
+| Reachability in a random graph, 4M nodes and 16M edges | 1,702.4, datafrog on 1 thread | 1,379.5, 1.2× faster | 183.8, 9.3× faster |
+| Same generation in a binary tree of depth 11 | 306.6, compiled Soufflé on 20 threads | 131.5, 2.3× faster | 67.6, 4.5× faster |
+| Andersen's points-to analysis, 40,000 variables | 1,322.7, compiled Soufflé on 20 threads | 178.2, 7.4× faster | 90.2, 14.7× faster |
+| Unreachable nodes, 4M nodes and 8M edges | 990.0, datafrog on 1 thread | 1,013.6, 1.0× slower | 138.3, 7.2× faster |
+| Out-degrees, a count and a max, 4M nodes | 3,134.4, parallel Ascent on 20 threads | 604.7, 5.2× faster | 134.1, 23.4× faster |
+| Unused and cross-file symbols in code, 2M symbols | 3,794.6, Ascent on 1 thread | 2,917.5, 1.3× faster | 419.0, 9.1× faster |
 
-The other engines ran on one thread. Homebrew's Soufflé has no OpenMP, and Ascent, Crepe
-and datafrog ran their sequential evaluators. So the last column compares datafox on every
-core with the others on one, not like with like. Ascent, Crepe and datafrog compile each
-program into their binary, while datafox and Soufflé's interpreter read it when they run.
+Ascent, Crepe and datafrog compile each program into their binary, and compiled Soufflé
+into C++, while datafox and Soufflé's interpreter read it when they run. On 16 and 20
+threads, Soufflé couldn't run some of the benchmarks: it crashed. Nemo couldn't run
+Andersen's analysis within 5 minutes.
 
-At the smallest sizes, starting threads can cost more than it saves. The smallest random
-graph takes datafox 8.6 ms on one thread and 18.7 ms on every core. The smallest code
-benchmark takes datafox 39.4 ms on one thread, 1.1× slower than Ascent's 36.2.
+At the smallest sizes, starting threads can cost more than it saves: the smallest random
+graph takes datafox 8.6 ms on one thread and 15.7 ms on 16. The smallest code benchmark
+takes datafox 39.4 ms on one thread, 1.1× slower than Ascent's 36.2.
 [bench/README.md](bench/README.md) describes the benchmarks and how they're measured, and
 [bench/results](bench/results) has every engine's numbers at every size.
 
