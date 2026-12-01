@@ -1362,6 +1362,73 @@ impl Taken {
         true
     }
 
+    /// Takes the rows of `matrix` whose first numbers the bits of `words`, a row of it, are
+    /// (only those whose rows the last round added to, if `changed`) as rows whose first
+    /// number is `target`'s; only what the last round added to them, if `delta`: how many.
+    #[inline]
+    pub(crate) fn take_keys(
+        &mut self,
+        matrix: &Matrix,
+        target: u32,
+        words: &[u64],
+        changed: bool,
+        delta: bool,
+    ) -> usize {
+        let into = matrix.row_of(target);
+        let mask = matrix.changed_columns();
+        let mut took = 0;
+        for (at, &word) in words.iter().enumerate() {
+            let mut word = if changed { word & mask[at] } else { word };
+            while word != 0 {
+                let bit = at * 64 + word.trailing_zeros() as usize;
+                word &= word - 1;
+                let from = matrix.column_rows[bit];
+                // A key with no row has none to take, nor one the last round added none to.
+                if from == NO_POSITION || (delta && !changed && matrix.delta_row(from).is_none()) {
+                    continue;
+                }
+                match (into, delta) {
+                    (Some(into), false) => self.full.pairs.push((into, from)),
+                    (Some(into), true) => self.delta.pairs.push((into, from)),
+                    (None, _) => self.beyond.push((target, from, delta)),
+                }
+                took += 1;
+            }
+        }
+        took
+    }
+
+    /// Takes the row of `key` of `matrix` (what the last round added to it, if `delta`) as
+    /// rows whose first numbers the bits of `words`, a row of it, are: how many.
+    #[inline]
+    pub(crate) fn take_targets(
+        &mut self,
+        matrix: &Matrix,
+        words: &[u64],
+        key: u32,
+        delta: bool,
+    ) -> usize {
+        let Some(from) = matrix.row_of(key) else {
+            return 0;
+        };
+        if delta && matrix.delta_row(from).is_none() {
+            return 0;
+        }
+        let mut took = 0;
+        for bit in ones(words) {
+            let into = matrix.column_rows[bit];
+            if into == NO_POSITION {
+                self.beyond.push((matrix.column_number(bit), from, delta));
+            } else if delta {
+                self.delta.pairs.push((into, from));
+            } else {
+                self.full.pairs.push((into, from));
+            }
+            took += 1;
+        }
+        took
+    }
+
     /// Takes `row`, of two numbers.
     #[inline]
     pub(crate) fn push(&mut self, matrix: &Matrix, row: &[u32]) {
@@ -1985,14 +2052,14 @@ impl Staged {
         self.matrix = table.matrix.as_ref().map(StagedMatrix::new);
     }
 
-    /// Stages the row of `key` of `table`'s matrix (what the last round added to it, if
-    /// `delta`) as rows whose first number is `target`'s: whether it has any.
+    /// What it takes of its relation's matrix, one row at a time.
     #[inline]
-    pub(crate) fn take(&mut self, table: &Table, target: u32, key: u32, delta: bool) -> bool {
-        let (Some(matrix), Some(staged)) = (&table.matrix, &mut self.matrix) else {
-            unreachable!("rows are taken whole of a matrix, into one")
-        };
-        staged.own.take(matrix, target, key, delta)
+    pub(crate) fn taken(&mut self) -> &mut Taken {
+        &mut self
+            .matrix
+            .as_mut()
+            .expect("rows are taken whole of a matrix, into one")
+            .own
     }
 
     /// Stages what cores took of its relation's matrix.
@@ -2357,10 +2424,16 @@ mod tests {
         assert!(!table.insert(&[5, 1]));
         let mut staged = Staged::new(2);
         staged.stage_matrix(&table);
-        assert!(staged.take(&table, 9, 5, false), "5's row into 9's");
-        assert!(!staged.take(&table, 9, 3, false), "3 has no row");
         assert!(
-            !staged.take(&table, 9, 5, true),
+            staged.taken().take(table.as_matrix().unwrap(), 9, 5, false),
+            "5's row into 9's"
+        );
+        assert!(
+            !staged.taken().take(table.as_matrix().unwrap(), 9, 3, false),
+            "3 has no row"
+        );
+        assert!(
+            !staged.taken().take(table.as_matrix().unwrap(), 9, 5, true),
             "nothing the last round added"
         );
         assert!(staged.stage(&table, &[2, 64]));
@@ -2388,10 +2461,10 @@ mod tests {
         assert!(matrix.has(&[9, 129], true) && !matrix.has(&[5, 1], true));
         // Many rows taken, of what the last round added, on every core if it has many.
         for _ in 0..PARALLEL_WORDS {
-            assert!(staged.take(&table, 5, 2, true));
+            assert!(staged.taken().take(table.as_matrix().unwrap(), 5, 2, true));
         }
         // A row that doesn't fit its matrix gives it up: 7 has no row.
-        assert!(staged.take(&table, 7, 2, true));
+        assert!(staged.taken().take(table.as_matrix().unwrap(), 7, 2, true));
         assert_eq!(staged.commit(&mut table), 5..7);
         assert!(table.as_matrix().is_none(), "kept by hash from then on");
         let added: Vec<&[u32]> = table.rows().each(5..7).collect();
