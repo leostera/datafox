@@ -17,7 +17,7 @@ build.
 |---|---|---|
 | `datafox` | `run-datafox`: facts into an `InMemoryStorage`, then `evaluate_in` | this repository |
 | `souffle` | Soufflé's interpreter, `souffle -jN program.dl` | `$SOUFFLE`, or `souffle` on the `PATH` |
-| `souffle-compiled` | Soufflé's C++ (`souffle -g`), compiled with `c++ -O3` and `$SOUFFLE_CXXFLAGS`, run with `-jN` | as `souffle` |
+| `souffle-compiled` | Soufflé's C++ (`souffle -jN -g`), compiled with `c++ -O3` and `$SOUFFLE_CXXFLAGS`, run with `-jN` | as `souffle` |
 | `ascent` | `run-ascent`: the programs compiled in with `ascent!`, on one thread | `Cargo.lock` |
 | `ascent-par` | `run-ascent-par`: the same programs, compiled in with `ascent_par!`, on a rayon pool of N | `Cargo.lock` |
 | `crepe` | `run-crepe`: the programs compiled in with `crepe!`; no aggregates | `Cargo.lock` |
@@ -25,7 +25,9 @@ build.
 | `nemo` | Nemo's `nmo`, from `$NMO` or the `PATH` | `nmo --version` |
 | `ceiling` | `run-ceiling`: not an engine, each workload by hand over dense numbers, bitsets and grouped arrays | this repository |
 
-Soufflé's interpreter is the oracle: every other engine's answers are compared with its.
+Soufflé's interpreter, on one thread, is the oracle: every engine's answers are compared
+with its. With 16 or 20 threads on a Mac Studio, Soufflé 2.5's interpreter sometimes
+crashes with a segmentation fault; on one, it never has.
 
 ## Workloads
 
@@ -52,7 +54,7 @@ results file records each dataset's row counts and fingerprint.
 
 For each workload, size and engine, the harness:
 
-1. runs the oracle once, writing its outputs;
+1. runs the oracle once, on one thread, writing its outputs;
 2. runs the engine once, writing its outputs, and compares them with the oracle's as sets
    of rows: a point whose answers differ is marked, and its timings aren't a result;
 3. runs the engine `--warmup` times unmeasured, then `--runs` times measured, each run a
@@ -75,7 +77,8 @@ engines as more columns, labelling an engine two files have by the commit each r
 Every engine runs on one thread unless `--threads N` (or `--threads all`, for every
 core) says otherwise. Then Soufflé runs with `-jN`, which uses one thread unless it was
 built with OpenMP (Homebrew's isn't), and the Rust runners get a rayon pool of N, which
-datafox's evaluator and `ascent-par` use. `souffle-compiled`'s `compileMs` is the one-off cost of
+datafox's evaluator and `ascent-par` use. `souffle-compiled`'s C++ is written with `-jN`
+too: Soufflé only writes parallel loops when `-j` isn't 1. `souffle-compiled`'s `compileMs` is the one-off cost of
 compiling the program to a binary, not part of its runs. A run that takes longer than
 `--timeout` is killed and the point marked as timed out.
 

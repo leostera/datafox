@@ -31,6 +31,16 @@ use rustc_hash::FxHashSet;
 /// The engine every other engine's answers are compared with.
 const ORACLE: Engine = Engine::Souffle;
 
+/// The oracle runs on one thread, whatever the run's threads: with 16 or 20 on mac_studio,
+/// Soufflé 2.5's interpreter sometimes crashes with a segmentation fault.
+const ORACLE_THREADS: usize = 1;
+
+/// Where the oracle writes its outputs for the point in `point_dir`: apart from the
+/// engines', since Soufflé's interpreter is an engine too.
+fn oracle_dir(point_dir: &Path) -> PathBuf {
+    point_dir.join("oracle")
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let outcome = match args.next().as_deref() {
@@ -154,7 +164,7 @@ struct Prepared {
 }
 
 /// Prepares `engine` to run `program`, under `work`.
-fn prepare(engine: Engine, program: &Program, work: &Path) -> io::Result<Prepared> {
+fn prepare(engine: Engine, program: &Program, work: &Path, threads: usize) -> io::Result<Prepared> {
     let mut prepared = Prepared {
         verify: None,
         timing: None,
@@ -198,7 +208,16 @@ fn prepare(engine: Engine, program: &Program, work: &Path) -> io::Result<Prepare
     let compile = |dl: &Path, binary: &Path| -> io::Result<f64> {
         let start = Instant::now();
         let cpp = binary.with_extension("cpp");
-        succeed(Command::new(souffle_binary()).arg("-g").arg(&cpp).arg(dl))?;
+        // Soufflé decides which loops run in parallel as it writes the C++, and only when
+        // `-j` isn't 1: written with `-j1`, the binary runs on one thread whatever its own
+        // `-j` says.
+        succeed(
+            Command::new(souffle_binary())
+                .arg(format!("-j{threads}"))
+                .arg("-g")
+                .arg(&cpp)
+                .arg(dl),
+        )?;
         // 64-bit numbers, as the interpreter has them.
         succeed(
             Command::new("c++")
@@ -695,16 +714,15 @@ fn run(options: Options) -> io::Result<()> {
         let program = workload.program;
         let (facts, manifest) = data::ensure(&data_root, dataset)?;
         let point_dir = work.join(format!("{}-{size}", workload.name));
-        let oracle_dir = point_dir.join(ORACLE.name());
         let oracle = answers(
             ORACLE,
             program,
             &facts,
-            &oracle_dir,
+            &oracle_dir(&point_dir),
             &work,
             &mut prepared,
             options.timeout,
-            options.threads,
+            ORACLE_THREADS,
         )?;
         for &engine in &options.engines {
             done += 1;
@@ -737,6 +755,7 @@ enum Answers {
 }
 
 /// Runs `engine` once, writing its outputs to `out`.
+#[allow(clippy::too_many_arguments)]
 fn answers(
     engine: Engine,
     program: &'static Program,
@@ -747,7 +766,7 @@ fn answers(
     timeout: Duration,
     threads: usize,
 ) -> io::Result<Answers> {
-    let ready = match prepared_for(engine, program, work, prepared) {
+    let ready = match prepared_for(engine, program, work, prepared, threads) {
         Ok(ready) => ready,
         Err(error) => return Ok(Answers::Failed(error.to_string())),
     };
@@ -773,16 +792,18 @@ fn answers(
     })
 }
 
+/// `engine` prepared for `program`, once a run: a run has one number of threads.
 fn prepared_for<'p>(
     engine: Engine,
     program: &'static Program,
     work: &Path,
     prepared: &'p mut BTreeMap<(&'static str, &'static str), Prepared>,
+    threads: usize,
 ) -> io::Result<&'p Prepared> {
     match prepared.entry((engine.name(), program.name)) {
         std::collections::btree_map::Entry::Occupied(ready) => Ok(ready.into_mut()),
         std::collections::btree_map::Entry::Vacant(slot) => {
-            Ok(slot.insert(prepare(engine, program, work)?))
+            Ok(slot.insert(prepare(engine, program, work, threads)?))
         }
     }
 }
@@ -827,7 +848,7 @@ fn measure_point(
 
     // Its answers first: a run whose answers are wrong isn't worth timing.
     let engine_dir = point_dir.join(engine.name());
-    if engine == ORACLE {
+    if engine == ORACLE && options.threads == ORACLE_THREADS {
         point.verification = Verification::Oracle;
         match oracle {
             Answers::Failed(message) => {
@@ -860,9 +881,7 @@ fn measure_point(
             Answers::Written(sizes) => {
                 point.sizes = sizes;
                 point.verification = match oracle {
-                    Answers::Written(_) => {
-                        compare(program, &point_dir.join(ORACLE.name()), &engine_dir)?
-                    }
+                    Answers::Written(_) => compare(program, &oracle_dir(point_dir), &engine_dir)?,
                     Answers::Failed(why) => Verification::NotChecked {
                         why: format!("the oracle failed: {why}"),
                     },
@@ -871,7 +890,7 @@ fn measure_point(
         }
     }
 
-    let ready = prepared_for(engine, program, work, prepared)?;
+    let ready = prepared_for(engine, program, work, prepared, options.threads)?;
     point.compile_ms = ready.compile_ms;
     for round in 0..options.warmup + options.runs {
         let measured = measure(
@@ -978,12 +997,13 @@ fn notes(threads: usize) -> Vec<String> {
         } else {
             format!(
                 "Engines may use {threads} threads: Soufflé with -j{threads} (no more than one \
-                 unless it was built with OpenMP), the Rust runners with a rayon pool of \
-                 {threads}, which datafox's evaluator and ascent-par use."
+                 unless it was built with OpenMP; souffle-compiled's C++ is written with \
+                 -j{threads} too), the Rust runners with a rayon pool of {threads}, which \
+                 datafox's evaluator and ascent-par use."
             )
         },
         "Before a point is timed, the engine writes its outputs once, and they're compared, as \
-         sets of rows, with the oracle's (Soufflé's interpreter)."
+         sets of rows, with the oracle's (Soufflé's interpreter, on one thread)."
             .into(),
         "loadMs and evalMs are the Rust runners' own clocks around reading the facts and \
          evaluating; Soufflé reports neither, so its wall time includes reading the program."
