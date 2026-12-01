@@ -177,7 +177,13 @@ fn generate(seed: u64) -> Case {
     for head in inputs..inputs + derived {
         for _ in 0..1 + rng.below(3) {
             let readable = if negation { head + 1 } else { inputs + derived };
-            rules.push(rule(&mut rng, &arities, head, readable, negation));
+            let shaped = rng
+                .one_in(3)
+                .then(|| row_rule(&mut rng, &arities, head, readable));
+            match shaped.flatten() {
+                Some(rule) => rules.push(rule),
+                None => rules.push(rule(&mut rng, &arities, head, readable, negation)),
+            }
         }
     }
     let facts = (0..inputs)
@@ -197,6 +203,75 @@ fn generate(seed: u64) -> Case {
         rules,
         facts,
     }
+}
+
+/// A rule for `head`, of two columns, in one of the shapes a points-to analysis has: its
+/// head takes whole rows of its own relation, which datafox ORs as rows of bits. Its other
+/// atoms read relations `0..readable` of two columns, or its own. `None` for a head of
+/// another arity.
+fn row_rule(rng: &mut Rng, arities: &[usize], head: usize, readable: usize) -> Option<Rule> {
+    if arities[head] != 2 {
+        return None;
+    }
+    // The head's own relation is among them: it reads itself.
+    let pairs: Vec<usize> = (0..readable).filter(|&r| arities[r] == 2).collect();
+    let other = |rng: &mut Rng| pairs[rng.below(pairs.len() as u64) as usize];
+    let (a, b, x, y) = (Term::Var(0), Term::Var(1), Term::Var(2), Term::Var(3));
+    let atom = |relation: usize, terms: [&Term; 2]| {
+        Literal::Positive(Atom {
+            relation,
+            terms: terms.into_iter().cloned().collect(),
+        })
+    };
+    let (terms, body) = match rng.below(5) {
+        // h(A, B) :- r(A, X), h(X, B).
+        0 => (
+            [&a, &b],
+            vec![atom(other(rng), [&a, &x]), atom(head, [&x, &b])],
+        ),
+        // h(A, B) :- r(A, X), h(X, Y), h(Y, B).
+        1 => (
+            [&a, &b],
+            vec![
+                atom(other(rng), [&a, &x]),
+                atom(head, [&x, &y]),
+                atom(head, [&y, &b]),
+            ],
+        ),
+        // h(Y, B) :- r(A, X), h(A, Y), h(X, B).
+        2 => (
+            [&y, &b],
+            vec![
+                atom(other(rng), [&a, &x]),
+                atom(head, [&a, &y]),
+                atom(head, [&x, &b]),
+            ],
+        ),
+        // h(A, B) :- h(A, X), h(X, B).
+        3 => ([&a, &b], vec![atom(head, [&a, &x]), atom(head, [&x, &b])]),
+        // h(c, B) :- r(d, X), h(X, B).
+        _ => {
+            let (c, d) = (
+                Term::Const(rng.below(DOMAIN as u64) as i64),
+                Term::Const(rng.below(DOMAIN as u64) as i64),
+            );
+            let body = vec![atom(other(rng), [&d, &x]), atom(head, [&x, &b])];
+            return Some(Rule {
+                head: Atom {
+                    relation: head,
+                    terms: vec![c, b.clone()],
+                },
+                body,
+            });
+        }
+    };
+    Some(Rule {
+        head: Atom {
+            relation: head,
+            terms: terms.into_iter().cloned().collect(),
+        },
+        body,
+    })
 }
 
 /// A rule for `head`, whose positive atoms read relations `0..readable` and whose negated
