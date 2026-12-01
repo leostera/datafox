@@ -856,6 +856,11 @@ impl Lines {
     fn get_mut(&mut self, range: Range<usize>) -> &mut [u64] {
         &mut self.words[self.offset + range.start..self.offset + range.end]
     }
+
+    /// The first `len` words, from the first line.
+    fn all_mut(&mut self, len: usize) -> &mut [u64] {
+        &mut self.words[self.offset..self.offset + len]
+    }
 }
 
 /// The positions of the bits set in `words`, in order.
@@ -957,6 +962,23 @@ impl Matrix {
         &self.changed_columns
     }
 
+    /// The first numbers of the rows the last round committed bits to, in order.
+    #[inline]
+    pub(crate) fn changed_numbers(&self) -> impl Iterator<Item = u32> + '_ {
+        ones(&self.changed).map(|row| {
+            self.rows
+                .number(u32::try_from(row).expect("fewer than 2^32 rows"))
+        })
+    }
+
+    /// How many rows the last round committed bits to.
+    pub(crate) fn changed_rows(&self) -> usize {
+        self.changed
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
+
     /// The row of `number`, of the first column: `None` if no row of the relation has it.
     #[inline]
     pub(crate) fn row_of(&self, number: u32) -> Option<u32> {
@@ -1027,54 +1049,120 @@ impl Matrix {
         Some(new)
     }
 
-    /// Commits what `staged` has that it doesn't: its bits are set, they're the delta the
-    /// next round reads, and a row of numbers is added to `rows` for each, a row of the
-    /// matrix at a time, in order. Empties `staged`.
+    /// Commits what `staged` took: the rows it ORed whole and the bits it set, those of
+    /// them it doesn't have. Their bits are set, they're the delta the next round reads,
+    /// and a row of numbers is added to `rows` for each, a row of the matrix at a time, in
+    /// order. Empties `staged`.
+    ///
+    /// What was taken is ORed from the rows as the round read them, then committed: each a
+    /// pass with a part of the rows on each core, if the words taken are many.
     fn commit(&mut self, staged: &mut StagedMatrix, rows: &mut Rows) {
+        let mut taken = std::mem::take(&mut staged.taken);
+        taken.push(std::mem::take(&mut staged.own));
+        let stride = self.stride;
+        let words = taken.iter().map(Taken::words).sum::<usize>() * stride;
+        let cores = rayon::current_num_threads();
+        let parallel = cores > 1 && words >= PARALLEL_WORDS;
+        let parts = MatrixParts::new(self.rows.len(), if parallel { cores * 2 } else { 1 });
+        if parallel {
+            taken.par_iter_mut().for_each(|taken| taken.group(&parts));
+        } else {
+            taken.iter_mut().for_each(|taken| taken.group(&parts));
+        }
+        let len = self.rows.len() * stride;
+        let (per, bitmap) = (parts.rows * stride, parts.rows / 64);
+        let matrix = &*self;
+        let or_part = |part: usize, words: &mut [u64], marked: &mut [u64]| {
+            let first = part * parts.rows;
+            let mut row = |into: u32| {
+                let at = into as usize - first;
+                marked[at / 64] |= 1 << (at % 64);
+                at * stride..(at + 1) * stride
+            };
+            for taken in &taken {
+                for &(into, from) in taken.full.of(part) {
+                    or(&mut words[row(into)], matrix.row(from));
+                }
+                for &(into, from) in taken.delta.of(part) {
+                    or(&mut words[row(into)], matrix.delta.get(matrix.words(from)));
+                }
+                for &(into, bit) in taken.bits.of(part) {
+                    words[row(into).start + bit as usize / 64] |= 1 << (bit % 64);
+                }
+            }
+        };
+        if parallel {
+            staged
+                .words
+                .all_mut(len)
+                .par_chunks_mut(per)
+                .zip(staged.marked.par_chunks_mut(bitmap))
+                .enumerate()
+                .for_each(|(part, (words, marked))| or_part(part, words, marked));
+        } else {
+            or_part(0, staged.words.all_mut(len), &mut staged.marked);
+        }
+        drop(taken);
         let Self {
             rows: numbers,
             columns,
-            stride,
             full,
             delta,
             changed,
             column_rows,
             changed_columns,
+            ..
         } = self;
-        let stride = *stride;
-        // The last round's delta goes.
-        for row in ones(changed) {
-            delta.get_mut(row * stride..(row + 1) * stride).fill(0);
+        let positions = [&*numbers, &*columns];
+        if parallel {
+            if staged.found.len() < parts.count {
+                staged.found.resize_with(parts.count, Vec::new);
+            }
+            let found = &mut staged.found[..parts.count];
+            full.all_mut(len)
+                .par_chunks_mut(per)
+                .zip(delta.all_mut(len).par_chunks_mut(per))
+                .zip(staged.words.all_mut(len).par_chunks_mut(per))
+                .zip(changed.par_chunks_mut(bitmap))
+                .zip(staged.marked.par_chunks_mut(bitmap))
+                .zip(found.par_iter_mut())
+                .enumerate()
+                .for_each(
+                    |(at, (((((full, delta), staged), changed), marked), found))| {
+                        let words = CommitWords {
+                            full,
+                            delta,
+                            staged,
+                            changed,
+                            marked,
+                        };
+                        found.clear();
+                        let mut push = |row: [u32; 2]| found.extend(row);
+                        commit_rows(at * parts.rows, stride, words, positions, &mut push);
+                    },
+                );
+            // Each part's rows, after the part's before it.
+            let added: usize = found.iter().map(Vec::len).sum();
+            let mut rest = rows.grow(added / 2);
+            let mut into = Vec::with_capacity(found.len());
+            for found in found.iter() {
+                let (part, after) = rest.split_at_mut(found.len());
+                into.push(part);
+                rest = after;
+            }
+            into.into_par_iter()
+                .zip(found.par_iter())
+                .for_each(|(into, found)| into.copy_from_slice(found));
+        } else {
+            let words = CommitWords {
+                full: full.all_mut(len),
+                delta: delta.all_mut(len),
+                staged: staged.words.all_mut(len),
+                changed,
+                marked: &mut staged.marked,
+            };
+            commit_rows(0, stride, words, positions, &mut |row| rows.push(&row));
         }
-        changed.fill(0);
-        let StagedMatrix { words, marked, .. } = staged;
-        for row in ones(marked) {
-            let range = row * stride..(row + 1) * stride;
-            let delta = delta.get_mut(range.clone());
-            let mut any = 0;
-            for ((staged, full), delta) in words
-                .get_mut(range.clone())
-                .iter_mut()
-                .zip(full.get_mut(range))
-                .zip(delta.iter_mut())
-            {
-                let new = *staged & !*full;
-                *full |= new;
-                *delta = new;
-                *staged = 0;
-                any |= new;
-            }
-            if any == 0 {
-                continue;
-            }
-            changed[row / 64] |= 1 << (row % 64);
-            let number = numbers.number(u32::try_from(row).expect("fewer than 2^32 rows"));
-            for bit in ones(delta) {
-                let column = u32::try_from(bit).expect("fewer than 2^32 columns");
-                rows.push(&[number, columns.number(column)]);
-            }
-        }
-        marked.fill(0);
         changed_columns.fill(0);
         for (bit, &row) in column_rows.iter().enumerate() {
             let at = row as usize;
@@ -1085,47 +1173,258 @@ impl Matrix {
     }
 }
 
-/// The bits a round stages into a [`Matrix`], laid out as the matrix's: a core ORs a whole
-/// row into one of them, and whether a bit is new is found once, when it's committed.
+/// The fewest words of rows a round staged into a matrix that cores commit at once: 4 MiB.
+const PARALLEL_WORDS: usize = 1 << 19;
+
+/// ORs `from` into `into`, a word at a time: the compiler ORs several at once.
+#[inline]
+fn or(into: &mut [u64], from: &[u64]) {
+    for (into, &from) in into.iter_mut().zip(from) {
+        *into |= from;
+    }
+}
+
+/// The words of some rows of a matrix, from the first of a part: of its three copies, and
+/// a bit for each row of whether the last round changed it and whether the round staged it.
+struct CommitWords<'w> {
+    full: &'w mut [u64],
+    delta: &'w mut [u64],
+    staged: &'w mut [u64],
+    changed: &'w mut [u64],
+    marked: &'w mut [u64],
+}
+
+/// Commits the rows of `words`, from row `first` of a matrix of rows `stride` words
+/// apart, whose first and second columns hold the numbers of `positions`: hands `push` a
+/// row of numbers for each bit new to them, in order.
+fn commit_rows(
+    first: usize,
+    stride: usize,
+    words: CommitWords<'_>,
+    positions: [&Positions; 2],
+    push: &mut impl FnMut([u32; 2]),
+) {
+    let CommitWords {
+        full,
+        delta,
+        staged,
+        changed,
+        marked,
+    } = words;
+    let [numbers, columns] = positions;
+    // The last round's delta goes.
+    for row in ones(changed) {
+        delta[row * stride..(row + 1) * stride].fill(0);
+    }
+    changed.fill(0);
+    for row in ones(marked) {
+        let range = row * stride..(row + 1) * stride;
+        let mut any = 0;
+        for ((staged, full), delta) in staged[range.clone()]
+            .iter_mut()
+            .zip(&mut full[range.clone()])
+            .zip(&mut delta[range.clone()])
+        {
+            let new = *staged & !*full;
+            *full |= new;
+            *delta = new;
+            *staged = 0;
+            any |= new;
+        }
+        if any == 0 {
+            continue;
+        }
+        changed[row / 64] |= 1 << (row % 64);
+        let number = numbers.number(u32::try_from(first + row).expect("fewer than 2^32 rows"));
+        for bit in ones(&delta[range]) {
+            let column = u32::try_from(bit).expect("fewer than 2^32 columns");
+            push([number, columns.number(column)]);
+        }
+    }
+    marked.fill(0);
+}
+
+/// How the rows of a matrix are split into parts that cores stage and commit at once, one
+/// each: whole words of its bitmaps of rows, so no two cores write the same word.
+#[derive(Debug, Clone, Copy)]
+struct MatrixParts {
+    /// The rows of each part, a multiple of 64.
+    rows: usize,
+    count: usize,
+}
+
+impl MatrixParts {
+    fn new(rows: usize, count: usize) -> Self {
+        let per = rows.div_ceil(count.max(1)).next_multiple_of(64).max(64);
+        Self {
+            rows: per,
+            count: rows.div_ceil(per).max(1),
+        }
+    }
+
+    /// The part row `row` is in.
+    #[inline]
+    fn of(&self, row: u32) -> usize {
+        row as usize / self.rows
+    }
+}
+
+/// Pairs of a row of a matrix and another number, in the order found until they're put
+/// together by the part of the matrix their rows are in.
+#[derive(Debug, Default)]
+struct Pairs {
+    pairs: Vec<(u32, u32)>,
+    /// Where each part's pairs start, and the last's end: empty until they're put together.
+    starts: Vec<usize>,
+}
+
+impl Pairs {
+    fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    /// Puts the pairs together by the part of `parts` their rows are in, each part's in
+    /// the order found: a counting sort.
+    fn group(&mut self, parts: &MatrixParts) {
+        self.starts.clear();
+        if parts.count == 1 {
+            self.starts.extend([0, self.pairs.len()]);
+            return;
+        }
+        self.starts.resize(parts.count + 1, 0);
+        for &(row, _) in &self.pairs {
+            self.starts[parts.of(row) + 1] += 1;
+        }
+        for part in 0..parts.count {
+            self.starts[part + 1] += self.starts[part];
+        }
+        let mut next = self.starts.clone();
+        let mut grouped = vec![(0, 0); self.pairs.len()];
+        for &pair in &self.pairs {
+            let at = &mut next[parts.of(pair.0)];
+            grouped[*at] = pair;
+            *at += 1;
+        }
+        self.pairs = grouped;
+    }
+
+    /// The pairs of part `part`, once put together.
+    #[inline]
+    fn of(&self, part: usize) -> &[(u32, u32)] {
+        &self.pairs[self.starts[part]..self.starts[part + 1]]
+    }
+}
+
+/// What a round found of rows of a relation kept as a matrix, on one core: what its
+/// commit ORs and sets, a part of the matrix on each core.
+#[derive(Debug, Default)]
+pub(crate) struct Taken {
+    /// Rows of the matrix ORed whole into rows of it, as they were before the round: the
+    /// row into, the row from.
+    full: Pairs,
+    /// What the last round added to rows of the matrix, ORed whole into rows of it.
+    delta: Pairs,
+    /// Bits: the row, the bit.
+    bits: Pairs,
+    /// Rows of the matrix taken whole as rows of a number with no row of it: the number,
+    /// the row from, and whether only what the last round added to it.
+    beyond: Vec<(u32, u32, bool)>,
+    /// Rows of numbers the matrix has no place for.
+    other: Vec<[u32; 2]>,
+}
+
+impl Taken {
+    /// How many rows it took whole.
+    pub(crate) fn len(&self) -> usize {
+        self.full.len() + self.delta.len() + self.beyond.len()
+    }
+
+    /// How many rows it ORs, and words it sets, of rows of the matrix.
+    fn words(&self) -> usize {
+        self.full.len() + self.delta.len() + self.bits.len().div_ceil(64)
+    }
+
+    /// Takes the row of `key` of `matrix` (what the last round added to it, if `delta`) as
+    /// rows whose first number is `target`'s: whether it has any.
+    #[inline]
+    pub(crate) fn take(&mut self, matrix: &Matrix, target: u32, key: u32, delta: bool) -> bool {
+        let Some(from) = matrix.row_of(key) else {
+            return false;
+        };
+        if delta && matrix.delta_row(from).is_none() {
+            return false;
+        }
+        match (matrix.row_of(target), delta) {
+            (Some(into), false) => self.full.pairs.push((into, from)),
+            (Some(into), true) => self.delta.pairs.push((into, from)),
+            (None, _) => self.beyond.push((target, from, delta)),
+        }
+        true
+    }
+
+    /// Takes `row`, of two numbers.
+    #[inline]
+    pub(crate) fn push(&mut self, matrix: &Matrix, row: &[u32]) {
+        match matrix.place(row) {
+            Some((into, bit)) => {
+                let bit = u32::try_from(bit).expect("fewer than 2^32 columns");
+                self.bits.pairs.push((into, bit));
+            }
+            None => self.other.push([row[0], row[1]]),
+        }
+    }
+
+    fn group(&mut self, parts: &MatrixParts) {
+        self.full.group(parts);
+        self.delta.group(parts);
+        self.bits.group(parts);
+    }
+}
+
+/// What a round stages into a [`Matrix`]: the rows and bits cores took, then, at commit,
+/// their words, laid out as the matrix's, so whether a bit is new is found once a row.
 #[derive(Debug)]
 pub(crate) struct StagedMatrix {
-    stride: usize,
     words: Lines,
     /// A bit for each row: whether it has bits staged.
     marked: Vec<u64>,
+    /// What cores took, as they found it.
+    taken: Vec<Taken>,
+    /// What this core took, one row at a time.
+    own: Taken,
+    /// The rows of numbers each part of the last commit on every core added: kept, so that
+    /// a commit allocates none a commit did before.
+    found: Vec<Vec<u32>>,
 }
 
 impl StagedMatrix {
     fn new(matrix: &Matrix) -> Self {
         let rows = matrix.rows.len();
         Self {
-            stride: matrix.stride,
             words: Lines::new(rows * matrix.stride),
             marked: vec![0; rows.div_ceil(64)],
+            taken: Vec::new(),
+            own: Taken::default(),
+            found: Vec::new(),
         }
     }
 
-    /// ORs `from`, a row of the matrix's, into `row`'s.
-    #[inline]
-    pub(crate) fn or_row(&mut self, row: u32, from: &[u64]) {
-        let at = row as usize;
-        self.marked[at / 64] |= 1 << (at % 64);
-        let into = self.words.get_mut(at * self.stride..(at + 1) * self.stride);
-        for (into, &from) in into.iter_mut().zip(from) {
-            *into |= from;
+    /// The rows of numbers that `matrix` has no place for of what it took, each once at
+    /// most: as they were before the round, for those of rows taken whole.
+    fn beyond(&mut self, matrix: &Matrix) -> Vec<[u32; 2]> {
+        let mut rows = Vec::new();
+        for taken in self.taken.iter_mut().chain([&mut self.own]) {
+            for (target, from, delta) in taken.beyond.drain(..) {
+                let words = if delta {
+                    matrix.delta.get(matrix.words(from))
+                } else {
+                    matrix.row(from)
+                };
+                rows.extend(ones(words).map(|bit| [target, matrix.column_number(bit)]));
+            }
+            rows.append(&mut taken.other);
         }
-    }
-
-    /// Sets `bit` of `row`: whether it wasn't set.
-    #[inline]
-    fn set(&mut self, row: u32, bit: usize) -> bool {
-        let at = row as usize;
-        self.marked[at / 64] |= 1 << (at % 64);
-        let word = &mut self.words.get_mut(at * self.stride..(at + 1) * self.stride)[bit / 64];
-        let mask = 1 << (bit % 64);
-        let new = *word & mask == 0;
-        *word |= mask;
-        new
+        rows
     }
 }
 
@@ -1686,10 +1985,38 @@ impl Staged {
         self.matrix = table.matrix.as_ref().map(StagedMatrix::new);
     }
 
-    /// What it stages into its relation's matrix, if that keeps one.
+    /// Stages the row of `key` of `table`'s matrix (what the last round added to it, if
+    /// `delta`) as rows whose first number is `target`'s: whether it has any.
     #[inline]
-    pub(crate) fn as_matrix(&mut self) -> Option<&mut StagedMatrix> {
-        self.matrix.as_mut()
+    pub(crate) fn take(&mut self, table: &Table, target: u32, key: u32, delta: bool) -> bool {
+        let (Some(matrix), Some(staged)) = (&table.matrix, &mut self.matrix) else {
+            unreachable!("rows are taken whole of a matrix, into one")
+        };
+        staged.own.take(matrix, target, key, delta)
+    }
+
+    /// Stages what cores took of its relation's matrix.
+    pub(crate) fn add_taken(&mut self, taken: impl IntoIterator<Item = Taken>) {
+        self.matrix
+            .as_mut()
+            .expect("rows taken of a matrix are staged into one")
+            .taken
+            .extend(taken);
+    }
+
+    /// Commits what it took of `table`'s matrix, if it keeps one, after staging, a row at a
+    /// time, what of that the matrix has no place for.
+    fn commit_matrix(&mut self, table: &mut Table) {
+        let (Some(matrix), Some(staged)) = (&mut table.matrix, &mut self.matrix) else {
+            return;
+        };
+        let beyond = staged.beyond(matrix);
+        matrix.commit(staged, &mut table.rows);
+        for row in &beyond {
+            // Every row the table has fits its matrix: these aren't among them.
+            self.overflowed = true;
+            self.stage_hashed(table, row);
+        }
     }
 
     /// Keeps every row its relation's bits don't fit, found again or not, from now on if
@@ -1699,17 +2026,14 @@ impl Staged {
     }
 
     /// Stages `row` for `table`, unless either has it: whether it's new. A row its bits
-    /// fit is marked in them now, so the round finds it new once.
+    /// fit is marked in them now, so the round finds it new once. A row of a matrix is
+    /// told apart when it's committed: whether it's new to the matrix.
     #[inline]
     pub(crate) fn stage(&mut self, table: &Table, row: &[u32]) -> bool {
         if let (Some(matrix), Some(staged)) = (&table.matrix, &mut self.matrix) {
-            if let Some((row, bit)) = matrix.place(row) {
-                let had = matrix.row(row)[bit / 64] & (1 << (bit % 64)) != 0;
-                return staged.set(row, bit) && !had;
-            }
-            // Every row the table has fits its matrix: this one isn't among them.
-            self.overflowed = true;
-            return self.stage_hashed(table, row);
+            // Taken now, and told apart from the matrix's rows when it's committed.
+            staged.own.push(matrix, row);
+            return !matrix.has(row, false);
         }
         if let Some(bits) = &table.bits {
             if let Some(new) = bits.insert(row) {
@@ -1828,9 +2152,7 @@ impl Staged {
     /// them: what finds them is sized for every row at once, so it never grows.
     pub(crate) fn commit_last(&mut self, table: &mut Table) {
         // The rows that fit its matrix, then those that don't, which no row it has is.
-        if let (Some(matrix), Some(staged)) = (&mut table.matrix, &mut self.matrix) {
-            matrix.commit(staged, &mut table.rows);
-        }
+        self.commit_matrix(table);
         self.matrix = None;
         let many = self.rows.len() >= PARALLEL_COMMIT && self.rows.arity() > 0;
         if self.collect
@@ -1870,9 +2192,7 @@ impl Staged {
     /// table, kept, wouldn't for the smaller rounds after it.
     pub(crate) fn commit(&mut self, table: &mut Table) -> Range<usize> {
         let start = table.len();
-        if let (Some(matrix), Some(staged)) = (&mut table.matrix, &mut self.matrix) {
-            matrix.commit(staged, &mut table.rows);
-        }
+        self.commit_matrix(table);
         if self.overflowed {
             // The rows its matrix had, the round's among them, are found by hash from now.
             table.give_up_bits();
@@ -2029,7 +2349,7 @@ mod tests {
     }
 
     #[test]
-    fn a_matrix_commits_the_rows_ored_into_it_once_a_row_at_a_time() {
+    fn a_matrix_commits_the_rows_taken_into_it_once_a_row_at_a_time() {
         let firsts = Positions::of([5, 9, 2].into_iter(), 100).unwrap();
         let mut table = Table::matrix([firsts, Positions::Below(130)]);
         assert!(table.insert(&[5, 1]));
@@ -2037,12 +2357,14 @@ mod tests {
         assert!(!table.insert(&[5, 1]));
         let mut staged = Staged::new(2);
         staged.stage_matrix(&table);
-        let matrix = table.as_matrix().unwrap();
-        let row = |number| matrix.row_of(number).unwrap();
-        let five = matrix.row(row(5)).to_vec();
-        staged.as_matrix().unwrap().or_row(row(9), &five);
+        assert!(staged.take(&table, 9, 5, false), "5's row into 9's");
+        assert!(!staged.take(&table, 9, 3, false), "3 has no row");
+        assert!(
+            !staged.take(&table, 9, 5, true),
+            "nothing the last round added"
+        );
         assert!(staged.stage(&table, &[2, 64]));
-        assert!(!staged.stage(&table, &[2, 64]), "staged once");
+        assert!(staged.stage(&table, &[2, 64]), "told apart when committed");
         assert!(!staged.stage(&table, &[5, 1]), "committed");
         assert_eq!(staged.commit(&mut table), 2..5);
         let rows: Vec<Vec<u32>> = table
@@ -2064,14 +2386,63 @@ mod tests {
             "the columns whose numbers' rows changed"
         );
         assert!(matrix.has(&[9, 129], true) && !matrix.has(&[5, 1], true));
-        // A row that doesn't fit its matrix gives it up.
-        let five = matrix.row(row(5)).to_vec();
-        staged.as_matrix().unwrap().or_row(row(2), &five);
-        assert!(staged.stage(&table, &[7, 3]), "7 has no row");
-        assert_eq!(staged.commit(&mut table), 5..8);
+        // Many rows taken, of what the last round added, on every core if it has many.
+        for _ in 0..PARALLEL_WORDS {
+            assert!(staged.take(&table, 5, 2, true));
+        }
+        // A row that doesn't fit its matrix gives it up: 7 has no row.
+        assert!(staged.take(&table, 7, 2, true));
+        assert_eq!(staged.commit(&mut table), 5..7);
         assert!(table.as_matrix().is_none(), "kept by hash from then on");
-        for row in [[5, 1], [2, 64], [9, 129], [2, 1], [2, 129], [7, 3]] {
+        let added: Vec<&[u32]> = table.rows().each(5..7).collect();
+        assert_eq!(added, [[5, 64], [7, 64]], "the matrix's, then the others");
+        for row in [[5, 1], [2, 64], [9, 129], [5, 64], [7, 64]] {
             assert!(!table.insert(&row), "{row:?} is in");
+        }
+    }
+
+    #[test]
+    fn rows_taken_on_every_core_commit_as_on_one() {
+        use std::collections::BTreeSet;
+        let mut table = Table::matrix([Positions::Below(1000), Positions::Below(256)]);
+        let mut expected: BTreeSet<[u32; 2]> = BTreeSet::new();
+        for row in 0..1000 {
+            table.insert(&[row, row * 7 % 256]);
+            expected.insert([row, row * 7 % 256]);
+        }
+        let before = expected.clone();
+        let mut staged = Staged::new(2);
+        staged.stage_matrix(&table);
+        // Enough rows taken for a part of the matrix on each core, some many times.
+        let mut taken = vec![Taken::default(), Taken::default()];
+        let matrix = table.as_matrix().unwrap();
+        let rounds = PARALLEL_WORDS / (1000 * matrix.stride) + 1;
+        for round in 0..rounds as u32 {
+            for row in 0..1000 {
+                let key = (row * 13 + round) % 1000;
+                taken[row as usize % 2].take(matrix, row, key, false);
+                expected.insert([row, key * 7 % 256]);
+            }
+        }
+        for row in 0..1000 {
+            staged.stage(&table, &[row, (row + 1) % 256]);
+            expected.insert([row, (row + 1) % 256]);
+        }
+        staged.add_taken(taken);
+        assert_eq!(staged.commit(&mut table), 1000..expected.len());
+        let added: Vec<[u32; 2]> = table
+            .rows()
+            .each(1000..table.len())
+            .map(|row| [row[0], row[1]])
+            .collect();
+        let mut sorted = added.clone();
+        sorted.sort_unstable();
+        assert_eq!(added, sorted, "a row of the matrix at a time, in order");
+        let new: BTreeSet<[u32; 2]> = expected.difference(&before).copied().collect();
+        assert_eq!(added.into_iter().collect::<BTreeSet<_>>(), new);
+        let matrix = table.as_matrix().unwrap();
+        for [row, column] in &new {
+            assert!(matrix.has(&[*row, *column], true), "{row} {column} is new");
         }
     }
 

@@ -794,6 +794,28 @@ impl Atom {
         }
     }
 
+    /// A step that reads the first numbers of the rows of its relation, the last round's if
+    /// it reads those, each once, binding the slot its first column holds: what a body runs
+    /// first, when they're fewer than what the step that binds that slot reads.
+    pub(crate) fn first_keys(&self) -> Option<Step> {
+        let Arg::Bound(slot) = self.args[0] else {
+            return None;
+        };
+        let mut args = vec![Arg::Any; self.args.len()];
+        args[0] = Arg::Bind(slot);
+        Some(Step::Scan {
+            atom: Self {
+                predicate: self.predicate.clone(),
+                source: self.source.clone(),
+                columns: 0,
+                args,
+                prelude: self.prelude,
+                delta: self.delta,
+            },
+            exists: false,
+        })
+    }
+
     fn reads(&self, into: &mut Vec<usize>) {
         for arg in &self.args {
             match arg {
@@ -889,6 +911,46 @@ pub(crate) enum Step {
         left: Expr,
         right: Expr,
     },
+}
+
+impl Step {
+    /// The step reading `slot`, which it binds, as bound before it: for a step that runs
+    /// after one that binds it. `None` if it binds it as it's looked up by an expression.
+    pub(crate) fn with_bound(&self, slot: usize) -> Option<Step> {
+        let Step::Scan { atom, exists } = self else {
+            return None;
+        };
+        let mut args = Vec::with_capacity(atom.args.len());
+        for arg in &atom.args {
+            args.push(match arg {
+                Arg::Bind(bound) | Arg::Same(bound) if *bound == slot => Arg::Bound(slot),
+                Arg::Key(bound, _) if *bound == slot => return None,
+                arg => arg.clone(),
+            });
+        }
+        let columns = args
+            .iter()
+            .take(KEYED_COLUMNS)
+            .enumerate()
+            .filter(|(_, arg)| {
+                matches!(
+                    arg,
+                    Arg::Const(_) | Arg::Bound(_) | Arg::Expr(_) | Arg::Key(..)
+                )
+            })
+            .fold(0, |columns, (column, _)| columns | (1 << column));
+        Some(Step::Scan {
+            atom: Atom {
+                predicate: atom.predicate.clone(),
+                source: atom.source.clone(),
+                args,
+                columns,
+                prelude: atom.prelude,
+                delta: atom.delta,
+            },
+            exists: *exists,
+        })
+    }
 }
 
 /// What a builtin step tests.

@@ -12,6 +12,7 @@
 //! p(Y, A)` takes `Y`'s, is a matrix of bits ([`crate::table::Matrix`]): the rule ORs `Y`'s
 //! row into `X`'s, a word at a time, rather than staging each of its rows.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
@@ -29,8 +30,8 @@ use crate::numbers::{NUMBERED, Numbering, own_number};
 use crate::pipeline::{Batch, Context, Pipeline, Relation, Relations};
 use crate::program::{Derived, DerivedNumbers};
 use crate::table::{
-    BITS, Bits, Candidates, Grouped, Keys, Matrix, Positions, Rows, Staged, Stored, Table,
-    hash_row, ones,
+    BITS, Bits, Candidates, Grouped, Keys, Matrix, Positions, Rows, Staged, Stored, Table, Taken,
+    hash_row,
 };
 use crate::{Aggregate, Error, FactStore, InMemoryStorage, NumberedFacts, Program, Result, Value};
 
@@ -40,6 +41,17 @@ use crate::{Aggregate, Error, FactStore, InMemoryStorage, NumberedFacts, Program
 /// # Errors
 /// If a builtin reads `_`, or an aggregate other than a count folds a string.
 pub(crate) fn evaluate(
+    compiled: &CompiledProgram,
+    program: &Program,
+    facts: &NumberedFacts,
+    wanted: Option<&[&str]>,
+) -> Result<Derived> {
+    // On a thread of the pool that cores share its rounds out on: a thread outside it
+    // would hand each part to the pool and wait to be woken, many times a round.
+    rayon::scope(|_| evaluate_on_pool(compiled, program, facts, wanted))
+}
+
+fn evaluate_on_pool(
     compiled: &CompiledProgram,
     program: &Program,
     facts: &NumberedFacts,
@@ -1007,38 +1019,29 @@ enum Sink {
         target: Number,
         key: Number,
         delta: bool,
+        /// How many rows it took whole the last time it ran: `None` before it has.
+        taken: Cell<Option<usize>>,
+        /// What the pipeline reads the last round's rows' keys first by, if the step that
+        /// reads first binds the key: what runs when they're fewer.
+        keys: Option<Box<KeysFirst>>,
     },
 }
 
-/// Stages the rows of `table`'s matrix whose first number is `key` (those the last round
-/// added, if `delta`) as rows whose first is `target`: their bits ORed into `target`'s row,
-/// or, if the matrix has none, a row at a time, which it doesn't fit.
-#[inline]
-fn take_row(table: &Table, staged: &mut Staged, target: u32, key: u32, delta: bool) {
-    let matrix = table
-        .as_matrix()
-        .expect("a head that takes whole rows keeps a matrix");
-    let Some(from) = matrix.row_of(key) else {
-        return;
-    };
-    let words = if delta {
-        match matrix.delta_row(from) {
-            Some(words) => words,
-            None => return,
-        }
-    } else {
-        matrix.row(from)
-    };
-    if let Some(into) = matrix.row_of(target)
-        && let Some(rows) = staged.as_matrix()
-    {
-        rows.or_row(into, words);
-        return;
-    }
-    for bit in ones(words) {
-        staged.stage(table, &[target, matrix.column_number(bit)]);
-    }
+/// A pipeline that reads the first numbers of the rows the last round added first, for a
+/// head that takes whole rows of them, and the numbers of its solutions' head rows.
+struct KeysFirst {
+    pipeline: Pipeline,
+    target: Number,
+    key: Number,
 }
+
+/// How many times fewer than the rows a pipeline reads first the keys of the rows the last
+/// round added are for them to be read first: a key is looked up, a row only read.
+const KEYS_FIRST: usize = 2;
+
+/// The fewest rows a run took whole for cores to share the run after it: fewer, and one
+/// core finds them sooner than cores could share them out.
+const PARALLEL_TAKEN: usize = 1 << 14;
 
 /// The slots of a body's solutions that a head made `made` reads.
 fn sink_slots(made: &Made) -> Vec<usize> {
@@ -1294,14 +1297,37 @@ impl Evaluation<'_> {
                 let mut row = Vec::with_capacity(head.len());
                 let delta = context.delta.len();
                 let parts = pipeline.first_scan(&context);
-                // A matrix stages what a round finds by its bits, on one core.
-                let parts = parts.filter(|_| table.as_matrix().is_none());
                 let Some(blocks) = parts.and_then(|first| blocks(first, delta)) else {
                     return pipeline.run(&context, &mut |batch| {
                         project(batch, staged, &mut row);
                         Ok(())
                     });
                 };
+                if let Some(matrix) = table.as_matrix() {
+                    // Cores find the rows: the round's commit sets their bits, a part of the
+                    // matrix on each core.
+                    let taken = blocks
+                        .into_par_iter()
+                        .fold(
+                            || Ok((Taken::default(), pipeline.batches(), row.clone())),
+                            |state: Result<_>, block| {
+                                let (mut taken, mut batches, mut row) = state?;
+                                pipeline.run_part(&context, block, &mut batches, &mut |batch| {
+                                    for solution in batch.rows() {
+                                        row.clear();
+                                        row.extend(head.iter().map(|number| number.of(solution)));
+                                        taken.push(matrix, &row);
+                                    }
+                                    Ok(())
+                                })?;
+                                Ok((taken, batches, row))
+                            },
+                        )
+                        .map(|state| state.map(|(taken, _, _)| taken))
+                        .collect::<Result<Vec<_>>>()?;
+                    staged.add_taken(taken);
+                    return Ok(());
+                }
                 // Relations are read-only while cores find a round's rows: each drops the
                 // rows its relation has and puts the others by the part of the relation
                 // they're in. Then a core stages each part, reading every core's rows of
@@ -1414,12 +1440,76 @@ impl Evaluation<'_> {
                 groups.finish(&mut self.numbering, table, staged, fresh);
                 Ok(())
             }
-            Sink::Row { target, key, delta } => pipeline.run(&context, &mut |batch| {
-                for solution in batch.rows() {
-                    take_row(table, staged, target.of(solution), key.of(solution), *delta);
+            Sink::Row {
+                target,
+                key,
+                delta,
+                taken: before,
+                keys,
+            } => {
+                let (target, key, delta) = (*target, *key, *delta);
+                let parts = pipeline.first_scan(&context);
+                if let Some(keys) = keys
+                    && let Some(matrix) = table.as_matrix()
+                    && let Some(first) = &parts
+                    && matrix.changed_rows() * KEYS_FIRST < first.len()
+                {
+                    let mut took = 0;
+                    keys.pipeline.run(&context, &mut |batch| {
+                        for solution in batch.rows() {
+                            let (into, from) = (keys.target.of(solution), keys.key.of(solution));
+                            took += usize::from(staged.take(table, into, from, delta));
+                        }
+                        Ok(())
+                    })?;
+                    before.set(Some(took));
+                    return Ok(());
                 }
+                let blocks = parts.and_then(|first| blocks(first, context.delta.len()));
+                let Some(blocks) =
+                    blocks.filter(|_| before.get().is_none_or(|taken| taken >= PARALLEL_TAKEN))
+                else {
+                    let mut took = 0;
+                    pipeline.run(&context, &mut |batch| {
+                        for solution in batch.rows() {
+                            let (into, from) = (target.of(solution), key.of(solution));
+                            took += usize::from(staged.take(table, into, from, delta));
+                        }
+                        Ok(())
+                    })?;
+                    before.set(Some(took));
+                    return Ok(());
+                };
+                // Cores find the rows to take: the round's commit ORs them, a part of the
+                // matrix on each core.
+                let matrix = table
+                    .as_matrix()
+                    .expect("a head that takes whole rows keeps a matrix");
+                // A core reads a few blocks at once: each it starts takes rows anew.
+                let at_once = blocks.len().div_ceil(rayon::current_num_threads() * 2);
+                let taken = blocks
+                    .into_par_iter()
+                    .with_min_len(at_once)
+                    .fold(
+                        || Ok((Taken::default(), pipeline.batches())),
+                        |state: Result<_>, block| {
+                            let (mut taken, mut batches) = state?;
+                            pipeline.run_part(&context, block, &mut batches, &mut |batch| {
+                                for solution in batch.rows() {
+                                    let (into, from) = (target.of(solution), key.of(solution));
+                                    taken.take(matrix, into, from, delta);
+                                }
+                                Ok(())
+                            })?;
+                            Ok((taken, batches))
+                        },
+                    )
+                    .map(|state| state.map(|(taken, _)| taken))
+                    .collect::<Result<Vec<_>>>()?;
+                before.set(Some(taken.iter().map(Taken::len).sum()));
+                staged.add_taken(taken);
                 Ok(())
-            }),
+            }
         }
     }
 
@@ -1496,25 +1586,33 @@ impl Evaluation<'_> {
         let exists = atom.delta.then(|| atom.first_exists());
         let mut ordered: Vec<&body::Step> = steps.iter().collect();
         let mut masked = None;
-        match (&exists, key) {
-            (Some(exists), body::Arg::Const(_)) => ordered.insert(0, exists),
-            (Some(exists), body::Arg::Bound(key)) => {
-                let binds = |step: &body::Step| {
-                    match step {
-                    body::Step::Scan { atom, .. } => atom.args.iter().any(|arg| {
-                        matches!(arg, body::Arg::Bind(slot) | body::Arg::Key(slot, _) if slot == key)
-                    }),
-                    body::Step::Not(_) | body::Step::Test { .. } => false,
-                }
-                };
-                match steps.iter().position(binds) {
-                    Some(at) if at + 1 < steps.len() => ordered.insert(at + 1, exists),
-                    Some(_) => masked = Some(*key),
-                    None => {}
-                }
+        let binding = match key {
+            body::Arg::Bound(key) => steps.iter().position(|step| {
+                match step {
+                body::Step::Scan { atom, .. } => atom.args.iter().any(|arg| {
+                    matches!(arg, body::Arg::Bind(slot) | body::Arg::Key(slot, _) if slot == key)
+                }),
+                body::Step::Not(_) | body::Step::Test { .. } => false,
             }
+            }),
+            _ => None,
+        };
+        match (&exists, key, binding) {
+            (Some(exists), body::Arg::Const(_), _) => ordered.insert(0, exists),
+            (Some(exists), body::Arg::Bound(_), Some(at)) if at + 1 < steps.len() => {
+                ordered.insert(at + 1, exists);
+            }
+            (Some(_), body::Arg::Bound(key), Some(_)) => masked = Some(*key),
             _ => {}
         }
+        // The step that reads first binds the key: the last round's rows' keys, read
+        // first, may be fewer than what it reads, and it reads by the key then.
+        let keys_first = match (atom.delta, key, binding) {
+            (true, body::Arg::Bound(slot), Some(0)) => {
+                atom.first_keys().zip(steps[0].with_bound(*slot))
+            }
+            _ => None,
+        };
         let mut resolver = Resolver {
             store: &mut self.store,
             tables: &mut self.tables,
@@ -1526,18 +1624,45 @@ impl Evaluation<'_> {
         if let Some(key) = masked {
             pipeline.only_changed(rule.head, key);
         }
-        let mut number = |projected: &Projected| match projected {
-            Projected::Slot(slot) => Number::Position(pipeline.position(*slot)),
-            Projected::Const(value) => Number::Constant(self.numbering.number(value)),
+        let keys_first = keys_first.map(|(keys, read)| {
+            let mut ordered = vec![&keys, &read];
+            ordered.extend(&steps[1..]);
+            Pipeline::of_steps(&ordered, plan.slots(), &sink, &mut resolver)
+        });
+        let numbering = &mut self.numbering;
+        let mut numbers = |pipeline: &Pipeline| {
+            let mut number = |projected: &Projected| match projected {
+                Projected::Slot(slot) => Number::Position(pipeline.position(*slot)),
+                Projected::Const(value) => Number::Constant(numbering.number(value)),
+            };
+            let key = match key {
+                body::Arg::Bound(slot) => number(&Projected::Slot(*slot)),
+                body::Arg::Const(value) => number(&Projected::Const(value.clone())),
+                _ => unreachable!("a key bound before, or a constant"),
+            };
+            (number(first), key)
         };
-        let target = number(first);
-        let key = match key {
-            body::Arg::Bound(slot) => number(&Projected::Slot(*slot)),
-            body::Arg::Const(value) => number(&Projected::Const(value.clone())),
-            _ => unreachable!("a key bound before, or a constant"),
-        };
+        let (target, key) = numbers(&pipeline);
+        let keys = keys_first.map(|keys| {
+            let (target, key) = numbers(&keys);
+            Box::new(KeysFirst {
+                pipeline: keys,
+                target,
+                key,
+            })
+        });
         let delta = atom.delta;
-        Some((pipeline, Sink::Row { target, key, delta }))
+        let taken = Cell::new(None);
+        Some((
+            pipeline,
+            Sink::Row {
+                target,
+                key,
+                delta,
+                taken,
+                keys,
+            },
+        ))
     }
 }
 

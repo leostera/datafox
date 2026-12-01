@@ -238,6 +238,9 @@ enum Read {
     },
     /// Whether a growing relation kept as a matrix has a row: its bit.
     Bit { number: usize, delta: bool },
+    /// The first numbers of the rows the last round added to a growing relation kept as a
+    /// matrix, each once: of rows whose other numbers nothing reads.
+    Keys { number: usize },
 }
 
 impl Read {
@@ -356,6 +359,17 @@ impl Read {
                     each(key)?;
                 }
             }
+            Self::Keys { number } => {
+                let matrix = context.tables[*number]
+                    .as_matrix()
+                    .expect("a relation read by its rows' bits keeps them");
+                for number in matrix.changed_numbers() {
+                    // Its second number, which nothing reads, is any.
+                    if each(&[number, 0])? {
+                        break;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -385,7 +399,8 @@ impl Read {
             | Self::Grouped(_)
             | Self::Chained { .. }
             | Self::Row { .. }
-            | Self::Bit { .. } => None,
+            | Self::Bit { .. }
+            | Self::Keys { .. } => None,
         }
     }
 
@@ -761,6 +776,13 @@ impl Builder<'_> {
             Relation::Complete(number) if columns.is_empty() => Read::Complete(number),
             complete @ (Relation::Store(_) | Relation::Complete(_)) => {
                 Read::Grouped(self.relations.grouped(complete, columns))
+            }
+            Relation::Growing(number)
+                if atom.delta
+                    && self.relations.matrix(number)
+                    && matches!(atom.args.as_slice(), [Arg::Bind(_), Arg::Any]) =>
+            {
+                Read::Keys { number }
             }
             Relation::Growing(number) if columns.is_empty() => Read::Growing {
                 number,
