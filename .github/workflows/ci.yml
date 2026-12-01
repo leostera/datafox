@@ -43,6 +43,9 @@ jobs:
       - name: Test
         run: cargo +stable test --all-targets
 
+      - name: Test docs and the README's examples
+        run: cargo +stable test --doc
+
       - name: Check docs
         env:
           RUSTDOCFLAGS: -D warnings

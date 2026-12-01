@@ -118,6 +118,11 @@ macro_rules! subst {
     }};
 }
 
+// The README's examples, compiled and run by `cargo test --doc`, so they stay true.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeExamples;
+
 #[cfg(test)]
 mod tests {
     use crate::{Atom, Substitution, Term, Value};
