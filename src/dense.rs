@@ -1549,6 +1549,9 @@ impl Evaluation<'_> {
     /// what that one reads: if it's the atom `rule`'s head takes them of ([`carried`]).
     fn build_row(&mut self, rule: &CompiledRule, plan: &body::Plan) -> Option<(Pipeline, Sink)> {
         self.tables[rule.head].as_matrix()?;
+        // Only the atom the plan was made to run last: another that happens to may hold a
+        // number the head reads otherwise, as `r(X, X) :- r(1, X)` does.
+        carried(rule)?;
         let Made::Projected(terms) = &rule.made else {
             return None;
         };
@@ -1779,6 +1782,7 @@ mod tests {
              reach(X, Z) :- edge(X, Y), reach(Y, Z).\n\
              reach(X, Z) :- reach(3, Z), start(X).\n\
              reach(7, Z) :- hub(Y), reach(Y, Z).\n\
+             reach(Z, Z) :- reach(3, Z).\n\
              mixed(X, A) :- seed(X, A).\n\
              mixed(X, A) :- link(X, Y), mixed(Y, A).",
         )
