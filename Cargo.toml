@@ -1,9 +1,9 @@
 [package]
 name = "datafox"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-description = "A small Datalog parser and streaming query engine for querying facts."
+description = "Fast, embeddable Datalog: rules and queries over your facts."
 license = "MIT"
 repository = "https://github.com/leostera/datafox"
 readme = "README.md"

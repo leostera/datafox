@@ -26,10 +26,9 @@ to what, what's never used. datafox finds every answer, fast.
 
 ```toml
 [dependencies]
-datafox = { git = "https://github.com/leostera/datafox" }
+datafox = "0.2"
 ```
 
-The evaluator measured below is on `main`. Version 0.1.0 on crates.io predates it.
 datafox needs Rust 1.88 or later.
 
 ```rust
