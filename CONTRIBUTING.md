@@ -14,7 +14,7 @@ what the change is for, what it costs, and how you'll measure it.
 
 ## Build and test
 
-datafox needs Rust 1.85 or later. These are the checks CI runs:
+datafox needs Rust 1.88 or later. These are the checks CI runs:
 
 ```sh
 cargo fmt --all -- --check
@@ -22,7 +22,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 cargo test --doc
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
-cargo +1.85 check --all-targets
+cargo +1.88 check --all-targets
 ```
 
 `cargo test --doc` also runs the README's examples, so keep each one a complete program

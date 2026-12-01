@@ -30,7 +30,7 @@ datafox = { git = "https://github.com/leostera/datafox" }
 ```
 
 The evaluator measured below is on `main`. Version 0.1.0 on crates.io predates it.
-datafox needs Rust 1.85 or later.
+datafox needs Rust 1.88 or later.
 
 ```rust
 use datafox::{
