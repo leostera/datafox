@@ -1064,6 +1064,27 @@ impl Matrix {
         Some(new)
     }
 
+    /// Adds `row` as both committed and part of the just-finished round's delta.
+    fn insert_delta(&mut self, row: &[u32]) {
+        let (row, bit) = self.place(row).expect("checked before promotion");
+        let range = self.words(row);
+        let mask = 1 << (bit % 64);
+        self.full.get_mut(range.clone())[bit / 64] |= mask;
+        self.delta.get_mut(range)[bit / 64] |= mask;
+        let at = row as usize;
+        self.changed[at / 64] |= 1 << (at % 64);
+    }
+
+    fn refresh_changed_columns(&mut self) {
+        self.changed_columns.fill(0);
+        for (bit, &row) in self.column_rows.iter().enumerate() {
+            let at = row as usize;
+            if row != NO_POSITION && self.changed[at / 64] & (1 << (at % 64)) != 0 {
+                self.changed_columns[bit / 64] |= 1 << (bit % 64);
+            }
+        }
+    }
+
     /// Commits what `staged` took: the rows it ORed whole and the bits it set, those of
     /// them it doesn't have. Their bits are set, they're the delta the next round reads,
     /// and a row of numbers is added to `rows` for each, a row of the matrix at a time, in
@@ -1584,6 +1605,26 @@ impl Hashed {
     }
 }
 
+/// Minimum rows committed before a deferred [`Matrix`] is allocated and populated.
+const MATRIX_PROMOTE_ROWS: usize = 1_000;
+
+/// Minimum rows committed before a deferred [`Bits`] is allocated and populated: scales
+/// with bitset size (1 row per 256 bytes of bitset), clamped to `2_048..=8_192`.
+fn bits_promote_rows(planned_bytes: usize) -> usize {
+    (planned_bytes / 256).clamp(2_048, 8_192)
+}
+
+/// A large bitset or matrix deferred until the relation actually grows enough rows to
+/// justify its upfront allocation.
+#[derive(Debug)]
+enum PlannedBits {
+    Bits {
+        columns: Vec<Positions>,
+        promote_at: usize,
+    },
+    Matrix([Positions; 2]),
+}
+
 /// A derived relation: each row once, with what its lookups read.
 #[derive(Debug)]
 pub(crate) struct Table {
@@ -1594,6 +1635,8 @@ pub(crate) struct Table {
     /// Its rows as a matrix of bits, for a rule that takes whole rows of it, while every
     /// row it has fits: then it has no `bits`, and `hashed` has none.
     matrix: Option<Matrix>,
+    /// Deferred large bitset/matrix promoted once enough rows are committed.
+    planned: Option<PlannedBits>,
     /// Each row, by its hash, when it has no bits.
     hashed: Hashed,
     /// By the columns a lookup knows while it grows, kept up to date as rows are added.
@@ -1612,9 +1655,24 @@ impl Table {
             rows: Rows::new(arity),
             bits: bits.map(Bits::new),
             matrix: None,
+            planned: None,
             hashed: Hashed::new(arity, 0),
             chains: Vec::new(),
             groupings: Vec::new(),
+        }
+    }
+
+    /// An empty relation that starts as a hash table and promotes to [`Bits`] once enough
+    /// rows are committed, avoiding upfront allocation for sparse/empty recursive relations.
+    pub(crate) fn lazy_bits(arity: usize, columns: Vec<Positions>) -> Self {
+        debug_assert_eq!(columns.len(), arity);
+        let planned_bytes = Bits::size(&columns).unwrap_or(0).div_ceil(8);
+        Self {
+            planned: Some(PlannedBits::Bits {
+                columns,
+                promote_at: bits_promote_rows(planned_bytes),
+            }),
+            ..Self::new(arity, None)
         }
     }
 
@@ -1625,6 +1683,75 @@ impl Table {
         Self {
             matrix: Some(Matrix::new(rows, columns)),
             ..Self::new(2, None)
+        }
+    }
+
+    /// An empty relation of two columns that starts as a hash table and promotes to a
+    /// [`Matrix`] once enough rows are committed.
+    pub(crate) fn lazy_matrix(columns: [Positions; 2]) -> Self {
+        Self {
+            planned: Some(PlannedBits::Matrix(columns)),
+            ..Self::new(2, None)
+        }
+    }
+
+    /// Promotes a deferred [`Bits`] or [`Matrix`] once enough rows exist, populating it
+    /// from existing rows (and `delta` as the last round's delta for a [`Matrix`]).
+    /// If any existing row does not fit the planned positions, drops the plan and stays
+    /// hashed.
+    pub(crate) fn maybe_promote(&mut self, delta: Range<usize>) {
+        let Some(planned) = self.planned.as_ref() else {
+            return;
+        };
+        let threshold = match planned {
+            PlannedBits::Bits { promote_at, .. } => *promote_at,
+            PlannedBits::Matrix(_) => MATRIX_PROMOTE_ROWS,
+        };
+        if self.rows.len() < threshold {
+            return;
+        }
+        let Some(planned) = self.planned.take() else {
+            return;
+        };
+        match planned {
+            PlannedBits::Bits { columns, .. } => {
+                let fits = self.rows.each(0..self.rows.len()).all(|row| {
+                    columns
+                        .iter()
+                        .zip(row)
+                        .all(|(positions, &number)| positions.position(number).is_some())
+                });
+                if !fits {
+                    return;
+                }
+                let bits = Bits::new(columns);
+                for row in self.rows.each(0..self.rows.len()) {
+                    bits.insert_alone(row)
+                        .expect("every row was checked to fit planned bits");
+                }
+                self.bits = Some(bits);
+                self.hashed = Hashed::new(self.rows.arity(), 0);
+            }
+            PlannedBits::Matrix([row_positions, col_positions]) => {
+                let fits = self.rows.each(0..self.rows.len()).all(|row| {
+                    row_positions.position(row[0]).is_some()
+                        && col_positions.position(row[1]).is_some()
+                });
+                if !fits {
+                    return;
+                }
+                let mut matrix = Matrix::new(row_positions, col_positions);
+                for row in self.rows.each(0..delta.start) {
+                    matrix.insert(row);
+                }
+                for row in self.rows.each(delta) {
+                    matrix.insert_delta(row);
+                }
+                matrix.refresh_changed_columns();
+                self.matrix = Some(matrix);
+                self.hashed = Hashed::new(self.rows.arity(), 0);
+                self.chains.clear();
+            }
         }
     }
 
@@ -1644,9 +1771,13 @@ impl Table {
 
     #[cfg(test)]
     pub(crate) fn bits_bytes(&self) -> usize {
-        self.bits.as_ref().map_or(0, |bits| {
+        let bits = self.bits.as_ref().map_or(0, |bits| {
             bits.words.len() * std::mem::size_of::<AtomicU64>()
-        })
+        });
+        let matrix = self.matrix.as_ref().map_or(0, |matrix| {
+            (matrix.full.words.len() + matrix.delta.words.len()) * std::mem::size_of::<u64>()
+        });
+        bits + matrix
     }
 
     /// Its rows, without what finds them.
@@ -1803,6 +1934,7 @@ impl Table {
         self.hashed = Hashed::new(self.rows.arity(), 0);
         self.bits = None;
         self.matrix = None;
+        self.planned = None;
     }
 }
 

@@ -246,6 +246,10 @@ const MOST_SPANNED: usize = 1 << 24;
 /// sparse pair tables use a hash table instead of allocating megabytes up front.
 const NON_RECURSIVE_PAIR_BITS: usize = 1 << 19;
 
+/// Recursive bitsets and matrices larger than this (64 KiB) defer allocation until enough
+/// rows are committed, so empty or sparse recursive walks never allocate megabytes up front.
+const LAZY_PROMOTE_BITS: usize = 1 << 19;
+
 /// Above this bitset size (128 KiB) for a binary relation, try compacting via column
 /// origins first when the origin store relations are small enough to scan cheaply.
 const SPARSE_ORIGIN_BITS: usize = 1 << 20;
@@ -413,7 +417,8 @@ fn tables(
                 && used <= budget
             {
                 left -= used;
-                bits[number] = Some(columns);
+                let defer = recursive && used > LAZY_PROMOTE_BITS;
+                bits[number] = Some((columns, defer));
             }
         }
     }
@@ -423,10 +428,15 @@ fn tables(
         .zip(bits)
         .zip(matrices)
         .map(|((&arity, bits), matrix)| match bits {
-            Some(columns) if matrix => {
+            Some((columns, true)) if matrix => {
+                Table::lazy_matrix(<[Positions; 2]>::try_from(columns).expect("a matrix's two"))
+            }
+            Some((columns, false)) if matrix => {
                 Table::matrix(<[Positions; 2]>::try_from(columns).expect("a matrix's two"))
             }
-            bits => Table::new(arity, bits),
+            Some((columns, true)) => Table::lazy_bits(arity, columns),
+            Some((columns, false)) => Table::new(arity, Some(columns)),
+            None => Table::new(arity, None),
         })
         .collect()
 }
@@ -1515,10 +1525,18 @@ impl Evaluation<'_> {
             .relations
             .iter()
             .map(|&(_, number)| {
-                let matrix = self.tables[number].as_matrix().is_some();
+                let was_matrix = self.tables[number].as_matrix().is_some();
                 let range = self.staged[number].commit(&mut self.tables[number]);
-                if matrix && self.tables[number].as_matrix().is_none() {
-                    // A row didn't fit its matrix: what read the matrix reads its rows now.
+                if !range.is_empty() {
+                    self.tables[number].maybe_promote(range.clone());
+                }
+                let is_matrix = self.tables[number].as_matrix().is_some();
+                if is_matrix != was_matrix {
+                    if is_matrix {
+                        self.staged[number].stage_matrix(&self.tables[number]);
+                    }
+                    // Either a deferred matrix just promoted or an existing matrix overflowed:
+                    // rebuild pipelines for the new representation.
                     self.pipelines.clear();
                 }
                 (number, range)
@@ -2363,5 +2381,100 @@ mod tests {
             .position(|name| name == "big")
             .expect("big");
         assert_eq!(built[big_idx].bits_bytes(), 0);
+    }
+
+    #[test]
+    fn recursive_ast_walks_defer_megabyte_bitsets_and_dense_closures_promote_correctly() {
+        use super::{CompiledProgram, Numbering, bound, tables};
+        use std::sync::Arc;
+
+        // 14k-node AST where every node has a parent, plus sparse recursive rules
+        // (0 rows like `glob_parent`, ~100 rows like `rust_around`).
+        let mut builder = crate::NumberedFactsBuilder::new();
+        let ident = builder.str("Ident");
+        let loop_kind = builder.str("Loop");
+        let fn_kind = builder.str("Fn");
+        for id in 1..=14_000_u32 {
+            let n = builder.u32(id);
+            let parent = builder.u32(id / 2);
+            let kind = if id % 500 == 0 {
+                loop_kind
+            } else if id % 100 == 0 {
+                fn_kind
+            } else {
+                ident
+            };
+            builder.push("rust_node", &[n, kind]);
+            builder.push("rust_parent", &[n, parent]);
+        }
+        let storage = InMemoryStorage::from_numbered(builder.finish());
+        let facts = storage.numbered().expect("numbered");
+        let env = crate::DatafoxEnvironment::new();
+
+        // 1. Recursive rule over 14k dense IDs that derives 0 rows (`UseGlob` absent):
+        // defers the 23.1 MiB bitset -> 0 bytes allocated!
+        let empty_rec = parse_program(
+            "glob_parent(G, P) :- rust_node(G, \"UseGlob\"), rust_parent(G, P).\n\
+             glob_parent(G, P) :- glob_parent(G, M), rust_node(M, \"UseGroup\"), rust_parent(M, P).\n",
+        )
+        .expect("empty_rec");
+        let compiled = CompiledProgram::new(&env, &empty_rec).expect("compiled");
+        let scoped = bound(&compiled, facts, None);
+        let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
+        let built = tables(&compiled, facts, None, scoped, &mut numbering);
+        assert_eq!(built[0].bits_bytes(), 0, "deferred before round 0");
+        assert_eq!(
+            evaluate(&empty_rec, &storage, None)
+                .expect("eval")
+                .len("glob_parent"),
+            0
+        );
+
+        // 2. Sparse recursive walk (`rust_around`: ~28 seeds, shallow tree depth <= 14):
+        // stays in hash table, exact answers match value-tuple evaluator.
+        let around = parse_program(
+            "around(X, X) :- rust_node(X, \"Loop\").\n\
+             around(X, A) :- around(X, M), rust_parent(M, A), !rust_node(A, \"Fn\").\n",
+        )
+        .expect("around");
+        let compiled = CompiledProgram::new(&env, &around).expect("compiled");
+        let scoped = bound(&compiled, facts, None);
+        let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
+        let built = tables(&compiled, facts, None, scoped, &mut numbering);
+        assert_eq!(built[0].bits_bytes(), 0, "deferred before round 0");
+        let dense_around = evaluate(&around, &storage, None).expect("dense around");
+        let value_around = evaluate(&around, &Values(storage.clone()), None).expect("value around");
+        assert!(dense_around.len("around") > 28 && dense_around.len("around") < 1000);
+        assert_eq!(dense_around.tuples("around"), value_around.tuples("around"));
+
+        // 3. Dense recursive Matrix promotion (>1,000 rows after round 0, >64 KiB planned):
+        // starts deferred (0 bytes up front), promotes to Matrix, and matches Values exactly.
+        let mut ptr_builder = crate::NumberedFactsBuilder::new();
+        for i in 0..1_200_u32 {
+            let v = ptr_builder.u32(i);
+            let obj = ptr_builder.u32(i % 600);
+            ptr_builder.push("alloc", &[v, obj]);
+        }
+        for i in 0..1_100_u32 {
+            let dst = ptr_builder.u32(i + 100);
+            let src = ptr_builder.u32(i);
+            ptr_builder.push("assign", &[dst, src]);
+        }
+        let ptr_storage = InMemoryStorage::from_numbered(ptr_builder.finish());
+        let ptr_facts = ptr_storage.numbered().expect("ptr facts");
+        let pts = parse_program(
+            "points_to(P, A) :- alloc(P, A).\n\
+             points_to(P, A) :- assign(P, Q), points_to(Q, A).\n",
+        )
+        .expect("pts");
+        let compiled = CompiledProgram::new(&env, &pts).expect("compiled pts");
+        let scoped = bound(&compiled, ptr_facts, None);
+        let mut numbering = Numbering::new(Arc::clone(ptr_facts.dictionary()));
+        let built = tables(&compiled, ptr_facts, None, scoped, &mut numbering);
+        assert_eq!(built[0].bits_bytes(), 0, "large matrix starts deferred");
+        let dense_pts = evaluate(&pts, &ptr_storage, None).expect("dense pts");
+        let value_pts = evaluate(&pts, &Values(ptr_storage), None).expect("value pts");
+        assert!(dense_pts.len("points_to") > 2_000);
+        assert_eq!(dense_pts.tuples("points_to"), value_pts.tuples("points_to"));
     }
 }
