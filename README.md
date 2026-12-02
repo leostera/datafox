@@ -26,7 +26,7 @@ to what, what's never used. datafox finds every answer, fast.
 
 ```toml
 [dependencies]
-datafox = "0.2"
+datafox = "0.3"
 ```
 
 datafox needs Rust 1.88 or later.
@@ -133,6 +133,7 @@ The rules a program must follow:
 | Evaluate rules, then query what they derive | `parse_program`, `evaluate`, then `Layered` |
 | Evaluate only what some relations need | `evaluate(&program, &store, Some(&["out"]))` |
 | Load facts from tab-separated text, on every core | `InMemoryStorage::load_facts` |
+| Build dense-numbered facts directly from Rust | `NumberedFactsBuilder`, `FactId`, and `InMemoryStorage::from_numbered` |
 | Answer from your own store | implement `FactStore`, or `Storage` to stream facts asynchronously |
 | Prepare a query once and run it many times | `DatafoxClient::prepare`, then `eval_prepared`. A `PreparedQuery` can be serialized. |
 | Compile a program once for many stores | one `DatafoxEnvironment` with a `PlanningCache`, then `evaluate_in` |
