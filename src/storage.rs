@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::load::{FactColumn, LoadError};
-use crate::numbers::{Dictionary, NUMBERED, own_number};
+use crate::numbers::{Dictionary, NUMBERED, Unnumbered, hash_integer, hash_text, own_number};
 use crate::table::{Rows, Stored};
 use crate::{Result, Value};
 
@@ -240,17 +240,206 @@ pub trait FactStore: Send + Sync {
 
 /// A store's facts as numbers ([`FactStore::numbered`]): each relation's rows of numbers,
 /// the dictionary that numbers their values, and what evaluations built to find the rows,
-/// kept for the evaluations after them. Only datafox's stores build them, for now.
+/// kept for the evaluations after them.
 #[derive(Debug, Clone)]
 pub struct NumberedFacts {
     dictionary: Arc<Dictionary>,
     /// Each predicate's rows, one relation for each arity its tuples have.
     relations: BTreeMap<String, Vec<Arc<Stored>>>,
+    /// Each predicate decoded into value tuples on demand, when read outside dense evaluation.
+    decoded: BTreeMap<String, OnceLock<StoredRelation>>,
     /// One past the largest integer that is its own number in any row.
     bound: u32,
 }
 
+/// A value numbered by a [`NumberedFactsBuilder`]: returned by [`NumberedFactsBuilder::str`],
+/// [`NumberedFactsBuilder::int`], [`NumberedFactsBuilder::u32`], or
+/// [`NumberedFactsBuilder::value`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FactId(u32);
+
+#[derive(Debug)]
+struct BuilderRelation {
+    arity: usize,
+    numbers: Vec<u32>,
+    rows: usize,
+}
+
+/// Builds [`NumberedFacts`] straight into dense `u32` rows, avoiding [`Value`] tuple
+/// allocation and a second numbering pass.
+#[derive(Debug, Default)]
+pub struct NumberedFactsBuilder {
+    dictionary: Dictionary,
+    bound: u32,
+    relations: BTreeMap<String, Vec<BuilderRelation>>,
+}
+
+impl NumberedFactsBuilder {
+    /// An empty builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Numbers `text` as a [`Value::String`].
+    pub fn str(&mut self, text: &str) -> FactId {
+        FactId(
+            self.dictionary
+                .number_unnumbered(hash_text(text), Unnumbered::text(text)),
+        )
+    }
+
+    /// Numbers `value` as a [`Value::Integer`]: integers in `0..2^31` are their own
+    /// numbers; all others are numbered by the dictionary.
+    pub fn int(&mut self, value: i64) -> FactId {
+        if let Ok(number) = u32::try_from(value)
+            && number < NUMBERED
+        {
+            return FactId(number);
+        }
+        FactId(
+            self.dictionary
+                .number_unnumbered(hash_integer(value), Unnumbered::Integer(value)),
+        )
+    }
+
+    /// Numbers a non-negative `u32` integer directly (`< 2^31` is its own number).
+    pub fn u32(&mut self, value: u32) -> FactId {
+        if value < NUMBERED {
+            return FactId(value);
+        }
+        self.int(i64::from(value))
+    }
+
+    /// Numbers any [`Value`].
+    pub fn value(&mut self, value: &Value) -> FactId {
+        match value {
+            Value::Integer(integer) => self.int(*integer),
+            Value::String(text) => self.str(text),
+        }
+    }
+
+    /// Appends one numbered row to `predicate`, including 0-arity rows (`row` empty).
+    ///
+    /// # Panics
+    /// If any [`FactId`] in `row` was created by a different [`NumberedFactsBuilder`].
+    pub fn push(&mut self, predicate: &str, row: &[FactId]) {
+        let end = self.dictionary.end();
+        let relation = builder_relation(&mut self.relations, predicate, row.len());
+        relation.numbers.reserve(row.len());
+        for &FactId(number) in row {
+            record_number(number, end, &mut self.bound);
+            relation.numbers.push(number);
+        }
+        relation.rows += 1;
+    }
+
+    /// Appends flat numbered rows (`rows.len()` must be a multiple of `arity`, with
+    /// `arity > 0`) to `predicate`. For 0-arity facts, use [`Self::push`] with `&[]`.
+    ///
+    /// # Panics
+    /// If `arity == 0`, `rows.len()` is not a multiple of `arity`, or any [`FactId`] was
+    /// created by a different [`NumberedFactsBuilder`].
+    pub fn extend_rows(&mut self, predicate: &str, arity: usize, rows: &[FactId]) {
+        assert!(
+            arity > 0,
+            "extend_rows requires arity > 0; use push(predicate, &[]) for 0-arity facts"
+        );
+        assert!(
+            rows.len().is_multiple_of(arity),
+            "row buffer length {} is not a multiple of arity {arity}",
+            rows.len()
+        );
+        if rows.is_empty() {
+            return;
+        }
+        let end = self.dictionary.end();
+        let relation = builder_relation(&mut self.relations, predicate, arity);
+        relation.numbers.reserve(rows.len());
+        for &FactId(number) in rows {
+            record_number(number, end, &mut self.bound);
+            relation.numbers.push(number);
+        }
+        relation.rows += rows.len() / arity;
+    }
+
+    /// Finishes the numbered facts.
+    pub fn finish(self) -> NumberedFacts {
+        let mut relations: BTreeMap<String, Vec<Arc<Stored>>> = BTreeMap::new();
+        for (predicate, by_arity) in self.relations {
+            let stored: Vec<Arc<Stored>> = by_arity
+                .into_iter()
+                .filter(|relation| relation.rows > 0)
+                .map(|relation| {
+                    Arc::new(Stored::new(Rows::from_numbers(
+                        relation.arity,
+                        relation.numbers,
+                        relation.rows,
+                    )))
+                })
+                .collect();
+            if !stored.is_empty() {
+                relations.insert(predicate, stored);
+            }
+        }
+        NumberedFacts::from_parts(Arc::new(self.dictionary), relations, self.bound)
+    }
+}
+
+#[inline]
+fn record_number(number: u32, dictionary_end: u32, bound: &mut u32) {
+    if number < NUMBERED {
+        *bound = (*bound).max(number + 1);
+    } else {
+        assert!(
+            number < dictionary_end,
+            "FactId does not belong to this NumberedFactsBuilder"
+        );
+    }
+}
+
+fn builder_relation<'a>(
+    relations: &'a mut BTreeMap<String, Vec<BuilderRelation>>,
+    predicate: &str,
+    arity: usize,
+) -> &'a mut BuilderRelation {
+    if !relations.contains_key(predicate) {
+        relations.insert(predicate.to_owned(), Vec::new());
+    }
+    let by_arity = relations
+        .get_mut(predicate)
+        .expect("predicate was just inserted");
+    if let Some(at) = by_arity.iter().position(|relation| relation.arity == arity) {
+        return &mut by_arity[at];
+    }
+    by_arity.push(BuilderRelation {
+        arity,
+        numbers: Vec::new(),
+        rows: 0,
+    });
+    by_arity
+        .last_mut()
+        .expect("a relation was just pushed for this arity")
+}
+
 impl NumberedFacts {
+    /// Assembles numbered facts from an already-numbered dictionary and stored relations.
+    pub(crate) fn from_parts(
+        dictionary: Arc<Dictionary>,
+        relations: BTreeMap<String, Vec<Arc<Stored>>>,
+        bound: u32,
+    ) -> Self {
+        let decoded = relations
+            .keys()
+            .map(|predicate| (predicate.clone(), OnceLock::new()))
+            .collect();
+        Self {
+            dictionary,
+            relations,
+            decoded,
+            bound,
+        }
+    }
+
     /// `relations`, numbered.
     fn of(relations: &BTreeMap<String, StoredRelation>) -> Self {
         let mut dictionary = Dictionary::default();
@@ -280,11 +469,7 @@ impl NumberedFacts {
                 .collect();
             numbered.insert(predicate.clone(), stored);
         }
-        Self {
-            dictionary: Arc::new(dictionary),
-            relations: numbered,
-            bound,
-        }
+        Self::from_parts(Arc::new(dictionary), numbered, bound)
     }
 
     /// Adds a row of `predicate` for each line of `text`: see
@@ -298,7 +483,7 @@ impl NumberedFacts {
         let dictionary = Arc::make_mut(&mut self.dictionary);
         let (numbers, rows, bound) = crate::load::rows(dictionary, columns, text)?;
         self.bound = self.bound.max(bound);
-        let relations = self.relations.entry(predicate).or_default();
+        let relations = self.relations.entry(predicate.clone()).or_default();
         let arity = columns.len();
         match relations
             .iter_mut()
@@ -309,32 +494,68 @@ impl NumberedFacts {
                 arity, numbers, rows,
             )))),
         }
+        self.decoded.insert(predicate, OnceLock::new());
         Ok(rows)
+    }
+
+    fn decode_one(&self, by_arity: &[Arc<Stored>]) -> StoredRelation {
+        let tuples = by_arity
+            .iter()
+            .flat_map(|stored| stored.rows().each(0..stored.rows().len()))
+            .map(|row| {
+                row.iter()
+                    .map(|&number| self.dictionary.decode(number).into_owned())
+                    .collect()
+            })
+            .collect();
+        let mut relation = StoredRelation::default();
+        relation.extend(tuples);
+        relation
+    }
+
+    /// One predicate's tuples, decoded once on demand.
+    fn decoded_predicate(&self, predicate: &str) -> Option<&StoredRelation> {
+        let by_arity = self.relations.get(predicate)?;
+        let cell = self.decoded.get(predicate)?;
+        Some(cell.get_or_init(|| self.decode_one(by_arity)))
+    }
+
+    /// Estimates matches for `predicate` without decoding when the pattern is unbound,
+    /// `predicate` is absent, or any bound constant is absent from the dictionary.
+    fn fast_estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> Option<FactEstimate> {
+        let Some(by_arity) = self.relations.get(predicate) else {
+            return Some(FactEstimate::exact(0));
+        };
+        if pattern.iter().all(Option::is_none) {
+            let rows: usize = by_arity
+                .iter()
+                .filter(|stored| stored.rows().arity() == pattern.len())
+                .map(|stored| stored.rows().len())
+                .sum();
+            return Some(FactEstimate::upper_bound(rows));
+        }
+        if pattern
+            .iter()
+            .flatten()
+            .any(|value| self.dictionary.find(value).is_none())
+        {
+            return Some(FactEstimate::exact(0));
+        }
+        None
     }
 
     /// Its relations as tuples of values: a predicate's tuples of each arity after those
     /// of the arity before.
     fn decode(&self) -> BTreeMap<String, StoredRelation> {
-        let value = |number: u32| {
-            if number < NUMBERED {
-                Value::Integer(i64::from(number))
-            } else {
-                self.dictionary
-                    .value(number)
-                    .expect("the dictionary numbered every value of a row")
-                    .clone()
-            }
-        };
         self.relations
             .iter()
             .map(|(predicate, by_arity)| {
-                let tuples = by_arity
-                    .iter()
-                    .flat_map(|stored| stored.rows().each(0..stored.rows().len()))
-                    .map(|row| row.iter().map(|&number| value(number)).collect())
-                    .collect();
-                let mut relation = StoredRelation::default();
-                relation.extend(tuples);
+                let relation = self
+                    .decoded
+                    .get(predicate)
+                    .and_then(OnceLock::get)
+                    .cloned()
+                    .unwrap_or_else(|| self.decode_one(by_arity));
                 (predicate.clone(), relation)
             })
             .collect()
@@ -348,6 +569,11 @@ impl NumberedFacts {
     /// The dictionary that numbers the values the store's rows don't number themselves.
     pub(crate) fn dictionary(&self) -> &Arc<Dictionary> {
         &self.dictionary
+    }
+
+    /// Every relation in this store, keyed by predicate name.
+    pub(crate) fn relations(&self) -> &BTreeMap<String, Vec<Arc<Stored>>> {
+        &self.relations
     }
 
     /// The rows of `predicate` that have `arity` columns, if it has any.
@@ -570,6 +796,15 @@ impl InMemoryStorage {
             relations.entry(predicate).or_default().extend(tuples);
         }
         storage
+    }
+
+    /// A store holding `numbered` directly, without decoding into value tuples unless a
+    /// non-numbered scan reads a predicate.
+    pub fn from_numbered(numbered: NumberedFacts) -> Self {
+        Self {
+            values: OnceLock::new(),
+            numbered: OnceLock::from(Arc::new(numbered)),
+        }
     }
 
     pub fn insert(&mut self, predicate: impl Into<String>, tuple: FactTuple) {
@@ -878,7 +1113,12 @@ impl FactStore for InMemoryStorage {
         predicate: &str,
         pattern: &'pattern [Option<Value>],
     ) -> Self::Scan<'store, 'pattern> {
-        let Some(relation) = self.relations().get(predicate) else {
+        let relation = match (self.values.get(), self.numbered.get()) {
+            (Some(values), _) => values.get(predicate),
+            (None, Some(numbered)) => numbered.decoded_predicate(predicate),
+            (None, None) => None,
+        };
+        let Some(relation) = relation else {
             return FactScan::Empty;
         };
         match best_index(relation, pattern) {
@@ -903,7 +1143,17 @@ impl FactStore for InMemoryStorage {
     }
 
     fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate {
-        let Some(relation) = self.relations().get(predicate) else {
+        let relation = match (self.values.get(), self.numbered.get()) {
+            (Some(values), _) => values.get(predicate),
+            (None, Some(numbered)) => {
+                if let Some(estimate) = numbered.fast_estimate(predicate, pattern) {
+                    return estimate;
+                }
+                numbered.decoded_predicate(predicate)
+            }
+            (None, None) => None,
+        };
+        let Some(relation) = relation else {
             return FactEstimate::exact(0);
         };
         match best_index(relation, pattern) {
@@ -1109,5 +1359,184 @@ mod tests {
             vec![&vec![Value::integer(2), Value::integer(3)]]
         );
         assert_eq!(decoded.estimate("edge", &pattern).rows, 1);
+    }
+
+    #[test]
+    fn numbered_facts_builder_evaluates_and_decodes_lazily() {
+        let mut builder = super::NumberedFactsBuilder::new();
+        let a = builder.str("alpha");
+        let b = builder.str("beta_string_longer_than_sixteen_bytes");
+        let neg = builder.int(-42);
+        let big = builder.int(1_i64 << 40);
+        let n0 = builder.u32(0);
+        let n1 = builder.u32(1);
+        let val = builder.value(&Value::string("from_value"));
+        builder.push("flag", &[]);
+        builder.push("tag", &[n0, a]);
+        builder.push("tag", &[n1, b]);
+        builder.push("tag", &[n1, val]);
+        builder.extend_rows("edge", 2, &[n0, n1, n1, neg, neg, big]);
+        let storage = InMemoryStorage::from_numbered(builder.finish());
+
+        // 0-arity facts are preserved and queryable without decoding other relations.
+        assert_eq!(storage.estimate("flag", &[]).rows, 1);
+        assert_eq!(storage.scan("flag", &[]).count(), 1);
+        let numbered = storage.numbered().expect("numbered");
+        assert!(numbered.decoded["flag"].get().is_some());
+        assert!(numbered.decoded["edge"].get().is_none());
+
+        let program = crate::parse_program(
+            "reach(X, Y) :- edge(X, Y).\nreach(X, Z) :- reach(X, Y), edge(Y, Z).\n",
+        )
+        .expect("program");
+        let derived = crate::evaluate(&program, &storage, None).expect("evaluate");
+        assert_eq!(derived.len("reach"), 6);
+
+        // Scanning `tag` decodes only `tag`, leaving `edge` undecoded.
+        let pattern = [Some(Value::integer(1)), None];
+        let tags: Vec<&super::FactTuple> = storage.scan("tag", &pattern).collect();
+        assert_eq!(
+            tags,
+            vec![
+                &vec![
+                    Value::integer(1),
+                    Value::string("beta_string_longer_than_sixteen_bytes"),
+                ],
+                &vec![Value::integer(1), Value::string("from_value")],
+            ]
+        );
+        assert!(numbered.decoded["tag"].get().is_some());
+        assert!(numbered.decoded["edge"].get().is_none());
+
+        // Unbound estimate and absent-constant bound estimate both avoid decoding `edge`.
+        assert_eq!(storage.estimate("edge", &[None, None]).rows, 3);
+        assert_eq!(
+            storage
+                .estimate("edge", &[Some(Value::string("never_seen")), None])
+                .rows,
+            0
+        );
+        assert!(numbered.decoded["edge"].get().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "FactId does not belong to this NumberedFactsBuilder")]
+    fn numbered_facts_builder_rejects_foreign_fact_id() {
+        let mut first = super::NumberedFactsBuilder::new();
+        let _ = first.str("a");
+        let foreign = first.str("b");
+
+        let mut second = super::NumberedFactsBuilder::new();
+        second.push("rel", &[foreign]);
+    }
+
+    #[test]
+    fn numbered_layered_evaluation_and_queries_never_decode_base_predicates() {
+        let mut builder = super::NumberedFactsBuilder::new();
+        let n0 = builder.u32(0);
+        let n1 = builder.u32(1);
+        let n2 = builder.u32(2);
+        let call = builder.str("call_expr");
+        let ident = builder.str("ident");
+        builder.extend_rows("edge", 2, &[n0, n1, n1, n2]);
+        builder.push("node", &[n0, call]);
+        builder.push("node", &[n1, ident]);
+        builder.push("node", &[n2, call]);
+        builder.push("unused_cst", &[n0, n1, n2]);
+        builder.push("shadowed", &[n0]);
+        let storage = InMemoryStorage::from_numbered(builder.finish());
+
+        // Layer 1 introduces a brand-new string constant not in `storage`'s dictionary
+        // and shadows `shadowed` with an empty derived relation.
+        let lib = crate::parse_program(
+            "reach(X, Y) :- edge(X, Y).\n\
+             reach(X, Z) :- reach(X, Y), edge(Y, Z).\n\
+             tagged(X, \"from_library\") :- node(X, \"call_expr\").\n\
+             shadowed(X) :- edge(X, 999).\n",
+        )
+        .expect("lib");
+        let lib_derived = crate::evaluate(&lib, &storage, None).expect("lib eval");
+        let layer1 = crate::Layered::new(&storage, &lib_derived);
+        assert!(layer1.numbered().is_some());
+
+        // Layer 2 reads both base predicates (`node`, `edge`) and layer-1 derived ones
+        // (`reach`, `tagged`, `shadowed`), introducing another new string constant.
+        let rule = crate::parse_program(
+            "finding(X, Y, \"from_rule\") :- reach(X, Y), tagged(Y, \"from_library\").\n\
+             leaked(X) :- shadowed(X).\n\
+             finding(X, Y, Kind), node(X, NodeKind)\n",
+        )
+        .expect("rule");
+        let rule_derived = crate::evaluate(&rule, &layer1, None).expect("rule eval");
+        assert_eq!(rule_derived.len("leaked"), 0);
+
+        // Query over layer 2 via DatafoxClient::eval.
+        let layer2 = crate::Layered::new(&layer1, &rule_derived);
+        assert!(layer2.numbered().is_some());
+        let client = crate::DatafoxClient::new(crate::DatafoxConfig::new(&layer2)).expect("client");
+        let results: Vec<_> = client.eval(&rule.queries[0]).expect("eval").collect();
+        assert_eq!(results.len(), 2);
+        let int = |v: Option<&Value>| match v {
+            Some(Value::Integer(n)) => *n,
+            other => panic!("expected integer, got {other:?}"),
+        };
+        let mut pairs: Vec<(i64, i64, String, String)> = results
+            .iter()
+            .map(|s| {
+                (
+                    int(s.lookup("X")),
+                    int(s.lookup("Y")),
+                    s.lookup("Kind")
+                        .and_then(Value::as_str)
+                        .expect("Kind")
+                        .to_owned(),
+                    s.lookup("NodeKind")
+                        .and_then(Value::as_str)
+                        .expect("NodeKind")
+                        .to_owned(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                (0, 2, "from_rule".to_owned(), "call_expr".to_owned()),
+                (1, 2, "from_rule".to_owned(), "ident".to_owned()),
+            ]
+        );
+
+        // Ground query (0 variables) and shadowed query over layer 2.
+        let ground = crate::parse_query("edge(0, 1)").expect("ground");
+        assert_eq!(client.eval(&ground).expect("ground eval").count(), 1);
+        let shadowed = crate::parse_query("shadowed(X)").expect("shadowed");
+        assert_eq!(client.eval(&shadowed).expect("shadowed eval").count(), 0);
+
+        // None of the base predicates in `storage` were ever decoded into Value tuples!
+        let numbered = storage.numbered().expect("numbered");
+        for predicate in ["edge", "node", "unused_cst", "shadowed"] {
+            assert!(
+                numbered.decoded[predicate].get().is_none(),
+                "predicate `{predicate}` should not have been decoded"
+            );
+        }
+
+        // Mismatched store + derived safely declines `numbered()` and falls back to values.
+        let mut other_builder = super::NumberedFactsBuilder::new();
+        let o0 = other_builder.u32(0);
+        let o1 = other_builder.u32(1);
+        other_builder.push("other", &[o0, o1]);
+        let other = InMemoryStorage::from_numbered(other_builder.finish());
+        let mismatched = crate::Layered::new(&other, &lib_derived);
+        assert!(mismatched.numbered().is_none());
+        let mismatched_client =
+            crate::DatafoxClient::new(crate::DatafoxConfig::new(&mismatched)).expect("client");
+        let q = crate::parse_query("other(X, Y), tagged(X, Kind)").expect("q");
+        let answers: Vec<_> = mismatched_client.eval(&q).expect("fallback eval").collect();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(
+            answers[0].lookup("Kind"),
+            Some(&Value::string("from_library"))
+        );
     }
 }

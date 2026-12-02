@@ -7,20 +7,20 @@
 //! previous round added.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use async_trait::async_trait;
 
-use crate::numbers::Numbering;
+use crate::numbers::{Dictionary, Numbering};
 use crate::relation::{Relation, RelationScan, Relations};
-use crate::table::Rows;
+use crate::table::{Rows, Stored};
 use crate::{
     Atom, Clause, DatafoxClient, DatafoxConfig, DatafoxEnvironment, Error, FactEstimate,
-    FactRequest, FactRequestMode, FactStore, FactTuple, Query, Result, Storage, TaggedTupleStream,
-    Term, TupleStream, Value, finished_stream,
+    FactRequest, FactRequestMode, FactStore, FactTuple, NumberedFacts, Query, Result, Storage,
+    TaggedTupleStream, Term, TupleStream, Value, finished_stream,
 };
 
 /// A program: facts, rules, and the queries to answer over them.
@@ -399,10 +399,11 @@ pub struct Derived {
 /// What an evaluation over numbers derived: each relation's rows of numbers, decoded into
 /// tuples of values the first time something reads them as tuples.
 pub(crate) struct DerivedNumbers {
-    numbering: Numbering,
+    dictionary: Arc<Dictionary>,
     numbers: FxHashMap<String, usize>,
-    rows: Vec<Rows>,
+    tables: Vec<Arc<Stored>>,
     decoded: Vec<OnceLock<Relation>>,
+    bound: u32,
 }
 
 impl DerivedNumbers {
@@ -411,12 +412,20 @@ impl DerivedNumbers {
         numbering: Numbering,
         names: impl IntoIterator<Item = (String, usize)>,
         rows: Vec<Rows>,
+        bound: u32,
     ) -> Self {
+        let dictionary = numbering.into_dictionary();
+        let tables: Vec<Arc<Stored>> = rows
+            .into_iter()
+            .map(|rows| Arc::new(Stored::new(rows)))
+            .collect();
+        let decoded = tables.iter().map(|_| OnceLock::new()).collect();
         Self {
-            numbering,
+            dictionary,
             numbers: names.into_iter().collect(),
-            decoded: rows.iter().map(|_| OnceLock::new()).collect(),
-            rows,
+            tables,
+            decoded,
+            bound,
         }
     }
 
@@ -424,15 +433,38 @@ impl DerivedNumbers {
         self.numbers.get(predicate).copied()
     }
 
+    /// Layers these derived relations over `base`, sharing `Arc<Stored>` relations and the
+    /// dictionary chain without copying rows or decoding values. Returns `None` if `self`
+    /// was not derived from `base`'s dictionary.
+    fn layer_over(&self, base: &NumberedFacts) -> Option<NumberedFacts> {
+        if !self.dictionary.extends(base.dictionary()) {
+            return None;
+        }
+        let mut relations = base.relations().clone();
+        for (predicate, &number) in &self.numbers {
+            let stored = &self.tables[number];
+            if stored.rows().is_empty() {
+                relations.remove(predicate);
+            } else {
+                relations.insert(predicate.clone(), vec![Arc::clone(stored)]);
+            }
+        }
+        Some(NumberedFacts::from_parts(
+            Arc::clone(&self.dictionary),
+            relations,
+            base.bound().max(self.bound),
+        ))
+    }
+
     /// The relation numbered `number`, as tuples of values.
     fn relation(&self, number: usize) -> &Relation {
         self.decoded[number].get_or_init(|| {
-            let rows = &self.rows[number];
+            let rows = self.tables[number].rows();
             let tuples = rows
                 .each(0..rows.len())
                 .map(|row| {
                     row.iter()
-                        .map(|&number| self.numbering.value(number).into_owned())
+                        .map(|&number| self.dictionary.decode(number).into_owned())
                         .collect()
                 })
                 .collect();
@@ -446,7 +478,7 @@ impl std::fmt::Debug for DerivedNumbers {
         let sizes: BTreeMap<&str, usize> = self
             .numbers
             .iter()
-            .map(|(predicate, &number)| (predicate.as_str(), self.rows[number].len()))
+            .map(|(predicate, &number)| (predicate.as_str(), self.tables[number].rows().len()))
             .collect();
         f.debug_struct("DerivedNumbers")
             .field("relations", &sizes)
@@ -518,7 +550,7 @@ impl Derived {
         match &self.numbers {
             Some(numbers) => numbers
                 .number(predicate)
-                .map_or(0, |number| numbers.rows[number].len()),
+                .map_or(0, |number| numbers.tables[number].rows().len()),
             None => self.tuples(predicate).len(),
         }
     }
@@ -585,11 +617,16 @@ impl Derived {
 pub struct Layered<'a, S: FactStore + ?Sized> {
     below: &'a S,
     derived: &'a Derived,
+    numbered: OnceLock<Option<NumberedFacts>>,
 }
 
 impl<'a, S: FactStore + ?Sized> Layered<'a, S> {
     pub fn new(below: &'a S, derived: &'a Derived) -> Self {
-        Self { below, derived }
+        Self {
+            below,
+            derived,
+            numbered: OnceLock::new(),
+        }
     }
 }
 
@@ -628,6 +665,16 @@ impl<S: FactStore + ?Sized> FactStore for Layered<'_, S> {
         } else {
             LayeredScan::Below(self.below.scan(predicate, pattern))
         }
+    }
+
+    fn numbered(&self) -> Option<&NumberedFacts> {
+        self.numbered
+            .get_or_init(|| {
+                let base = self.below.numbered()?;
+                let derived = self.derived.numbers.as_deref()?;
+                derived.layer_over(base)
+            })
+            .as_ref()
     }
 
     fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate {

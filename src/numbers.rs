@@ -178,9 +178,11 @@ impl<'t> Found<'t> {
 type ShardNumbers<'t> = (Vec<(Unnumbered<'t>, u64)>, Vec<Vec<u32>>);
 
 /// Values that aren't their own numbers, numbered from where it starts up, each once, in
-/// the order they were numbered.
+/// the order they were numbered. A dictionary may extend a parent dictionary, numbering
+/// only the values the parent doesn't have.
 #[derive(Debug, Clone)]
 pub(crate) struct Dictionary {
+    parent: Option<Arc<Dictionary>>,
     first: u32,
     values: Vec<Value>,
     /// Each value's hash: growing `positions` reads these, not the values.
@@ -202,6 +204,7 @@ impl Dictionary {
         debug_assert!(first >= NUMBERED, "a dictionary numbers from 2^31 up");
         debug_assert!(shards.is_power_of_two(), "a hash picks a part by its bits");
         Self {
+            parent: None,
             first,
             values: Vec::new(),
             hashes: Vec::new(),
@@ -219,11 +222,53 @@ impl Dictionary {
         self.first + u32::try_from(self.values.len()).expect("fewer than 2^31 values")
     }
 
+    /// Whether `self` is `ancestor` or extends it through its parent chain.
+    pub(crate) fn extends(self: &Arc<Self>, ancestor: &Arc<Self>) -> bool {
+        let mut current = Some(self);
+        while let Some(dictionary) = current {
+            if Arc::ptr_eq(dictionary, ancestor) {
+                return true;
+            }
+            current = dictionary.parent.as_ref();
+        }
+        false
+    }
+
+    /// The number of `value`, if it has one: an integer in `0..2^31` is its own number,
+    /// and any other is looked up in this dictionary and its parents.
+    pub(crate) fn find(&self, value: &Value) -> Option<u32> {
+        if let Some(number) = own_number(value) {
+            return Some(number);
+        }
+        self.find_hashed(hash(value), value)
+    }
+
     fn find_hashed(&self, hash: u64, value: &Value) -> Option<u32> {
-        let values = &self.values;
-        self.positions[shard(hash, self.positions.len())]
-            .find(hash, |&at| values[at as usize] == *value)
-            .map(|&at| self.first + at)
+        let mut current = Some(self);
+        while let Some(dictionary) = current {
+            if !dictionary.values.is_empty()
+                && let Some(&at) = dictionary.positions[shard(hash, dictionary.positions.len())]
+                    .find(hash, |&at| dictionary.values[at as usize] == *value)
+            {
+                return Some(dictionary.first + at);
+            }
+            current = dictionary.parent.as_deref();
+        }
+        None
+    }
+
+    fn find_unnumbered(&self, hash: u64, value: Unnumbered<'_>) -> Option<u32> {
+        let mut current = Some(self);
+        while let Some(dictionary) = current {
+            if !dictionary.values.is_empty()
+                && let Some(&at) = dictionary.positions[shard(hash, dictionary.positions.len())]
+                    .find(hash, |&at| value.is(&dictionary.values[at as usize]))
+            {
+                return Some(dictionary.first + at);
+            }
+            current = dictionary.parent.as_deref();
+        }
+        None
     }
 
     fn number_hashed(&mut self, hash: u64, value: &Value) -> u32 {
@@ -249,6 +294,10 @@ impl Dictionary {
     /// the order of the parts that found them. Then the values new to each part are
     /// numbered after the last part's, and each part of the text reads its numbers.
     pub(crate) fn number_found(&mut self, found: &[Found<'_>]) -> Vec<Vec<u32>> {
+        debug_assert!(
+            self.parent.is_none(),
+            "parallel load numbers into a root dictionary"
+        );
         if found.iter().map(|part| part.values.len()).sum::<usize>() < 4096 {
             return found
                 .iter()
@@ -275,6 +324,7 @@ impl Dictionary {
             })
             .collect();
         let Self {
+            parent: _,
             first,
             values,
             hashes,
@@ -374,13 +424,9 @@ impl Dictionary {
             .collect()
     }
 
-    fn number_unnumbered(&mut self, hash: u64, value: Unnumbered<'_>) -> u32 {
-        let values = &self.values;
-        let shards = self.positions.len();
-        if let Some(&at) =
-            self.positions[shard(hash, shards)].find(hash, |&at| value.is(&values[at as usize]))
-        {
-            return self.first + at;
+    pub(crate) fn number_unnumbered(&mut self, hash: u64, value: Unnumbered<'_>) -> u32 {
+        if let Some(number) = self.find_unnumbered(hash, value) {
+            return number;
         }
         self.number_hashed(hash, &value.value())
     }
@@ -392,10 +438,31 @@ impl Dictionary {
         self.number_hashed(hash(value), value)
     }
 
-    /// The value it numbered `number`, if it did.
+    /// The value it (or a parent dictionary) numbered `number`, if any did.
     pub(crate) fn value(&self, number: u32) -> Option<&Value> {
-        let at = number.checked_sub(self.first)?;
-        self.values.get(at as usize)
+        let mut current = Some(self);
+        while let Some(dictionary) = current {
+            if let Some(at) = number.checked_sub(dictionary.first) {
+                return dictionary.values.get(at as usize);
+            }
+            current = dictionary.parent.as_deref();
+        }
+        None
+    }
+
+    /// Decodes `number`: an integer below [`NUMBERED`] is its own value; any other comes
+    /// from this dictionary or a parent.
+    ///
+    /// # Panics
+    /// If neither this dictionary nor its parents gave `number`.
+    pub(crate) fn decode(&self, number: u32) -> Cow<'_, Value> {
+        if number < NUMBERED {
+            return Cow::Owned(Value::Integer(i64::from(number)));
+        }
+        Cow::Borrowed(
+            self.value(number)
+                .expect("a number this dictionary or a parent gave"),
+        )
     }
 }
 
@@ -411,6 +478,17 @@ impl Numbering {
     pub(crate) fn new(store: Arc<Dictionary>) -> Self {
         let own = Dictionary::starting_at(store.end());
         Self { store, own }
+    }
+
+    /// Freezes this numbering into a shared dictionary: the store's directly if this
+    /// evaluation numbered nothing new, or a child dictionary extending it otherwise.
+    pub(crate) fn into_dictionary(mut self) -> Arc<Dictionary> {
+        if self.own.values.is_empty() {
+            self.store
+        } else {
+            self.own.parent = Some(self.store);
+            Arc::new(self.own)
+        }
     }
 
     /// The number of `value`, if it has one: if no number is `value`'s, no row has it.

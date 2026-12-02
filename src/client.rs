@@ -293,6 +293,9 @@ impl<'store, S: ?Sized> DatafoxClient<'store, S> {
     {
         if self.strategy == EvaluationStrategy::Serial {
             let body = self.environment.compiled_query(query)?;
+            if let Some(facts) = self.storage.numbered() {
+                return crate::dense::evaluate_query(&body, &self.environment.prelude, facts);
+            }
             return self.evaluator()?.eval_body(&body);
         }
         let prepared = self.prepare(query)?;

@@ -33,7 +33,66 @@ use crate::table::{
     BITS, Bits, Candidates, Grouped, Keys, Matrix, Positions, Rows, Staged, Stored, Table, Taken,
     hash_row,
 };
-use crate::{Aggregate, Error, FactStore, InMemoryStorage, NumberedFacts, Program, Result, Value};
+use crate::{
+    Aggregate, Error, Evaluation as QueryEvaluation, FactStore, InMemoryStorage, NumberedFacts,
+    Prelude, Program, Result, Substitution, Value,
+};
+
+/// Evaluates a query's `body` over `facts`, decoding only the matching answer bindings.
+///
+/// # Errors
+/// If the body can't be planned or a builtin fails during evaluation.
+pub(crate) fn evaluate_query(
+    body: &body::Body,
+    prelude: &Prelude,
+    facts: &NumberedFacts,
+) -> Result<QueryEvaluation> {
+    let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
+    let mut store = StoreRelations {
+        facts,
+        prelude: prelude.facts(),
+        relations: Vec::new(),
+        positions: FxHashMap::default(),
+    };
+    let plan = body.plan(None, None, prelude, &mut |predicate, _, _, pattern| {
+        store.estimate(predicate, pattern, &mut numbering)
+    })?;
+    let names = body.names();
+    let sink_slots: Vec<usize> = (0..names.len()).collect();
+    let mut empty_tables: Vec<Table> = Vec::new();
+    let empty_growing: Vec<bool> = Vec::new();
+    let mut resolver = Resolver {
+        store: &mut store,
+        tables: &mut empty_tables,
+        numbering: &mut numbering,
+        growing: &empty_growing,
+        bound: facts.bound(),
+    };
+    let pipeline = Pipeline::new(&plan, &sink_slots, &mut resolver);
+    let positions: Vec<usize> = sink_slots
+        .iter()
+        .map(|&slot| pipeline.position(slot))
+        .collect();
+    let context = Context {
+        numbering: &numbering,
+        store: &store.relations,
+        tables: &empty_tables,
+        delta: 0..0,
+    };
+    let mut substitutions = Vec::new();
+    pipeline.run(&context, &mut |batch| {
+        for row in batch.rows() {
+            let bindings = names.iter().cloned().zip(
+                positions
+                    .iter()
+                    .map(|&at| numbering.value(row[at]).into_owned()),
+            );
+            substitutions.push(Substitution::from_bindings(bindings));
+        }
+        Ok(())
+    })?;
+    Ok(QueryEvaluation::new(substitutions))
+}
 
 /// Evaluates the relations `wanted` need (every one, if `None`) of `compiled`, which
 /// `program` compiled to, over `facts`.
@@ -101,11 +160,14 @@ fn evaluate_on_pool(
         evaluation.stratum(stratum)?;
     }
     let Evaluation {
-        numbering, tables, ..
+        numbering,
+        tables,
+        bound,
+        ..
     } = evaluation;
     let rows = tables.into_iter().map(Table::into_rows).collect();
     Ok(Derived::of_numbers(DerivedNumbers::new(
-        numbering, names, rows,
+        numbering, names, rows, bound,
     )))
 }
 
@@ -446,6 +508,32 @@ impl StoreRelations<'_> {
             .or_default()
             .push((arity, position));
         position
+    }
+
+    /// The number of rows of `predicate` matching `pattern`, using cached grouped indexes
+    /// without decoding values.
+    fn estimate(
+        &mut self,
+        predicate: &str,
+        pattern: &[Option<Value>],
+        numbering: &mut Numbering,
+    ) -> usize {
+        let Some(at) = self.position(predicate, pattern.len(), numbering) else {
+            return 0;
+        };
+        let stored = &self.relations[at];
+        let columns: Vec<usize> = (0..pattern.len())
+            .filter(|&column| pattern[column].is_some())
+            .collect();
+        if columns.is_empty() {
+            return stored.rows().len();
+        }
+        let key: Option<Vec<u32>> = pattern
+            .iter()
+            .flatten()
+            .map(|value| numbering.find(value))
+            .collect();
+        key.map_or(0, |key| stored.grouped(&columns).count(&key))
     }
 }
 
@@ -1284,27 +1372,7 @@ impl Evaluation<'_> {
         match (source, delta) {
             (Source::Derived(_), Some(rows)) => rows,
             (Source::Derived(number), None) => self.tables[*number].len(),
-            (Source::Store, _) => {
-                let Some(at) = self
-                    .store
-                    .position(predicate, pattern.len(), &mut self.numbering)
-                else {
-                    return 0;
-                };
-                let stored = &self.store.relations[at];
-                let columns: Vec<usize> = (0..pattern.len())
-                    .filter(|&column| pattern[column].is_some())
-                    .collect();
-                if columns.is_empty() {
-                    return stored.rows().len();
-                }
-                let key: Option<Vec<u32>> = pattern
-                    .iter()
-                    .flatten()
-                    .map(|value| self.numbering.find(value))
-                    .collect();
-                key.map_or(0, |key| stored.grouped(&columns).count(&key))
-            }
+            (Source::Store, _) => self.store.estimate(predicate, pattern, &mut self.numbering),
         }
     }
 
@@ -1455,6 +1523,9 @@ impl Evaluation<'_> {
                 };
                 let (mut counted, largest) = Counts::finish(&counts, row);
                 drop(counts);
+                if largest > 0 && largest < NUMBERED {
+                    self.bound = self.bound.max(largest + 1);
+                }
                 let numbering = &mut self.numbering;
                 if largest >= NUMBERED {
                     // A count past the integers that are their own numbers is numbered.

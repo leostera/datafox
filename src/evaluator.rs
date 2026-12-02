@@ -47,7 +47,7 @@ pub struct Evaluation {
 }
 
 impl Evaluation {
-    fn new(substitutions: Vec<Substitution>) -> Self {
+    pub(crate) fn new(substitutions: Vec<Substitution>) -> Self {
         Self {
             substitutions: substitutions.into_iter(),
         }
