@@ -10,7 +10,7 @@ use tracing::debug;
 
 use crate::load::{FactColumn, LoadError};
 use crate::numbers::{Dictionary, NUMBERED, Unnumbered, hash_integer, hash_text, own_number};
-use crate::table::{Rows, Stored};
+use crate::table::{ColumnRange, Rows, Stored};
 use crate::{Result, Value};
 
 pub type FactTuple = Vec<Value>;
@@ -263,6 +263,7 @@ struct BuilderRelation {
     arity: usize,
     numbers: Vec<u32>,
     rows: usize,
+    column_ranges: Vec<ColumnRange>,
 }
 
 /// Builds [`NumberedFacts`] straight into dense `u32` rows, avoiding [`Value`] tuple
@@ -326,8 +327,13 @@ impl NumberedFactsBuilder {
         let end = self.dictionary.end();
         let relation = builder_relation(&mut self.relations, predicate, row.len());
         relation.numbers.reserve(row.len());
-        for &FactId(number) in row {
-            record_number(number, end, &mut self.bound);
+        for (column, &FactId(number)) in row.iter().enumerate() {
+            record_number(
+                number,
+                end,
+                &mut self.bound,
+                &mut relation.column_ranges[column],
+            );
             relation.numbers.push(number);
         }
         relation.rows += 1;
@@ -355,9 +361,16 @@ impl NumberedFactsBuilder {
         let end = self.dictionary.end();
         let relation = builder_relation(&mut self.relations, predicate, arity);
         relation.numbers.reserve(rows.len());
-        for &FactId(number) in rows {
-            record_number(number, end, &mut self.bound);
-            relation.numbers.push(number);
+        for row in rows.chunks_exact(arity) {
+            for (column, &FactId(number)) in row.iter().enumerate() {
+                record_number(
+                    number,
+                    end,
+                    &mut self.bound,
+                    &mut relation.column_ranges[column],
+                );
+                relation.numbers.push(number);
+            }
         }
         relation.rows += rows.len() / arity;
     }
@@ -370,11 +383,10 @@ impl NumberedFactsBuilder {
                 .into_iter()
                 .filter(|relation| relation.rows > 0)
                 .map(|relation| {
-                    Arc::new(Stored::new(Rows::from_numbers(
-                        relation.arity,
-                        relation.numbers,
-                        relation.rows,
-                    )))
+                    Arc::new(Stored::with_column_ranges(
+                        Rows::from_numbers(relation.arity, relation.numbers, relation.rows),
+                        relation.column_ranges,
+                    ))
                 })
                 .collect();
             if !stored.is_empty() {
@@ -386,14 +398,16 @@ impl NumberedFactsBuilder {
 }
 
 #[inline]
-fn record_number(number: u32, dictionary_end: u32, bound: &mut u32) {
+fn record_number(number: u32, dictionary_end: u32, bound: &mut u32, range: &mut ColumnRange) {
     if number < NUMBERED {
         *bound = (*bound).max(number + 1);
+        range.bound = range.bound.max(number + 1);
     } else {
         assert!(
             number < dictionary_end,
             "FactId does not belong to this NumberedFactsBuilder"
         );
+        range.has_numbered = true;
     }
 }
 
@@ -415,6 +429,7 @@ fn builder_relation<'a>(
         arity,
         numbers: Vec::new(),
         rows: 0,
+        column_ranges: vec![ColumnRange::default(); arity],
     });
     by_arity
         .last_mut()
@@ -446,26 +461,39 @@ impl NumberedFacts {
         let mut numbered = BTreeMap::new();
         let mut bound = 0;
         for (predicate, relation) in relations {
-            let mut by_arity: Vec<Rows> = Vec::new();
+            let mut by_arity: Vec<(Rows, Vec<ColumnRange>)> = Vec::new();
             for tuple in &relation.tuples {
-                let at = match by_arity.iter().position(|rows| rows.arity() == tuple.len()) {
+                let at = match by_arity
+                    .iter()
+                    .position(|(rows, _)| rows.arity() == tuple.len())
+                {
                     Some(at) => at,
                     None => {
-                        by_arity.push(Rows::new(tuple.len()));
+                        by_arity.push((
+                            Rows::new(tuple.len()),
+                            vec![ColumnRange::default(); tuple.len()],
+                        ));
                         by_arity.len() - 1
                     }
                 };
-                by_arity[at].push_numbers(tuple.iter().map(|value| match own_number(value) {
-                    Some(number) => {
-                        bound = bound.max(number + 1);
-                        number
-                    }
-                    None => dictionary.number(value),
-                }));
+                let (rows, ranges) = &mut by_arity[at];
+                rows.push_numbers(tuple.iter().enumerate().map(
+                    |(column, value)| match own_number(value) {
+                        Some(number) => {
+                            bound = bound.max(number + 1);
+                            ranges[column].bound = ranges[column].bound.max(number + 1);
+                            number
+                        }
+                        None => {
+                            ranges[column].has_numbered = true;
+                            dictionary.number(value)
+                        }
+                    },
+                ));
             }
             let stored = by_arity
                 .into_iter()
-                .map(|rows| Arc::new(Stored::new(rows)))
+                .map(|(rows, ranges)| Arc::new(Stored::with_column_ranges(rows, ranges)))
                 .collect();
             numbered.insert(predicate.clone(), stored);
         }
@@ -481,7 +509,12 @@ impl NumberedFacts {
         text: &[u8],
     ) -> std::result::Result<usize, LoadError> {
         let dictionary = Arc::make_mut(&mut self.dictionary);
-        let (numbers, rows, bound) = crate::load::rows(dictionary, columns, text)?;
+        let (numbers, rows, column_ranges) = crate::load::rows(dictionary, columns, text)?;
+        let bound = column_ranges
+            .iter()
+            .map(|range| range.bound)
+            .max()
+            .unwrap_or(0);
         self.bound = self.bound.max(bound);
         let relations = self.relations.entry(predicate.clone()).or_default();
         let arity = columns.len();
@@ -489,10 +522,11 @@ impl NumberedFacts {
             .iter_mut()
             .find(|stored| stored.rows().arity() == arity)
         {
-            Some(stored) => Arc::make_mut(stored).extend(&numbers, rows),
-            None => relations.push(Arc::new(Stored::new(Rows::from_numbers(
-                arity, numbers, rows,
-            )))),
+            Some(stored) => Arc::make_mut(stored).extend(&numbers, rows, &column_ranges),
+            None => relations.push(Arc::new(Stored::with_column_ranges(
+                Rows::from_numbers(arity, numbers, rows),
+                column_ranges,
+            ))),
         }
         self.decoded.insert(predicate, OnceLock::new());
         Ok(rows)

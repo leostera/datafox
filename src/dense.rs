@@ -14,6 +14,7 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -30,8 +31,8 @@ use crate::numbers::{NUMBERED, Numbering, own_number};
 use crate::pipeline::{Batch, Context, Pipeline, Relation, Relations};
 use crate::program::{Derived, DerivedNumbers};
 use crate::table::{
-    BITS, Bits, Candidates, Grouped, Keys, Matrix, Positions, Rows, Staged, Stored, Table, Taken,
-    hash_row,
+    BITS, Bits, Candidates, ColumnRange, Grouped, Keys, Matrix, Positions, Rows, Staged, Stored,
+    Table, Taken, hash_row,
 };
 use crate::{
     Aggregate, Error, Evaluation as QueryEvaluation, FactStore, InMemoryStorage, NumberedFacts,
@@ -117,9 +118,9 @@ fn evaluate_on_pool(
     wanted: Option<&[&str]>,
 ) -> Result<Derived> {
     let needed = wanted.map(|wanted| program.needed(wanted.iter().copied()));
-    let bound = bound(compiled, facts);
+    let bound = bound(compiled, facts, needed.as_ref());
     let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
-    let tables = tables(compiled, facts, bound, &mut numbering);
+    let tables = tables(compiled, facts, needed.as_ref(), bound, &mut numbering);
     let staged = compiled
         .arities
         .iter()
@@ -148,12 +149,7 @@ fn evaluate_on_pool(
     };
     let mut names = Vec::new();
     for stratum in &compiled.strata {
-        if needed.as_ref().is_some_and(|needed| {
-            !stratum
-                .relations
-                .iter()
-                .any(|(predicate, _)| needed.contains(predicate))
-        }) {
+        if !stratum_needed(stratum, needed.as_ref()) {
             continue;
         }
         names.extend(stratum.relations.iter().cloned());
@@ -171,38 +167,92 @@ fn evaluate_on_pool(
     )))
 }
 
-/// One past the largest integer that is its own number in the store's rows or the
-/// program's constants: what a row of only such integers is below.
-fn bound(compiled: &CompiledProgram, facts: &NumberedFacts) -> u32 {
-    let constants = compiled.strata.iter().flat_map(|stratum| {
-        let facts = stratum.facts.iter().flat_map(|(_, tuple)| tuple.iter());
-        let heads = stratum.rules.iter().flat_map(|rule| match &rule.made {
-            Made::Projected(terms) => terms
-                .iter()
-                .filter_map(|term| match term {
-                    Projected::Const(value) => Some(value),
-                    Projected::Slot(_) => None,
-                })
-                .collect::<Vec<_>>(),
-            Made::Aggregated(aggregation) => aggregation
-                .terms
-                .iter()
-                .filter_map(|term| match term {
-                    Aggregated::Key(Projected::Const(value)) => Some(value),
-                    _ => None,
-                })
-                .collect(),
-        });
-        facts.chain(heads)
-    });
-    constants
-        .filter_map(own_number)
-        .map(|number| number + 1)
-        .fold(facts.bound(), u32::max)
+fn stratum_needed(stratum: &Stratum, needed: Option<&BTreeSet<String>>) -> bool {
+    needed.is_none_or(|needed| {
+        stratum
+            .relations
+            .iter()
+            .any(|(predicate, _)| needed.contains(predicate))
+    })
+}
+
+/// One past the largest integer that is its own number in the store relations that the
+/// needed strata read or in their constants: what a row of only such integers is below.
+fn bound(
+    compiled: &CompiledProgram,
+    facts: &NumberedFacts,
+    needed: Option<&BTreeSet<String>>,
+) -> u32 {
+    let mut bound = 0_u32;
+    let prelude = compiled.prelude.facts();
+    for stratum in compiled
+        .strata
+        .iter()
+        .filter(|stratum| stratum_needed(stratum, needed))
+    {
+        for (_, tuple) in &stratum.facts {
+            for value in tuple {
+                if let Some(number) = own_number(value) {
+                    bound = bound.max(number + 1);
+                }
+            }
+        }
+        for rule in &stratum.rules {
+            let head_constants = match &rule.made {
+                Made::Projected(terms) => terms
+                    .iter()
+                    .filter_map(|term| match term {
+                        Projected::Const(value) => Some(value),
+                        Projected::Slot(_) => None,
+                    })
+                    .collect::<Vec<_>>(),
+                Made::Aggregated(aggregation) => aggregation
+                    .terms
+                    .iter()
+                    .filter_map(|term| match term {
+                        Aggregated::Key(Projected::Const(value)) => Some(value),
+                        _ => None,
+                    })
+                    .collect(),
+            };
+            for value in head_constants {
+                if let Some(number) = own_number(value) {
+                    bound = bound.max(number + 1);
+                }
+            }
+            for (predicate, arity) in rule.body.store_atoms() {
+                if let Some(stored) = facts.relation(predicate, arity) {
+                    bound = bound.max(stored.bound());
+                }
+                if prelude.has(predicate) {
+                    for tuple in prelude.scan(predicate, &vec![None; arity]) {
+                        for value in tuple {
+                            if let Some(number) = own_number(value) {
+                                bound = bound.max(number + 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bound
 }
 
 /// The most numbers a column's positions span: what indexing them takes, four bytes each.
 const MOST_SPANNED: usize = 1 << 24;
+
+/// Maximum bitset size (64 KiB) for a non-recursive, non-matrix binary relation: larger
+/// sparse pair tables use a hash table instead of allocating megabytes up front.
+const NON_RECURSIVE_PAIR_BITS: usize = 1 << 19;
+
+/// Above this bitset size (128 KiB) for a binary relation, try compacting via column
+/// origins first when the origin store relations are small enough to scan cheaply.
+const SPARSE_ORIGIN_BITS: usize = 1 << 20;
+
+/// Maximum rows across a column's store origins to scan eagerly for compacting a sparse
+/// binary bitset.
+const SPARSE_ORIGIN_ROWS: usize = 65_536;
 
 /// The atom of `rule`'s body its head takes whole rows of, as the second term of a head
 /// of two ([`body::Body::carried`]): `None` if there's none.
@@ -225,71 +275,146 @@ fn carried(rule: &CompiledRule) -> Option<usize> {
 /// first: those find the most rows already found. One that a rule takes whole rows of
 /// ([`carried`]) is kept as a matrix of them.
 ///
-/// A column's positions are every number below `bound`, if those fit, each its own; or
-/// the numbers the column can hold, if the program says which, the store's and its
-/// constants', each at a position of its own in the numbers' order.
+/// Strata skipped by `needed` get empty hash tables with no bitset allocation. A column's
+/// positions come from its per-column integer bound when all its origins are `< NUMBERED`
+/// integers, or from compacting its origin values when columns hold strings or sparse IDs
+/// from a larger integer range. Non-recursive binary relations cap bitset size to avoid
+/// allocating multi-megabyte bitsets for sparse or empty outputs.
 fn tables(
     compiled: &CompiledProgram,
     facts: &NumberedFacts,
+    needed: Option<&BTreeSet<String>>,
     bound: u32,
     numbering: &mut Numbering,
 ) -> Vec<Table> {
-    let recursive =
+    let is_recursive =
         |stratum: &&Stratum| stratum.rules.iter().any(|rule| !rule.recursive.is_empty());
-    let by_need = compiled
+    let needed_strata: Vec<&Stratum> = compiled
         .strata
         .iter()
-        .filter(recursive)
-        .chain(compiled.strata.iter().filter(|stratum| !recursive(stratum)));
+        .filter(|stratum| stratum_needed(stratum, needed))
+        .collect();
+    let by_need = needed_strata
+        .iter()
+        .copied()
+        .filter(is_recursive)
+        .map(|stratum| (true, stratum))
+        .chain(
+            needed_strata
+                .iter()
+                .copied()
+                .filter(|stratum| !is_recursive(stratum))
+                .map(|stratum| (false, stratum)),
+        );
     let mut matrices = vec![false; compiled.arities.len()];
-    for rule in compiled.strata.iter().flat_map(|stratum| &stratum.rules) {
+    for rule in needed_strata.iter().flat_map(|stratum| &stratum.rules) {
         if carried(rule).is_some() {
             matrices[rule.head] = true;
         }
     }
-    let mut origins = None;
+    let origins = Origins::of(compiled);
+    let prelude = compiled.prelude.facts();
     let mut bits = vec![None; compiled.arities.len()];
     let mut left = BITS;
-    for &(_, number) in by_need.flat_map(|stratum| &stratum.relations) {
-        let arity = compiled.arities[number];
-        if arity > 2 {
-            continue;
-        }
-        let size = |columns: &[Positions]| {
-            if matrices[number] {
-                Matrix::size(columns)
-            } else {
-                Bits::size(columns)
+    for (recursive, stratum) in by_need {
+        for &(_, number) in &stratum.relations {
+            let arity = compiled.arities[number];
+            if arity > 2 {
+                continue;
             }
-        };
-        let below = vec![Positions::Below(bound); arity];
-        let fits = |columns: &[Positions]| size(columns).is_some_and(|size| size <= left);
-        let mut of_origins = || {
-            let origins = origins.get_or_insert_with(|| Origins::of(compiled));
-            // Reading a store's column to place its numbers is no use unless every column
-            // gets positions.
-            if (0..arity).all(|column| origins.known(number, column)) {
+            let matrix = matrices[number];
+            let size = |columns: &[Positions]| {
+                if matrix {
+                    Matrix::size(columns)
+                } else {
+                    Bits::size(columns)
+                }
+            };
+            let budget = if !recursive && !matrix && arity == 2 {
+                left.min(NON_RECURSIVE_PAIR_BITS)
+            } else {
+                left
+            };
+            let fits = |columns: &[Positions]| size(columns).is_some_and(|size| size <= budget);
+            let summaries: Vec<ColumnSummary> = (0..arity)
+                .map(|column| origins.summary(number, column, facts, prelude))
+                .collect();
+            let all_known = summaries.iter().all(|summary| summary.known);
+            let any_numbered = summaries.iter().any(|summary| summary.range.has_numbered);
+            let max_source_rows = summaries
+                .iter()
+                .map(|summary| summary.source_rows)
+                .max()
+                .unwrap_or(0);
+            // `Positions::Below` can only hold `< NUMBERED` integers. If any column holds
+            // dictionary-numbered values (strings, negative or large integers), skip it.
+            let below = (!any_numbered).then(|| {
+                summaries
+                    .iter()
+                    .map(|summary| {
+                        let column_bound = if summary.known {
+                            summary.range.bound
+                        } else {
+                            bound
+                        };
+                        Positions::Below(column_bound)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let below = below.filter(|columns| {
+                arity == 0
+                    || columns
+                        .iter()
+                        .all(|positions| !matches!(positions, Positions::Below(0)))
+            });
+            let below_size = below.as_deref().and_then(size);
+            let mut of_origins = || {
+                if !all_known {
+                    return None;
+                }
                 (0..arity)
                     .map(|column| origins.positions(number, column, facts, numbering))
-                    .collect()
+                    .collect::<Option<Vec<_>>>()
+            };
+            let columns = if matrix {
+                // A row of a matrix is ORed whole: as few bits as its column can hold.
+                of_origins().or_else(|| below.filter(|columns| fits(columns)))
+            } else if arity == 2 && !recursive && max_source_rows > SPARSE_ORIGIN_ROWS {
+                below.filter(|columns| fits(columns))
             } else {
-                None
+                let prefer_origins = below.is_none()
+                    || (arity == 2
+                        && all_known
+                        && max_source_rows <= SPARSE_ORIGIN_ROWS
+                        && below_size.is_none_or(|size| size > SPARSE_ORIGIN_BITS));
+                if prefer_origins {
+                    let compacted = of_origins().filter(|columns| fits(columns));
+                    let direct = below.filter(|columns| fits(columns));
+                    match (compacted, direct) {
+                        (Some(a), Some(b)) => {
+                            if size(&a).unwrap_or(usize::MAX) <= size(&b).unwrap_or(usize::MAX) {
+                                Some(a)
+                            } else {
+                                Some(b)
+                            }
+                        }
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    }
+                } else {
+                    below
+                        .filter(|columns| fits(columns))
+                        .or_else(|| of_origins().filter(|columns| fits(columns)))
+                }
+            };
+            if let Some(columns) = columns
+                && let Some(used) = size(&columns)
+                && used <= budget
+            {
+                left -= used;
+                bits[number] = Some(columns);
             }
-        };
-        let columns = if matrices[number] {
-            // A row of a matrix is ORed whole: as few bits as its column can hold.
-            of_origins().or_else(|| (fits(&below) && bound > 0).then_some(below))
-        } else if fits(&below) && (bound > 0 || arity == 0) {
-            Some(below)
-        } else {
-            of_origins()
-        };
-        if let Some(columns) = columns
-            && let Some(size) = size(&columns)
-            && size <= left
-        {
-            left -= size;
-            bits[number] = Some(columns);
         }
     }
     compiled
@@ -325,6 +450,15 @@ enum Origin {
 /// For each column of each relation a program derives, where its values can come from:
 /// `None` if a rule makes values of its own, an aggregate's or an expression's.
 struct Origins(Vec<Vec<Option<Vec<Origin>>>>);
+
+/// O(1) summary of a derived column's value range and source relation row count, computed
+/// from its [`Origins`] and precomputed [`Stored::column_ranges`] without scanning rows.
+#[derive(Debug, Clone, Copy, Default)]
+struct ColumnSummary {
+    range: ColumnRange,
+    source_rows: usize,
+    known: bool,
+}
 
 impl Origins {
     fn of(compiled: &CompiledProgram) -> Self {
@@ -392,25 +526,57 @@ impl Origins {
         Self(origins)
     }
 
-    /// Whether the program says which numbers column `column` of relation `number` can
-    /// hold: whether no rule makes values of its own there.
-    fn known(&self, number: usize, column: usize) -> bool {
+    /// O(1) summary of the numbers column `column` of relation `number` can hold: whether
+    /// every origin is known (no rule computes values of its own or reads prelude facts),
+    /// the combined [`ColumnRange`], and the total rows across its store origins.
+    fn summary(
+        &self,
+        number: usize,
+        column: usize,
+        facts: &NumberedFacts,
+        prelude: &InMemoryStorage,
+    ) -> ColumnSummary {
         let mut seen = vec![(number, column)];
         let mut next = vec![(number, column)];
+        let mut range = ColumnRange::default();
+        let mut source_rows = 0_usize;
         while let Some((number, column)) = next.pop() {
             let Some(origins) = &self.0[number][column] else {
-                return false;
+                return ColumnSummary::default();
             };
             for origin in origins {
-                if let Origin::Derived { number, column } = origin
-                    && !seen.contains(&(*number, *column))
-                {
-                    seen.push((*number, *column));
-                    next.push((*number, *column));
+                match origin {
+                    Origin::Store {
+                        predicate,
+                        arity,
+                        column,
+                    } => {
+                        if prelude.has(predicate) {
+                            return ColumnSummary::default();
+                        }
+                        if let Some(stored) = facts.relation(predicate, *arity) {
+                            range.merge(stored.column_ranges()[*column]);
+                            source_rows = source_rows.saturating_add(stored.rows().len());
+                        }
+                    }
+                    Origin::Derived { number, column } => {
+                        if !seen.contains(&(*number, *column)) {
+                            seen.push((*number, *column));
+                            next.push((*number, *column));
+                        }
+                    }
+                    Origin::Constant(value) => match own_number(value) {
+                        Some(number) => range.bound = range.bound.max(number + 1),
+                        None => range.has_numbered = true,
+                    },
                 }
             }
         }
-        true
+        ColumnSummary {
+            range,
+            source_rows,
+            known: true,
+        }
     }
 
     /// The numbers column `column` of relation `number` can hold, each at a position:
@@ -2077,5 +2243,125 @@ mod tests {
             );
         }
         assert!(numbered.len("kinds") > 800, "keys of every kind");
+    }
+
+    #[test]
+    fn sparse_and_string_binary_predicates_do_not_allocate_megabyte_bitsets() {
+        use super::{CompiledProgram, Numbering, bound, tables};
+        use std::sync::Arc;
+
+        // Mirrors an AST store for a 14k-node file where individual rules touch tiny or
+        // string-keyed predicates, or only a subset of strata via `wanted`.
+        let mut builder = crate::NumberedFactsBuilder::new();
+        let file = builder.str("crates/core/flags/defs.rs");
+        let kind = builder.str("ident");
+        for id in 0..14_000_u32 {
+            let n = builder.u32(id);
+            let line = builder.u32(id % 500 + 1);
+            builder.push("rust_node", &[n, kind, line]);
+        }
+        for i in 0..173_u32 {
+            let line = builder.u32(i * 3 + 1);
+            let text = builder.str("// banner");
+            builder.push("rust_comment", &[file, line, text]);
+        }
+        // Sparse recursive graph: 200 edges drawn from the 14,000-node ID space.
+        for i in 0..200_u32 {
+            let from = builder.u32(i * 67);
+            let to = builder.u32((i + 1) * 67);
+            builder.push("block_parent", &[from, to]);
+        }
+        let storage = InMemoryStorage::from_numbered(builder.finish());
+        let facts = storage.numbered().expect("numbered");
+        let env = crate::DatafoxEnvironment::new();
+
+        // 1. Non-recursive string-keyed binary predicate over 173 comments (unrelated to rust_node).
+        let comment_rule =
+            parse_program("header(F, L) :- rust_comment(F, L, _).").expect("comment rule");
+        let compiled = CompiledProgram::new(&env, &comment_rule).expect("compiled");
+        let scoped_bound = bound(&compiled, facts, None);
+        assert_eq!(
+            scoped_bound,
+            172 * 3 + 2,
+            "bound ignores unrelated rust_node"
+        );
+        let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
+        let built = tables(&compiled, facts, None, scoped_bound, &mut numbering);
+        assert!(
+            built[0].bits_bytes() <= 1024,
+            "header bitset should be tiny, got {} bytes",
+            built[0].bits_bytes()
+        );
+        let derived = evaluate(&comment_rule, &storage, None).expect("eval");
+        assert_eq!(derived.len("header"), 173);
+
+        // 2. Non-recursive empty binary predicate (`rust_static` has 0 rows).
+        let empty_rule = parse_program("found(F, L) :- rust_static(F, L).").expect("empty rule");
+        let compiled = CompiledProgram::new(&env, &empty_rule).expect("compiled");
+        let scoped_bound = bound(&compiled, facts, None);
+        assert_eq!(scoped_bound, 0);
+        let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
+        let built = tables(&compiled, facts, None, scoped_bound, &mut numbering);
+        assert_eq!(built[0].bits_bytes(), 0);
+        let derived = evaluate(&empty_rule, &storage, None).expect("eval");
+        assert_eq!(derived.len("found"), 0);
+
+        // 3. Non-recursive integer binary predicate referencing 14k rust_node: capped at 64 KiB.
+        let int_pair =
+            parse_program("pair(A, B) :- rust_node(A, _, L), rust_node(B, _, L), A < B, L < 2.")
+                .expect("pair rule");
+        let compiled = CompiledProgram::new(&env, &int_pair).expect("compiled");
+        let scoped_bound = bound(&compiled, facts, None);
+        let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
+        let built = tables(&compiled, facts, None, scoped_bound, &mut numbering);
+        assert!(
+            built[0].bits_bytes() <= 64 * 1024,
+            "non-recursive pair bitset exceeded 64 KiB: {} bytes",
+            built[0].bits_bytes()
+        );
+
+        // 4. Sparse recursive binary predicate over 200 edges from 0..14,000 ID space:
+        // compacts via origins (~20 KiB instead of 23 MiB).
+        let sparse_rec = parse_program(
+            "anc(A, B) :- block_parent(A, B).\n\
+             anc(A, C) :- anc(A, B), block_parent(B, C).\n",
+        )
+        .expect("sparse_rec");
+        let compiled = CompiledProgram::new(&env, &sparse_rec).expect("compiled");
+        let scoped_bound = bound(&compiled, facts, None);
+        let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
+        let built = tables(&compiled, facts, None, scoped_bound, &mut numbering);
+        assert!(
+            built[0].bits_bytes() <= 64 * 1024,
+            "sparse recursive bitset should compact via origins, got {} bytes",
+            built[0].bits_bytes()
+        );
+        let derived = evaluate(&sparse_rec, &storage, None).expect("eval");
+        assert_eq!(derived.len("anc"), 200 * 201 / 2);
+
+        // 5. Unwanted strata allocate 0 bytes of bitsets.
+        let multi = parse_program(
+            "big(A, B) :- rust_node(A, _, _), rust_node(B, _, _).\n\
+             small(F, L) :- rust_comment(F, L, _).\n",
+        )
+        .expect("multi");
+        let compiled = CompiledProgram::new(&env, &multi).expect("compiled");
+        let needed = multi.needed(["small"]);
+        let scoped_bound = bound(&compiled, facts, Some(&needed));
+        assert_eq!(scoped_bound, 172 * 3 + 2);
+        let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
+        let built = tables(
+            &compiled,
+            facts,
+            Some(&needed),
+            scoped_bound,
+            &mut numbering,
+        );
+        let big_idx = compiled
+            .predicates
+            .iter()
+            .position(|name| name == "big")
+            .expect("big");
+        assert_eq!(built[big_idx].bits_bytes(), 0);
     }
 }

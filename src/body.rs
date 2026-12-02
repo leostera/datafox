@@ -355,6 +355,23 @@ impl Body {
             })
     }
 
+    /// Each positive or negated atom that reads a store relation, as `(predicate, arity)`.
+    pub(crate) fn store_atoms(&self) -> impl Iterator<Item = (&str, usize)> + '_ {
+        self.clauses.iter().filter_map(|clause| match clause {
+            Clause::Atom {
+                predicate,
+                source: Source::Store,
+                args,
+            }
+            | Clause::Negated {
+                predicate,
+                source: Source::Store,
+                args,
+            } => Some((predicate.as_str(), args.len())),
+            _ => None,
+        })
+    }
+
     /// The plan of the body for this evaluation: in the order `estimate` makes best, with
     /// the atom at `delta` reading only the last round's tuples, and the one at `last`, if
     /// there's one, after every other. Planned once per order.

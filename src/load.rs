@@ -9,6 +9,7 @@
 use rayon::prelude::*;
 
 use crate::numbers::{Dictionary, Found, NUMBERED, Unnumbered, hash_integer, hash_text};
+use crate::table::ColumnRange;
 
 /// What a column of facts holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,7 +33,7 @@ pub struct LoadError {
 const PART: usize = 1 << 18;
 
 /// The rows of `text`'s lines, as numbers, the values that aren't their own numbered by
-/// `dictionary`: and one past the largest integer that is its own number.
+/// `dictionary`, and per-column number ranges.
 ///
 /// # Errors
 /// If a line doesn't have a column for each of `columns`, separated by tabs, or a column
@@ -41,7 +42,7 @@ pub(crate) fn rows(
     dictionary: &mut Dictionary,
     columns: &[FactColumn],
     text: &[u8],
-) -> Result<(Vec<u32>, usize, u32), LoadError> {
+) -> Result<(Vec<u32>, usize, Vec<ColumnRange>), LoadError> {
     let parts = parts(text);
     let read: Vec<Part<'_>> = parts
         .par_iter()
@@ -51,10 +52,13 @@ pub(crate) fn rows(
         .or_else(|_| first_error(columns, text, &parts))?;
     let mut found = Vec::with_capacity(read.len());
     let mut numbered = Vec::with_capacity(read.len());
-    let (mut rows, mut bound, mut total) = (0, 0, 0);
+    let mut column_ranges = vec![ColumnRange::default(); columns.len()];
+    let (mut rows, mut total) = (0, 0);
     for part in read {
         rows += part.rows;
-        bound = bound.max(part.bound);
+        for (merged, range) in column_ranges.iter_mut().zip(part.column_ranges) {
+            merged.merge(range);
+        }
         total += part.numbers.len();
         found.push(part.found);
         numbered.push(part.numbers);
@@ -74,7 +78,7 @@ pub(crate) fn rows(
     for numbers in numbered {
         all.extend_from_slice(&numbers);
     }
-    Ok((all, rows, bound))
+    Ok((all, rows, column_ranges))
 }
 
 /// The ranges of `text` its cores read: whole lines, at least [`PART`] bytes each but the
@@ -127,8 +131,8 @@ struct Part<'t> {
     numbers: Vec<u32>,
     rows: usize,
     found: Found<'t>,
-    /// One past the largest integer that is its own number.
-    bound: u32,
+    /// Per-column bounds and dictionary-number flags.
+    column_ranges: Vec<ColumnRange>,
 }
 
 /// The rows of `text`, whole lines: or where in it a line goes wrong, and how.
@@ -143,7 +147,7 @@ fn read<'t>(columns: &[FactColumn], text: &'t [u8]) -> Result<Part<'t>, (usize, 
         numbers: Vec::with_capacity(text.len() / 4),
         rows: 0,
         found: Found::with_capacity(found),
-        bound: 0,
+        column_ranges: vec![ColumnRange::default(); columns.len()],
     };
     let mut at = 0;
     while at < text.len() {
@@ -151,9 +155,13 @@ fn read<'t>(columns: &[FactColumn], text: &'t [u8]) -> Result<Part<'t>, (usize, 
         for (column, kind) in columns.iter().enumerate() {
             let last = column + 1 == columns.len();
             let number = match kind {
-                FactColumn::Integer => integer(text, &mut at, &mut part).ok_or_else(|| {
-                    (line, "a column of integers holds something else".to_owned())
-                })?,
+                FactColumn::Integer => {
+                    let number = integer(text, &mut at, &mut part).ok_or_else(|| {
+                        (line, "a column of integers holds something else".to_owned())
+                    })?;
+                    part.column_ranges[column].record(number);
+                    number
+                }
                 FactColumn::Symbol => {
                     let start = at;
                     while at < text.len() && text[at] != b'\t' && text[at] != b'\n' {
@@ -165,6 +173,7 @@ fn read<'t>(columns: &[FactColumn], text: &'t [u8]) -> Result<Part<'t>, (usize, 
                     }
                     let symbol = std::str::from_utf8(&text[start..end])
                         .map_err(|_| (line, "a symbol isn't UTF-8".to_owned()))?;
+                    part.column_ranges[column].has_numbered = true;
                     part.found
                         .number(Unnumbered::text(symbol), hash_text(symbol))
                 }
@@ -221,9 +230,7 @@ fn integer<'t>(text: &'t [u8], at: &mut usize, part: &mut Part<'t>) -> Option<u3
     if !negative && value < u64::from(NUMBERED) {
         // Below 2^31: fits.
         #[allow(clippy::cast_possible_truncation)]
-        let own = value as u32;
-        part.bound = part.bound.max(own + 1);
-        return Some(own);
+        return Some(value as u32);
     }
     let integer = if negative {
         0_i64.checked_sub_unsigned(value)?
@@ -243,7 +250,8 @@ mod tests {
 
     fn load(columns: &[FactColumn], text: &str) -> Result<(Vec<Value>, usize), LoadError> {
         let mut dictionary = Dictionary::default();
-        let (numbers, rows, bound) = rows(&mut dictionary, columns, text.as_bytes())?;
+        let (numbers, rows, ranges) = rows(&mut dictionary, columns, text.as_bytes())?;
+        let bound = ranges.iter().map(|range| range.bound).max().unwrap_or(0);
         let values = numbers
             .iter()
             .map(|&number| {

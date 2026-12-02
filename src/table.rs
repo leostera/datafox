@@ -16,10 +16,12 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use hashbrown::HashTable;
 use rayon::prelude::*;
+
+use crate::numbers::NUMBERED;
 
 /// The end of a chain: no row.
 const NONE: u32 = u32::MAX;
@@ -1640,6 +1642,13 @@ impl Table {
         self.rows.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn bits_bytes(&self) -> usize {
+        self.bits.as_ref().map_or(0, |bits| {
+            bits.words.len() * std::mem::size_of::<AtomicU64>()
+        })
+    }
+
     /// Its rows, without what finds them.
     pub(crate) fn into_rows(self) -> Rows {
         self.rows
@@ -1872,18 +1881,54 @@ impl Candidates {
     }
 }
 
+/// Summary of the numbers in one column of a [`Stored`] relation: one past the largest
+/// `< NUMBERED` integer in the column, and whether any `>= NUMBERED` value appears.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ColumnRange {
+    pub(crate) bound: u32,
+    pub(crate) has_numbered: bool,
+}
+
+impl ColumnRange {
+    #[inline]
+    pub(crate) fn record(&mut self, number: u32) {
+        if number < NUMBERED {
+            self.bound = self.bound.max(number + 1);
+        } else {
+            self.has_numbered = true;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.bound = self.bound.max(other.bound);
+        self.has_numbered |= other.has_numbered;
+    }
+}
+
 /// A store's relation, of one arity: its rows as numbers, and the groupings evaluations
 /// built of them, kept for the evaluations after.
 #[derive(Debug)]
 pub(crate) struct Stored {
     rows: Rows,
+    column_ranges: OnceLock<Vec<ColumnRange>>,
     groupings: Mutex<Vec<Arc<Grouped>>>,
 }
 
 impl Clone for Stored {
     /// Its rows: the groupings evaluations built are built again for the copy.
     fn clone(&self) -> Self {
-        Self::new(self.rows.clone())
+        let column_ranges = self
+            .column_ranges
+            .get()
+            .cloned()
+            .map(OnceLock::from)
+            .unwrap_or_default();
+        Self {
+            rows: self.rows.clone(),
+            column_ranges,
+            groupings: Mutex::default(),
+        }
     }
 }
 
@@ -1891,13 +1936,29 @@ impl Stored {
     pub(crate) fn new(rows: Rows) -> Self {
         Self {
             rows,
+            column_ranges: OnceLock::new(),
             groupings: Mutex::default(),
         }
     }
 
-    /// Adds the `len` rows in `numbers`: groupings built before are built again.
-    pub(crate) fn extend(&mut self, numbers: &[u32], len: usize) {
+    pub(crate) fn with_column_ranges(rows: Rows, ranges: Vec<ColumnRange>) -> Self {
+        debug_assert_eq!(ranges.len(), rows.arity(), "one range per column");
+        Self {
+            rows,
+            column_ranges: OnceLock::from(ranges),
+            groupings: Mutex::default(),
+        }
+    }
+
+    /// Adds the `len` rows in `numbers`, merging `ranges` into the cached column summaries:
+    /// groupings built before are built again.
+    pub(crate) fn extend(&mut self, numbers: &[u32], len: usize, ranges: &[ColumnRange]) {
         self.rows.extend(numbers, len);
+        if let Some(existing) = self.column_ranges.get_mut() {
+            for (current, &added) in existing.iter_mut().zip(ranges) {
+                current.merge(added);
+            }
+        }
         self.groupings
             .get_mut()
             .expect("groupings are never locked across a panic")
@@ -1906,6 +1967,30 @@ impl Stored {
 
     pub(crate) fn rows(&self) -> &Rows {
         &self.rows
+    }
+
+    /// Per-column bounds and dictionary-number flags: precomputed on load/build, or computed
+    /// once lazily if a later layered evaluation reads this relation.
+    pub(crate) fn column_ranges(&self) -> &[ColumnRange] {
+        self.column_ranges.get_or_init(|| {
+            let arity = self.rows.arity();
+            let mut ranges = vec![ColumnRange::default(); arity];
+            for row in self.rows.each(0..self.rows.len()) {
+                for (range, &number) in ranges.iter_mut().zip(row) {
+                    range.record(number);
+                }
+            }
+            ranges
+        })
+    }
+
+    /// One past the largest `< NUMBERED` integer in any column of this relation.
+    pub(crate) fn bound(&self) -> u32 {
+        self.column_ranges()
+            .iter()
+            .map(|range| range.bound)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Its rows grouped by `columns`: built the first time an evaluation asks.
