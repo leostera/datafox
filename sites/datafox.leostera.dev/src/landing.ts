@@ -89,7 +89,6 @@ export function landing(): string {
         <p class="copy-toast" role="status" hidden></p>
       </div>
     </div>
-    <p class="small">Rust 1.88+ · MIT · zero <code>unsafe</code> · <a href="https://docs.rs/datafox">docs.rs</a></p>
   </div>
 </header>
 <main>

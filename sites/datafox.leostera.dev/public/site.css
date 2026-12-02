@@ -227,9 +227,6 @@ h1 {
   z-index: 2;
 }
 .copy-toast[hidden] { display: none; }
-.small { margin: 2px 0 0; font-size: 13px; color: var(--ink-3); }
-.small a { text-decoration: none; border-bottom: 1px solid var(--hair); }
-.small a:hover { color: var(--ink); border-bottom-color: var(--fox); }
 
 /* Walkthrough: steps beside a clean editor window. */
 .turn {
