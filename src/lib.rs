@@ -85,8 +85,8 @@ pub use program::{
 };
 pub use storage::{
     AtomRole, FactEstimate, FactRequest, FactRequestHints, FactRequestMode, FactScan, FactStore,
-    FactTuple, InMemoryStorage, NumberedFacts, PatternValue, Projection, SnapshotSelector, Storage,
-    TaggedTupleStream, TupleStream, finished_stream, matches_pattern,
+    FactTuple, InMemoryStorage, NumberedFacts, NumberedFactsBuilder, PatternValue, Projection,
+    SnapshotSelector, Storage, TaggedTupleStream, TupleStream, finished_stream, matches_pattern,
 };
 pub use substitution::Substitution;
 pub use term::Term;

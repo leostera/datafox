@@ -374,7 +374,7 @@ impl Dictionary {
             .collect()
     }
 
-    fn number_unnumbered(&mut self, hash: u64, value: Unnumbered<'_>) -> u32 {
+    pub(crate) fn number_unnumbered(&mut self, hash: u64, value: Unnumbered<'_>) -> u32 {
         let values = &self.values;
         let shards = self.positions.len();
         if let Some(&at) =

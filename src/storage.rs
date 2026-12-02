@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::load::{FactColumn, LoadError};
-use crate::numbers::{Dictionary, NUMBERED, own_number};
+use crate::numbers::{Dictionary, NUMBERED, Unnumbered, hash_integer, hash_text, own_number};
 use crate::table::{Rows, Stored};
 use crate::{Result, Value};
 
@@ -240,14 +240,121 @@ pub trait FactStore: Send + Sync {
 
 /// A store's facts as numbers ([`FactStore::numbered`]): each relation's rows of numbers,
 /// the dictionary that numbers their values, and what evaluations built to find the rows,
-/// kept for the evaluations after them. Only datafox's stores build them, for now.
+/// kept for the evaluations after them.
 #[derive(Debug, Clone)]
 pub struct NumberedFacts {
     dictionary: Arc<Dictionary>,
     /// Each predicate's rows, one relation for each arity its tuples have.
     relations: BTreeMap<String, Vec<Arc<Stored>>>,
+    /// Each predicate decoded into value tuples on demand, when read outside dense evaluation.
+    decoded: BTreeMap<String, OnceLock<StoredRelation>>,
     /// One past the largest integer that is its own number in any row.
     bound: u32,
+}
+
+/// Builds [`NumberedFacts`] straight into dense `u32` rows, avoiding [`Value`] tuple
+/// allocation and a separate numbering pass.
+#[derive(Debug, Default)]
+pub struct NumberedFactsBuilder {
+    dictionary: Dictionary,
+    bound: u32,
+    relations: BTreeMap<(String, usize), Vec<u32>>,
+}
+
+impl NumberedFactsBuilder {
+    /// An empty builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Numbers `text` as a [`Value::String`], returning its dense `u32`.
+    pub fn str(&mut self, text: &str) -> u32 {
+        self.dictionary
+            .number_unnumbered(hash_text(text), Unnumbered::text(text))
+    }
+
+    /// Numbers `value` as a [`Value::Integer`]: integers in `0..2^31` are their own
+    /// numbers; all others are numbered by the dictionary.
+    pub fn int(&mut self, value: i64) -> u32 {
+        if let Ok(number) = u32::try_from(value)
+            && number < NUMBERED
+        {
+            self.bound = self.bound.max(number + 1);
+            return number;
+        }
+        self.dictionary
+            .number_unnumbered(hash_integer(value), Unnumbered::Integer(value))
+    }
+
+    /// Numbers a non-negative `u32` integer directly (`< 2^31` is its own number).
+    pub fn u32(&mut self, value: u32) -> u32 {
+        if value < NUMBERED {
+            self.bound = self.bound.max(value + 1);
+            return value;
+        }
+        self.int(i64::from(value))
+    }
+
+    /// Appends one already-numbered row to `predicate`.
+    pub fn push(&mut self, predicate: impl Into<String>, row: &[u32]) {
+        self.relations
+            .entry((predicate.into(), row.len()))
+            .or_default()
+            .extend_from_slice(row);
+    }
+
+    /// Appends flat already-numbered rows (`numbers.len()` must be a multiple of `arity`,
+    /// with `arity > 0`) to `predicate`.
+    ///
+    /// # Panics
+    /// If `arity == 0` or `numbers.len()` is not a multiple of `arity`.
+    pub fn extend_rows(&mut self, predicate: impl Into<String>, arity: usize, numbers: Vec<u32>) {
+        assert!(arity > 0, "extend_rows requires arity > 0");
+        assert!(
+            numbers.len().is_multiple_of(arity),
+            "row buffer length {} is not a multiple of arity {arity}",
+            numbers.len()
+        );
+        if numbers.is_empty() {
+            return;
+        }
+        let key = (predicate.into(), arity);
+        match self.relations.entry(key) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(numbers);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                slot.get_mut().extend_from_slice(&numbers);
+            }
+        }
+    }
+
+    /// Finishes the numbered facts.
+    pub fn finish(self) -> NumberedFacts {
+        let mut relations: BTreeMap<String, Vec<Arc<Stored>>> = BTreeMap::new();
+        for ((predicate, arity), numbers) in self.relations {
+            let rows = numbers.len().checked_div(arity).unwrap_or(0);
+            if rows == 0 {
+                continue;
+            }
+            relations
+                .entry(predicate)
+                .or_default()
+                .push(Arc::new(Stored::new(Rows::from_numbers(
+                    arity, numbers, rows,
+                ))));
+        }
+        let decoded = relations
+            .keys()
+            .map(|predicate| (predicate.clone(), OnceLock::new()))
+            .collect();
+        NumberedFacts {
+            dictionary: Arc::new(self.dictionary),
+            relations,
+            decoded,
+            bound: self.bound,
+        }
+    }
 }
 
 impl NumberedFacts {
@@ -280,9 +387,14 @@ impl NumberedFacts {
                 .collect();
             numbered.insert(predicate.clone(), stored);
         }
+        let decoded = numbered
+            .keys()
+            .map(|predicate| (predicate.clone(), OnceLock::new()))
+            .collect();
         Self {
             dictionary: Arc::new(dictionary),
             relations: numbered,
+            decoded,
             bound,
         }
     }
@@ -298,7 +410,7 @@ impl NumberedFacts {
         let dictionary = Arc::make_mut(&mut self.dictionary);
         let (numbers, rows, bound) = crate::load::rows(dictionary, columns, text)?;
         self.bound = self.bound.max(bound);
-        let relations = self.relations.entry(predicate).or_default();
+        let relations = self.relations.entry(predicate.clone()).or_default();
         let arity = columns.len();
         match relations
             .iter_mut()
@@ -309,12 +421,11 @@ impl NumberedFacts {
                 arity, numbers, rows,
             )))),
         }
+        self.decoded.insert(predicate, OnceLock::new());
         Ok(rows)
     }
 
-    /// Its relations as tuples of values: a predicate's tuples of each arity after those
-    /// of the arity before.
-    fn decode(&self) -> BTreeMap<String, StoredRelation> {
+    fn decode_one(&self, by_arity: &[Arc<Stored>]) -> StoredRelation {
         let value = |number: u32| {
             if number < NUMBERED {
                 Value::Integer(i64::from(number))
@@ -325,18 +436,29 @@ impl NumberedFacts {
                     .clone()
             }
         };
+        let tuples = by_arity
+            .iter()
+            .flat_map(|stored| stored.rows().each(0..stored.rows().len()))
+            .map(|row| row.iter().map(|&number| value(number)).collect())
+            .collect();
+        let mut relation = StoredRelation::default();
+        relation.extend(tuples);
+        relation
+    }
+
+    /// One predicate's tuples, decoded once on demand.
+    fn decoded_predicate(&self, predicate: &str) -> Option<&StoredRelation> {
+        let by_arity = self.relations.get(predicate)?;
+        let cell = self.decoded.get(predicate)?;
+        Some(cell.get_or_init(|| self.decode_one(by_arity)))
+    }
+
+    /// Its relations as tuples of values: a predicate's tuples of each arity after those
+    /// of the arity before.
+    fn decode(&self) -> BTreeMap<String, StoredRelation> {
         self.relations
             .iter()
-            .map(|(predicate, by_arity)| {
-                let tuples = by_arity
-                    .iter()
-                    .flat_map(|stored| stored.rows().each(0..stored.rows().len()))
-                    .map(|row| row.iter().map(|&number| value(number)).collect())
-                    .collect();
-                let mut relation = StoredRelation::default();
-                relation.extend(tuples);
-                (predicate.clone(), relation)
-            })
+            .map(|(predicate, by_arity)| (predicate.clone(), self.decode_one(by_arity)))
             .collect()
     }
 
@@ -570,6 +692,15 @@ impl InMemoryStorage {
             relations.entry(predicate).or_default().extend(tuples);
         }
         storage
+    }
+
+    /// A store holding `numbered` directly, without decoding into value tuples unless a
+    /// non-numbered scan reads a predicate.
+    pub fn from_numbered(numbered: NumberedFacts) -> Self {
+        Self {
+            values: OnceLock::new(),
+            numbered: OnceLock::from(Arc::new(numbered)),
+        }
     }
 
     pub fn insert(&mut self, predicate: impl Into<String>, tuple: FactTuple) {
@@ -878,7 +1009,12 @@ impl FactStore for InMemoryStorage {
         predicate: &str,
         pattern: &'pattern [Option<Value>],
     ) -> Self::Scan<'store, 'pattern> {
-        let Some(relation) = self.relations().get(predicate) else {
+        let relation = match (self.values.get(), self.numbered.get()) {
+            (Some(values), _) => values.get(predicate),
+            (None, Some(numbered)) => numbered.decoded_predicate(predicate),
+            (None, None) => None,
+        };
+        let Some(relation) = relation else {
             return FactScan::Empty;
         };
         match best_index(relation, pattern) {
@@ -903,7 +1039,22 @@ impl FactStore for InMemoryStorage {
     }
 
     fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> FactEstimate {
-        let Some(relation) = self.relations().get(predicate) else {
+        let relation = match (self.values.get(), self.numbered.get()) {
+            (Some(values), _) => values.get(predicate),
+            (None, Some(numbered)) => {
+                if pattern.iter().all(Option::is_none) {
+                    let rows: usize = numbered
+                        .relations
+                        .get(predicate)
+                        .map(|by_arity| by_arity.iter().map(|s| s.rows().len()).sum())
+                        .unwrap_or(0);
+                    return FactEstimate::upper_bound(rows);
+                }
+                numbered.decoded_predicate(predicate)
+            }
+            (None, None) => None,
+        };
+        let Some(relation) = relation else {
             return FactEstimate::exact(0);
         };
         match best_index(relation, pattern) {
@@ -1109,5 +1260,43 @@ mod tests {
             vec![&vec![Value::integer(2), Value::integer(3)]]
         );
         assert_eq!(decoded.estimate("edge", &pattern).rows, 1);
+    }
+
+    #[test]
+    fn numbered_facts_builder_evaluates_and_decodes_lazily() {
+        let mut builder = super::NumberedFactsBuilder::new();
+        let a = builder.str("alpha");
+        let b = builder.str("beta_string_longer_than_sixteen_bytes");
+        let neg = builder.int(-42);
+        let big = builder.int(1_i64 << 40);
+        let n0 = builder.u32(0);
+        let n1 = builder.u32(1);
+        builder.push("tag", &[n0, a]);
+        builder.push("tag", &[n1, b]);
+        builder.extend_rows("edge", 2, vec![n0, n1, n1, neg, neg, big]);
+        let storage = InMemoryStorage::from_numbered(builder.finish());
+
+        let program = crate::parse_program(
+            "reach(X, Y) :- edge(X, Y).\nreach(X, Z) :- reach(X, Y), edge(Y, Z).\n",
+        )
+        .expect("program");
+        let derived = crate::evaluate(&program, &storage, None).expect("evaluate");
+        assert_eq!(derived.len("reach"), 6);
+
+        // Scanning `tag` decodes only `tag`, leaving `edge` undecoded.
+        let pattern = [Some(Value::integer(1)), None];
+        let tags: Vec<&super::FactTuple> = storage.scan("tag", &pattern).collect();
+        assert_eq!(
+            tags,
+            vec![&vec![
+                Value::integer(1),
+                Value::string("beta_string_longer_than_sixteen_bytes"),
+            ]]
+        );
+        let numbered = storage.numbered().expect("numbered");
+        assert!(numbered.decoded["tag"].get().is_some());
+        assert!(numbered.decoded["edge"].get().is_none());
+        assert_eq!(storage.estimate("edge", &[None, None]).rows, 3);
+        assert!(numbered.decoded["edge"].get().is_none());
     }
 }
