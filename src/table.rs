@@ -511,6 +511,35 @@ impl Grouped {
         self.payload_width
     }
 
+    /// Returns a dense `(offsets, neighbors)` CSR over `0..num_nodes` when this grouped
+    /// index maps a single dense integer key column to a single payload column.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn dense_csr(
+        &self,
+        num_nodes: usize,
+    ) -> Option<(std::borrow::Cow<'_, [u32]>, &[u32])> {
+        if self.payload_width != 1 {
+            return None;
+        }
+        let By::Number { first } = self.by else {
+            return None;
+        };
+        let first = first as usize;
+        if first == 0 && self.starts.len() == num_nodes + 1 {
+            return Some((std::borrow::Cow::Borrowed(&self.starts), &self.payload));
+        }
+        if first.checked_add(self.starts.len())? > num_nodes + 1 {
+            return None;
+        }
+        let total = u32::try_from(self.payload.len()).ok()?;
+        let mut offsets = vec![0_u32; num_nodes + 1];
+        offsets[first..first + self.starts.len()].copy_from_slice(&self.starts);
+        for slot in &mut offsets[first + self.starts.len()..] {
+            *slot = total;
+        }
+        Some((std::borrow::Cow::Owned(offsets), &self.payload))
+    }
+
     /// The row range of `key`'s group.
     #[inline]
     pub(crate) fn lookup_range(&self, key: &[u32]) -> Range<usize> {

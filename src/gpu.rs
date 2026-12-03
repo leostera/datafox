@@ -9,9 +9,9 @@
 //! transparently to the CPU dense evaluator with bit-for-bit identical answers.
 
 use std::ops::Range;
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
@@ -30,12 +30,14 @@ const NO_ROW: u32 = u32::MAX;
 /// stratum to the GPU: 16,384 `u32` words (64 KiB).
 const DEFAULT_MIN_MATRIX_WORDS: usize = 16_384;
 
-/// Default minimum edges to offload a unary frontier stratum to the GPU.
+/// Default minimum edges to offload a unary frontier stratum to the GPU: 500,000 edges.
 ///
-/// Disabled by default (`usize::MAX`) because building and uploading a fresh CSR to `wgpu`
-/// per evaluation costs more than multi-core CPU BFS on single-shot queries; callers can
-/// opt in via [`GpuAccelerator::with_min_work`].
-const DEFAULT_MIN_FRONTIER_EDGES: usize = usize::MAX;
+/// Reuses `Stored`'s parallel payload-only CSR (`Grouped`) on cold runs and caches the
+/// uploaded GPU CSR buffers across evaluations via a `Weak<Stored>` handle.
+const DEFAULT_MIN_FRONTIER_EDGES: usize = 500_000;
+
+/// Maximum number of cached GPU frontier CSRs retained per [`GpuAccelerator`].
+const MAX_CACHED_FRONTIER_CSRS: usize = 8;
 
 /// Maximum adaptive rounds packed into a single GPU command submission.
 const MAX_BATCH_ROUNDS: usize = 64;
@@ -78,14 +80,25 @@ pub struct GpuAccelerator {
     pipelines: Pipelines,
     min_matrix_words: usize,
     min_frontier_edges: usize,
+    frontier_cache: Mutex<Vec<CachedFrontierCsr>>,
     #[cfg(test)]
     dispatched_strata: AtomicUsize,
+}
+
+struct CachedFrontierCsr {
+    stored: Weak<Stored>,
+    swap: bool,
+    num_nodes: usize,
+    edge_count: usize,
+    b_offsets: Arc<wgpu::Buffer>,
+    b_neighbors: Arc<wgpu::Buffer>,
 }
 
 struct Pipelines {
     matrix_or_csr: wgpu::ComputePipeline,
     matrix_or_load: wgpu::ComputePipeline,
     matrix_or_store: wgpu::ComputePipeline,
+    matrix_bilinear_csr: wgpu::ComputePipeline,
     matrix_commit_dirty: wgpu::ComputePipeline,
     refresh_changed_cols: wgpu::ComputePipeline,
     reach_step: wgpu::ComputePipeline,
@@ -151,6 +164,7 @@ impl GpuAccelerator {
             matrix_or_csr: make("matrix_or_csr"),
             matrix_or_load: make("matrix_or_load"),
             matrix_or_store: make("matrix_or_store"),
+            matrix_bilinear_csr: make("matrix_bilinear_csr"),
             matrix_commit_dirty: make("matrix_commit_dirty"),
             refresh_changed_cols: make("refresh_changed_cols"),
             reach_step: make("reach_step"),
@@ -163,6 +177,7 @@ impl GpuAccelerator {
             pipelines,
             min_matrix_words: DEFAULT_MIN_MATRIX_WORDS,
             min_frontier_edges: DEFAULT_MIN_FRONTIER_EDGES,
+            frontier_cache: Mutex::new(Vec::new()),
             #[cfg(test)]
             dispatched_strata: AtomicUsize::new(0),
         })
@@ -289,6 +304,10 @@ impl GpuAccelerator {
             .rules
             .iter()
             .any(|rule| matches!(rule, MatrixRule::Store { .. }));
+        let has_bilinear = plan
+            .rules
+            .iter()
+            .any(|rule| matches!(rule, MatrixRule::Bilinear { .. }));
 
         // Build `col_to_row` when indirect rules (`Load` or `Store`) are present.
         let mut col_to_row = Vec::new();
@@ -310,53 +329,101 @@ impl GpuAccelerator {
             }
         }
 
-        // Resolve all edge relations up front and check row coverage soundness.
+        // Resolve all edge relations up front and check row/column coverage soundness.
         let mut copy_csrs: Vec<DstCsr> = Vec::new();
         let mut load_edges: Vec<Vec<GpuEdge>> = Vec::new();
         let mut store_edges: Vec<Vec<GpuEdge>> = Vec::new();
+        let mut bilinear_csrs: Vec<(DenseCsr, DenseCsr)> = Vec::new();
         for rule in &plan.rules {
-            let (source, swap) = match rule {
+            match rule {
                 MatrixRule::Copy { source, swap }
                 | MatrixRule::Load { source, swap }
-                | MatrixRule::Store { source, swap } => (source, *swap),
-            };
-            let stored = match source {
-                EdgeSource::Store(predicate) => store_relation(predicate, 2),
-                EdgeSource::Derived(_) => None,
-            };
-            let rows_ref = match (source, stored.as_deref()) {
-                (EdgeSource::Store(_), Some(s)) => s.rows(),
-                (EdgeSource::Store(_), None) => continue,
-                (EdgeSource::Derived(id), _) => tables[*id].rows(),
-            };
-            if rows_ref.is_empty() {
-                continue;
-            }
-            match rule {
-                MatrixRule::Copy { .. } => {
-                    let Some(edges) = map_directed_edges(rows_ref, swap, &row_pos, true) else {
-                        return false;
+                | MatrixRule::Store { source, swap } => {
+                    let stored = match source {
+                        EdgeSource::Store(predicate) => store_relation(predicate, 2),
+                        EdgeSource::Derived(_) => None,
                     };
-                    if !edges.is_empty() {
-                        copy_csrs.push(DstCsr::build(&edges, num_rows));
+                    let rows_ref = match (source, stored.as_deref()) {
+                        (EdgeSource::Store(_), Some(s)) => s.rows(),
+                        (EdgeSource::Store(_), None) => continue,
+                        (EdgeSource::Derived(id), _) => tables[*id].rows(),
+                    };
+                    if rows_ref.is_empty() {
+                        continue;
+                    }
+                    match rule {
+                        MatrixRule::Copy { .. } => {
+                            let Some(edges) = map_directed_edges(rows_ref, *swap, &row_pos, true)
+                            else {
+                                return false;
+                            };
+                            if !edges.is_empty() {
+                                copy_csrs.push(DstCsr::build(&edges, num_rows));
+                            }
+                        }
+                        MatrixRule::Load { .. } => {
+                            let Some(edges) = map_directed_edges(rows_ref, *swap, &row_pos, true)
+                            else {
+                                return false;
+                            };
+                            if !edges.is_empty() {
+                                load_edges.push(edges);
+                            }
+                        }
+                        MatrixRule::Store { .. } => {
+                            // For `Store`, both endpoints of `E(p, q)` are read as rows of `H`:
+                            // an edge whose `p` or `q` isn't in `row_pos` can never match `H`.
+                            let Some(edges) = map_directed_edges(rows_ref, *swap, &row_pos, false)
+                            else {
+                                return false;
+                            };
+                            if !edges.is_empty() {
+                                store_edges.push(edges);
+                            }
+                        }
+                        MatrixRule::Bilinear { .. } => unreachable!(),
                     }
                 }
-                MatrixRule::Load { .. } => {
-                    let Some(edges) = map_directed_edges(rows_ref, swap, &row_pos, true) else {
-                        return false;
+                MatrixRule::Bilinear {
+                    left_source,
+                    left_swap,
+                    right_source,
+                    right_swap,
+                } => {
+                    let left_stored = match left_source {
+                        EdgeSource::Store(predicate) => store_relation(predicate, 2),
+                        EdgeSource::Derived(_) => None,
                     };
-                    if !edges.is_empty() {
-                        load_edges.push(edges);
+                    let right_stored = match right_source {
+                        EdgeSource::Store(predicate) => store_relation(predicate, 2),
+                        EdgeSource::Derived(_) => None,
+                    };
+                    let left_rows = match (left_source, left_stored.as_deref()) {
+                        (EdgeSource::Store(_), Some(s)) => s.rows(),
+                        (EdgeSource::Store(_), None) => continue,
+                        (EdgeSource::Derived(id), _) => tables[*id].rows(),
+                    };
+                    let right_rows = match (right_source, right_stored.as_deref()) {
+                        (EdgeSource::Store(_), Some(s)) => s.rows(),
+                        (EdgeSource::Store(_), None) => continue,
+                        (EdgeSource::Derived(id), _) => tables[*id].rows(),
+                    };
+                    if left_rows.is_empty() || right_rows.is_empty() {
+                        continue;
                     }
-                }
-                MatrixRule::Store { .. } => {
-                    // For `Store`, both endpoints of `E(p, q)` are read as rows of `H`:
-                    // an edge whose `p` or `q` isn't in `row_pos` can never match `H`.
-                    let Some(edges) = map_directed_edges(rows_ref, swap, &row_pos, false) else {
+                    let Some(l_edges) = map_directed_edges(left_rows, *left_swap, &row_pos, true)
+                    else {
                         return false;
                     };
-                    if !edges.is_empty() {
-                        store_edges.push(edges);
+                    let Some(r_edges) = map_directed_edges(right_rows, *right_swap, &col_pos, true)
+                    else {
+                        return false;
+                    };
+                    if !l_edges.is_empty() && !r_edges.is_empty() {
+                        bilinear_csrs.push((
+                            DenseCsr::build(&l_edges, num_rows),
+                            DenseCsr::build(&r_edges, num_cols),
+                        ));
                     }
                 }
             }
@@ -365,7 +432,7 @@ impl GpuAccelerator {
         // Branching guard for Copy-only strata: a degree-1 chain (every destination has
         // in-degree <= 1) converges in O(N) sequential rounds where GPU barrier latency
         // loses to a single CPU core. Bypass when thresholds are explicitly zeroed.
-        if self.min_matrix_words > 0 && !has_load && !has_store {
+        if self.min_matrix_words > 0 && !has_load && !has_store && !has_bilinear {
             let total_edges: usize = copy_csrs.iter().map(|csr| csr.sources.len()).sum();
             let max_in_deg: u32 = copy_csrs
                 .iter()
@@ -381,6 +448,15 @@ impl GpuAccelerator {
         for csr in &copy_csrs {
             if csr.sources.len().saturating_mul(4) > max_binding
                 || csr.offsets.len().saturating_mul(4) > max_binding
+            {
+                return false;
+            }
+        }
+        for (l_csr, r_csr) in &bilinear_csrs {
+            if l_csr.sources.len().saturating_mul(4) > max_binding
+                || l_csr.offsets.len().saturating_mul(4) > max_binding
+                || r_csr.sources.len().saturating_mul(4) > max_binding
+                || r_csr.offsets.len().saturating_mul(4) > max_binding
             {
                 return false;
             }
@@ -432,7 +508,11 @@ impl GpuAccelerator {
         }
 
         // If every rule had zero active edges, round 0 is already the fixpoint!
-        if copy_csrs.is_empty() && load_edges.is_empty() && store_edges.is_empty() {
+        if copy_csrs.is_empty()
+            && load_edges.is_empty()
+            && store_edges.is_empty()
+            && bilinear_csrs.is_empty()
+        {
             tables[head].complete();
             return true;
         }
@@ -449,6 +529,7 @@ impl GpuAccelerator {
             &copy_csrs,
             &load_edges,
             &store_edges,
+            &bilinear_csrs,
         ) else {
             return false;
         };
@@ -481,6 +562,7 @@ impl GpuAccelerator {
         copy_csrs: &[DstCsr],
         load_edges: &[Vec<GpuEdge>],
         store_edges: &[Vec<GpuEdge>],
+        bilinear_csrs: &[(DenseCsr, DenseCsr)],
     ) -> Option<Vec<u32>> {
         let num_rows_u32 = u32::try_from(num_rows).ok()?;
         let num_cols_u32 = u32::try_from(num_cols).ok()?;
@@ -643,6 +725,34 @@ impl GpuAccelerator {
             store_dispatches.push((count, [make_bg(&b_ch0), make_bg(&b_ch1)]));
         }
 
+        let mut bilinear_dispatches: Vec<[wgpu::BindGroup; 2]> =
+            Vec::with_capacity(bilinear_csrs.len());
+        for (l_csr, r_csr) in bilinear_csrs {
+            let b_lo = self.storage_init("bl_l_off", &l_csr.offsets, wgpu::BufferUsages::empty());
+            let b_ls = self.storage_init("bl_l_src", &l_csr.sources, wgpu::BufferUsages::empty());
+            let b_ro = self.storage_init("bl_r_off", &r_csr.offsets, wgpu::BufferUsages::empty());
+            let b_rs = self.storage_init("bl_r_src", &r_csr.sources, wgpu::BufferUsages::empty());
+            let layout = self.pipelines.matrix_bilinear_csr.get_bind_group_layout(0);
+            let make_bg = |cur_ch: &wgpu::Buffer| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_bilinear"),
+                    layout: &layout,
+                    entries: &[
+                        bg_entry(0, &b_lo),
+                        bg_entry(1, &b_ls),
+                        bg_entry(2, &b_ro),
+                        bg_entry(3, &b_rs),
+                        bg_entry(4, &b_delta),
+                        bg_entry(5, cur_ch),
+                        bg_entry(6, &b_staged),
+                        bg_entry(7, &b_dirty),
+                        bg_entry(8, &u_common),
+                    ],
+                })
+            };
+            bilinear_dispatches.push([make_bg(&b_ch0), make_bg(&b_ch1)]);
+        }
+
         let commit_layout = self.pipelines.matrix_commit_dirty.get_bind_group_layout(0);
         let bg_commit = [
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -721,6 +831,14 @@ impl GpuAccelerator {
                         &self.pipelines.matrix_or_csr,
                         &bgs[phase],
                         *count,
+                    );
+                }
+                for bgs in &bilinear_dispatches {
+                    dispatch_pass(
+                        &mut encoder,
+                        &self.pipelines.matrix_bilinear_csr,
+                        &bgs[phase],
+                        num_rows_u32,
                     );
                 }
                 if !load_dispatches.is_empty() || !store_dispatches.is_empty() {
@@ -856,57 +974,118 @@ impl GpuAccelerator {
             return false;
         }
 
-        // Build outgoing CSR `(offsets, neighbors)` over `0..num_nodes` in parallel.
-        let mut degree = vec![0_u32; num_nodes];
-        let mut edge_count = 0_usize;
-        for (stored, derived_id, swap) in &sources {
-            let rows = match (stored.as_deref(), *derived_id) {
-                (Some(s), None) => s.rows(),
-                (None, Some(id)) => tables[id].rows(),
-                _ => unreachable!("each source is store or derived"),
+        // Fast path for a single `Stored` binary edge relation over `Positions::Below(num_nodes)`:
+        // reuse cached GPU CSR buffers across evaluations (via `Weak<Stored>`) and, on miss,
+        // reuse `Stored::grouped`'s parallel payload-only CSR directly instead of rebuilding
+        // single-threaded.
+        let cached_buffers: Option<(Arc<wgpu::Buffer>, Arc<wgpu::Buffer>, usize)> =
+            if let [(Some(stored), None, swap)] = sources.as_slice()
+                && matches!(pos, Positions::Below(_))
+            {
+                let (src_col, dst_col) = if *swap { (1, 0) } else { (0, 1) };
+                let ranges = stored.column_ranges();
+                let dst_fits = ranges
+                    .get(dst_col)
+                    .is_some_and(|r| !r.has_numbered && (r.bound as usize) <= num_nodes);
+                let src_unnumbered = ranges.get(src_col).is_some_and(|r| !r.has_numbered);
+                if dst_fits && src_unnumbered {
+                    if let Some(hit) = self.lookup_frontier_csr(stored, *swap, num_nodes) {
+                        Some(hit)
+                    } else {
+                        let grouped = stored.grouped(&[src_col]);
+                        grouped.dense_csr(num_nodes).map(|(offsets, neighbors)| {
+                            let edge_count = neighbors.len();
+                            let b_offsets = Arc::new(self.storage_init(
+                                "r_offsets_cached",
+                                &offsets,
+                                wgpu::BufferUsages::empty(),
+                            ));
+                            let b_neighbors = Arc::new(self.storage_init(
+                                "r_neighbors_cached",
+                                neighbors,
+                                wgpu::BufferUsages::empty(),
+                            ));
+                            self.insert_frontier_csr(
+                                stored,
+                                *swap,
+                                num_nodes,
+                                edge_count,
+                                Arc::clone(&b_offsets),
+                                Arc::clone(&b_neighbors),
+                            );
+                            (b_offsets, b_neighbors, edge_count)
+                        })
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
             };
-            let (src_col, dst_col) = if *swap { (1, 0) } else { (0, 1) };
-            for row in rows.each(0..rows.len()) {
-                let Some(u) = pos.position(row[src_col]) else {
-                    continue;
+
+        let (b_offsets, b_neighbors, edge_count) = if let Some(cached) = cached_buffers {
+            cached
+        } else {
+            // General CSR path (multiple edge relations or compacted `Positions::Some`).
+            let mut degree = vec![0_u32; num_nodes];
+            let mut edge_count = 0_usize;
+            for (stored, derived_id, swap) in &sources {
+                let rows = match (stored.as_deref(), *derived_id) {
+                    (Some(s), None) => s.rows(),
+                    (None, Some(id)) => tables[id].rows(),
+                    _ => unreachable!("each source is store or derived"),
                 };
-                let Some(_) = pos.position(row[dst_col]) else {
-                    // Destination falls outside `pos`: fall back to CPU so no tuple is lost.
-                    return false;
-                };
-                degree[u as usize] += 1;
-                edge_count += 1;
+                let (src_col, dst_col) = if *swap { (1, 0) } else { (0, 1) };
+                for row in rows.each(0..rows.len()) {
+                    let Some(u) = pos.position(row[src_col]) else {
+                        continue;
+                    };
+                    let Some(_) = pos.position(row[dst_col]) else {
+                        // Destination falls outside `pos`: fall back to CPU so no tuple is lost.
+                        return false;
+                    };
+                    degree[u as usize] += 1;
+                    edge_count += 1;
+                }
             }
-        }
+            if edge_count == 0 {
+                tables[head].complete();
+                return true;
+            }
+            let mut offsets = vec![0_u32; num_nodes + 1];
+            for i in 0..num_nodes {
+                offsets[i + 1] = offsets[i] + degree[i];
+            }
+            let mut cursor = offsets[..num_nodes].to_vec();
+            let mut neighbors = vec![0_u32; edge_count];
+            for (stored, derived_id, swap) in &sources {
+                let rows = match (stored.as_deref(), *derived_id) {
+                    (Some(s), None) => s.rows(),
+                    (None, Some(id)) => tables[id].rows(),
+                    _ => unreachable!("each source is store or derived"),
+                };
+                let (src_col, dst_col) = if *swap { (1, 0) } else { (0, 1) };
+                for row in rows.each(0..rows.len()) {
+                    let Some(u) = pos.position(row[src_col]) else {
+                        continue;
+                    };
+                    let Some(v) = pos.position(row[dst_col]) else {
+                        return false;
+                    };
+                    let at = cursor[u as usize] as usize;
+                    neighbors[at] = v;
+                    cursor[u as usize] += 1;
+                }
+            }
+            (
+                Arc::new(self.storage_init("r_offsets", &offsets, wgpu::BufferUsages::empty())),
+                Arc::new(self.storage_init("r_neighbors", &neighbors, wgpu::BufferUsages::empty())),
+                edge_count,
+            )
+        };
         if edge_count == 0 {
             tables[head].complete();
             return true;
-        }
-
-        let mut offsets = vec![0_u32; num_nodes + 1];
-        for i in 0..num_nodes {
-            offsets[i + 1] = offsets[i] + degree[i];
-        }
-        let mut cursor = offsets[..num_nodes].to_vec();
-        let mut neighbors = vec![0_u32; edge_count];
-        for (stored, derived_id, swap) in &sources {
-            let rows = match (stored.as_deref(), *derived_id) {
-                (Some(s), None) => s.rows(),
-                (None, Some(id)) => tables[id].rows(),
-                _ => unreachable!("each source is store or derived"),
-            };
-            let (src_col, dst_col) = if *swap { (1, 0) } else { (0, 1) };
-            for row in rows.each(0..rows.len()) {
-                let Some(u) = pos.position(row[src_col]) else {
-                    continue;
-                };
-                let Some(v) = pos.position(row[dst_col]) else {
-                    return false;
-                };
-                let at = cursor[u as usize] as usize;
-                neighbors[at] = v;
-                cursor[u as usize] += 1;
-            }
         }
 
         let mut visited_host = vec![0_u32; visited_words];
@@ -928,8 +1107,8 @@ impl GpuAccelerator {
 
         let Some(visited_result) = self.execute_frontier_fixpoint(
             num_nodes,
-            &offsets,
-            &neighbors,
+            &b_offsets,
+            &b_neighbors,
             &visited_host,
             &frontier_host,
         ) else {
@@ -943,19 +1122,64 @@ impl GpuAccelerator {
         true
     }
 
+    fn lookup_frontier_csr(
+        &self,
+        stored: &Arc<Stored>,
+        swap: bool,
+        num_nodes: usize,
+    ) -> Option<(Arc<wgpu::Buffer>, Arc<wgpu::Buffer>, usize)> {
+        let mut cache = self.frontier_cache.lock().ok()?;
+        cache.retain(|entry| entry.stored.strong_count() > 0);
+        cache.iter().find_map(|entry| {
+            let strong = entry.stored.upgrade()?;
+            (Arc::ptr_eq(&strong, stored) && entry.swap == swap && entry.num_nodes == num_nodes)
+                .then(|| {
+                    (
+                        Arc::clone(&entry.b_offsets),
+                        Arc::clone(&entry.b_neighbors),
+                        entry.edge_count,
+                    )
+                })
+        })
+    }
+
+    fn insert_frontier_csr(
+        &self,
+        stored: &Arc<Stored>,
+        swap: bool,
+        num_nodes: usize,
+        edge_count: usize,
+        b_offsets: Arc<wgpu::Buffer>,
+        b_neighbors: Arc<wgpu::Buffer>,
+    ) {
+        let Ok(mut cache) = self.frontier_cache.lock() else {
+            return;
+        };
+        cache.retain(|entry| entry.stored.strong_count() > 0);
+        if cache.len() >= MAX_CACHED_FRONTIER_CSRS {
+            cache.remove(0);
+        }
+        cache.push(CachedFrontierCsr {
+            stored: Arc::downgrade(stored),
+            swap,
+            num_nodes,
+            edge_count,
+            b_offsets,
+            b_neighbors,
+        });
+    }
+
     fn execute_frontier_fixpoint(
         &self,
         num_nodes: usize,
-        offsets: &[u32],
-        neighbors: &[u32],
+        b_offsets: &wgpu::Buffer,
+        b_neighbors: &wgpu::Buffer,
         visited_host: &[u32],
         frontier_host: &[u32],
     ) -> Option<Vec<u32>> {
         let frontier_bytes = u64::try_from(num_nodes.max(1).checked_mul(4)?).ok()?;
         let visited_bytes = u64::try_from(visited_host.len().checked_mul(4)?).ok()?;
 
-        let b_offsets = self.storage_init("r_offsets", offsets, wgpu::BufferUsages::empty());
-        let b_neighbors = self.storage_init("r_neighbors", neighbors, wgpu::BufferUsages::empty());
         let b_visited = self.storage_init("r_visited", visited_host, wgpu::BufferUsages::COPY_SRC);
         let b_f0 = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("r_f0"),
@@ -991,8 +1215,8 @@ impl GpuAccelerator {
                 label: Some("bg_reach_0"),
                 layout: &layout,
                 entries: &[
-                    bg_entry(0, &b_offsets),
-                    bg_entry(1, &b_neighbors),
+                    bg_entry(0, b_offsets),
+                    bg_entry(1, b_neighbors),
                     bg_entry(2, &b_f0),
                     bg_entry(3, &b_visited),
                     bg_entry(4, &b_f1),
@@ -1004,8 +1228,8 @@ impl GpuAccelerator {
                 label: Some("bg_reach_1"),
                 layout: &layout,
                 entries: &[
-                    bg_entry(0, &b_offsets),
-                    bg_entry(1, &b_neighbors),
+                    bg_entry(0, b_offsets),
+                    bg_entry(1, b_neighbors),
                     bg_entry(2, &b_f1),
                     bg_entry(3, &b_visited),
                     bg_entry(4, &b_f0),
@@ -1185,6 +1409,13 @@ enum MatrixRule<'a> {
     Load { source: EdgeSource<'a>, swap: bool },
     /// `H(target, A) :- E(p, q), H(p, target), H(q, A)` (or transposed)
     Store { source: EdgeSource<'a>, swap: bool },
+    /// `H(X, Y) :- E_left(X, A), H(A, B), E_right(B, Y)` (or transposed)
+    Bilinear {
+        left_source: EdgeSource<'a>,
+        left_swap: bool,
+        right_source: EdgeSource<'a>,
+        right_swap: bool,
+    },
 }
 
 struct MatrixPlan<'a> {
@@ -1258,6 +1489,52 @@ fn recognize_matrix_rule(
             ext.push(atom);
         }
     }
+    let h_pair = |atom: &SimpleAtom<'_>| {
+        if transposed {
+            (atom.args[1], atom.args[0])
+        } else {
+            (atom.args[0], atom.args[1])
+        }
+    };
+
+    // Two-sided bilinear step: H(dst_row, dst_col) :- E_left(dst_row, src_row),
+    // H(src_row, src_col), E_right(dst_col, src_col) (in any edge orientation).
+    if let ([only], [e1, e2]) = (rec.as_slice(), ext.as_slice()) {
+        let (src_row, src_col) = h_pair(only);
+        if !all_distinct_4(head_dst, carried, src_row, src_col) {
+            return None;
+        }
+        fn make_source<'a>(atom: &SimpleAtom<'a>) -> EdgeSource<'a> {
+            match atom.source {
+                Source::Store => EdgeSource::Store(atom.predicate),
+                Source::Derived(id) => EdgeSource::Derived(*id),
+            }
+        }
+        if let (Some(left_swap), Some(right_swap)) = (
+            match_edge(e1.args[0], e1.args[1], head_dst, src_row),
+            match_edge(e2.args[0], e2.args[1], carried, src_col),
+        ) {
+            return Some(MatrixRule::Bilinear {
+                left_source: make_source(e1),
+                left_swap,
+                right_source: make_source(e2),
+                right_swap,
+            });
+        }
+        if let (Some(left_swap), Some(right_swap)) = (
+            match_edge(e2.args[0], e2.args[1], head_dst, src_row),
+            match_edge(e1.args[0], e1.args[1], carried, src_col),
+        ) {
+            return Some(MatrixRule::Bilinear {
+                left_source: make_source(e2),
+                left_swap,
+                right_source: make_source(e1),
+                right_swap,
+            });
+        }
+        return None;
+    }
+
     let [edge] = ext.as_slice() else {
         return None;
     };
@@ -1268,13 +1545,6 @@ fn recognize_matrix_rule(
     let source = match edge.source {
         Source::Store => EdgeSource::Store(edge.predicate),
         Source::Derived(id) => EdgeSource::Derived(*id),
-    };
-    let h_pair = |atom: &SimpleAtom<'_>| {
-        if transposed {
-            (atom.args[1], atom.args[0])
-        } else {
-            (atom.args[0], atom.args[1])
-        }
     };
 
     match rec.as_slice() {
@@ -1396,6 +1666,34 @@ struct DstCsr {
     dst_rows: Vec<u32>,
     offsets: Vec<u32>,
     sources: Vec<u32>,
+}
+
+/// Dense destination-grouped CSR indexed directly by `0..num_dst` (`offsets.len() == num_dst + 1`).
+struct DenseCsr {
+    offsets: Vec<u32>,
+    sources: Vec<u32>,
+}
+
+impl DenseCsr {
+    fn build(edges: &[GpuEdge], num_dst: usize) -> Self {
+        let mut degree = vec![0_u32; num_dst];
+        for e in edges {
+            degree[e.u as usize] += 1;
+        }
+        let mut offsets = vec![0_u32; num_dst + 1];
+        for i in 0..num_dst {
+            offsets[i + 1] = offsets[i] + degree[i];
+        }
+        let mut cursor = offsets[..num_dst].to_vec();
+        let mut sources = vec![0_u32; edges.len()];
+        for e in edges {
+            let u = e.u as usize;
+            let at = cursor[u] as usize;
+            sources[at] = e.v;
+            cursor[u] += 1;
+        }
+        Self { offsets, sources }
+    }
 }
 
 impl DstCsr {
@@ -1820,21 +2118,104 @@ mod tests {
     }
 
     #[test]
-    fn gpu_falls_back_cleanly_for_unsupported_strata() {
-        let store = InMemoryStorage::from_facts([(
-            "parent".to_string(),
-            vec![
-                vec![Value::integer(0), Value::integer(1)],
-                vec![Value::integer(0), Value::integer(2)],
-                vec![Value::integer(1), Value::integer(3)],
-                vec![Value::integer(2), Value::integer(4)],
-            ],
-        )]);
+    fn gpu_bilinear_same_generation_and_dag_parity() {
+        // 1. Binary tree same-generation (depth 6, 127 nodes)
+        let mut parent = Vec::new();
+        for p in 0..63_i64 {
+            parent.push(vec![Value::integer(p), Value::integer(2 * p + 1)]);
+            parent.push(vec![Value::integer(p), Value::integer(2 * p + 2)]);
+        }
+        let tree = InMemoryStorage::from_facts([("parent".to_string(), parent)]);
         assert_cpu_gpu_parity(
             "sg(X, Y) :- parent(P, X), parent(P, Y), X != Y.\n\
              sg(X, Y) :- parent(A, X), sg(A, B), parent(B, Y).",
-            &store,
+            &tree,
             &["sg"],
+            1,
+        );
+
+        // 2. General multi-parent cyclic graph + mixed Copy and Bilinear rules in one stratum
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        let mut copy = Vec::new();
+        for i in 0..32_i64 {
+            left.push(vec![Value::integer(i), Value::integer((i + 1) % 32)]);
+            left.push(vec![Value::integer(i), Value::integer((i + 5) % 32)]);
+            right.push(vec![Value::integer((i + 3) % 32), Value::integer(i)]);
+            if i % 4 == 0 {
+                copy.push(vec![Value::integer((i + 7) % 32), Value::integer(i)]);
+            }
+        }
+        let dag = InMemoryStorage::from_facts([
+            (
+                "seed".to_string(),
+                vec![vec![Value::integer(0), Value::integer(1)]],
+            ),
+            ("left".to_string(), left),
+            ("right".to_string(), right),
+            ("copy".to_string(), copy),
+        ]);
+        assert_cpu_gpu_parity(
+            "rel(X, Y) :- seed(X, Y).\n\
+             rel(X, Y) :- left(X, A), rel(A, B), right(B, Y).\n\
+             rel(X, Y) :- copy(X, A), rel(A, Y).",
+            &dag,
+            &["rel"],
+            1,
+        );
+    }
+
+    #[test]
+    fn gpu_frontier_csr_cache_reuse_parity() {
+        let mut edges = Vec::new();
+        for i in 0..200_i64 {
+            edges.push(vec![Value::integer(i), Value::integer((i + 1) % 200)]);
+            if i % 3 == 0 {
+                edges.push(vec![Value::integer(i), Value::integer((i + 17) % 200)]);
+            }
+        }
+        let store = InMemoryStorage::from_facts([
+            ("seed".to_string(), vec![vec![Value::integer(0)]]),
+            ("edge".to_string(), edges),
+        ]);
+        let program = parse_program(
+            "reach(X) :- seed(X).\n\
+             reach(Y) :- reach(X), edge(X, Y).",
+        )
+        .expect("program");
+        let cpu = evaluate(&program, &store, None).expect("cpu");
+        let (gpu_acc, env) = gpu_env();
+        let first = evaluate_in(&env, &program, &store, None).expect("first gpu");
+        let second = evaluate_in(&env, &program, &store, None).expect("second gpu");
+        assert_eq!(gpu_acc.dispatched_strata(), 2);
+        assert_eq!(
+            gpu_acc.frontier_cache.lock().expect("cache").len(),
+            1,
+            "second evaluation should reuse the cached GPU CSR buffer"
+        );
+        assert_eq!(sorted_tuples(&first, "reach"), sorted_tuples(&cpu, "reach"));
+        assert_eq!(
+            sorted_tuples(&second, "reach"),
+            sorted_tuples(&cpu, "reach")
+        );
+    }
+
+    #[test]
+    fn gpu_falls_back_cleanly_for_unsupported_strata() {
+        let store = InMemoryStorage::from_facts([(
+            "edge".to_string(),
+            vec![
+                vec![Value::integer(0), Value::integer(1)],
+                vec![Value::integer(1), Value::integer(2)],
+                vec![Value::integer(2), Value::integer(3)],
+            ],
+        )]);
+        // Ternary recursive relation falls back cleanly to CPU.
+        assert_cpu_gpu_parity(
+            "tri(X, Y, Z) :- edge(X, Y), edge(Y, Z).\n\
+             tri(X, Y, W) :- tri(X, Y, Z), edge(Z, W).",
+            &store,
+            &["tri"],
             0,
         );
     }

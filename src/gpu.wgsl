@@ -408,6 +408,147 @@ fn matrix_or_store(
 }
 
 // ---------------------------------------------------------------------------
+// 3b. Bilinear (two-sided) binary matrix step (zero atomics, 8 storage buffers):
+//     H(X, Y) :- E_left(X, A), H(A, B), E_right(B, Y)
+//     Each workgroup owns one destination row `X` (dispatched over `0..num_rows`).
+// ---------------------------------------------------------------------------
+@group(0) @binding(0) var<storage, read> bl_left_offsets: array<u32>;
+@group(0) @binding(1) var<storage, read> bl_left_sources: array<u32>;
+@group(0) @binding(2) var<storage, read> bl_right_offsets: array<u32>;
+@group(0) @binding(3) var<storage, read> bl_right_sources: array<u32>;
+@group(0) @binding(4) var<storage, read> bl_delta: array<u32>;
+@group(0) @binding(5) var<storage, read> bl_changed: array<u32>;
+@group(0) @binding(6) var<storage, read_write> bl_staged: array<u32>;
+@group(0) @binding(7) var<storage, read_write> bl_dirty: array<u32>;
+@group(0) @binding(8) var<uniform> bl_params: MatrixParams;
+
+const BL_SRAM_WORDS: u32 = 1024u;
+
+var<workgroup> wg_bl_active: atomic<u32>;
+var<workgroup> wg_bl_dirty: atomic<u32>;
+var<workgroup> wg_bl_tmp: array<u32, 1024>;
+
+@compute @workgroup_size(128)
+fn matrix_bilinear_csr(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+) {
+    let row = wg_id.y * num_wg.x + wg_id.x;
+    if (row >= bl_params.num_rows) {
+        return;
+    }
+    let tid = local_id.x;
+    let l_start = bl_left_offsets[row];
+    let l_end = bl_left_offsets[row + 1u];
+    if (l_start == l_end) {
+        return;
+    }
+
+    if (tid == 0u) {
+        atomicStore(&wg_bl_active, 0u);
+        atomicStore(&wg_bl_dirty, 0u);
+    }
+    workgroupBarrier();
+
+    for (var e = l_start + tid; e < l_end; e = e + WG_SIZE) {
+        if (bl_changed[bl_left_sources[e]] != 0u) {
+            atomicStore(&wg_bl_active, 1u);
+            break;
+        }
+    }
+    workgroupBarrier();
+
+    if (atomicLoad(&wg_bl_active) == 0u) {
+        return;
+    }
+
+    let stride = bl_params.stride;
+    let num_cols = bl_params.num_cols;
+    let dst_off = row * stride;
+    var local_dirty = 0u;
+
+    if (stride <= BL_SRAM_WORDS) {
+        // Fast SRAM path (up to 32,768 columns): union active source delta rows once
+        // into workgroup SRAM, then map columns through `right_csr`.
+        for (var w = tid; w < stride; w = w + WG_SIZE) {
+            var acc = 0u;
+            for (var e = l_start; e < l_end; e = e + 1u) {
+                let src = bl_left_sources[e];
+                if (bl_changed[src] != 0u) {
+                    acc = acc | bl_delta[src * stride + w];
+                }
+            }
+            wg_bl_tmp[w] = acc;
+        }
+        workgroupBarrier();
+
+        for (var w = tid; w < stride; w = w + WG_SIZE) {
+            let col_base = w << 5u;
+            let col_end = min(col_base + 32u, num_cols);
+            var out_word = 0u;
+            for (var y = col_base; y < col_end; y = y + 1u) {
+                let r_start = bl_right_offsets[y];
+                let r_end = bl_right_offsets[y + 1u];
+                for (var re = r_start; re < r_end; re = re + 1u) {
+                    let b = bl_right_sources[re];
+                    if ((wg_bl_tmp[b >> 5u] & (1u << (b & 31u))) != 0u) {
+                        out_word = out_word | (1u << (y - col_base));
+                        break;
+                    }
+                }
+            }
+            if (out_word != 0u) {
+                bl_staged[dst_off + w] = bl_staged[dst_off + w] | out_word;
+                local_dirty = 1u;
+            }
+        }
+    } else {
+        // General path for arbitrary `stride > 1024`: probe active source rows directly.
+        for (var w = tid; w < stride; w = w + WG_SIZE) {
+            let col_base = w << 5u;
+            let col_end = min(col_base + 32u, num_cols);
+            var out_word = 0u;
+            for (var y = col_base; y < col_end; y = y + 1u) {
+                let r_start = bl_right_offsets[y];
+                let r_end = bl_right_offsets[y + 1u];
+                var hit = false;
+                for (var re = r_start; re < r_end; re = re + 1u) {
+                    let b = bl_right_sources[re];
+                    let bw = b >> 5u;
+                    let bmask = 1u << (b & 31u);
+                    for (var le = l_start; le < l_end; le = le + 1u) {
+                        let src = bl_left_sources[le];
+                        if (bl_changed[src] != 0u && (bl_delta[src * stride + bw] & bmask) != 0u) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if (hit) {
+                        break;
+                    }
+                }
+                if (hit) {
+                    out_word = out_word | (1u << (y - col_base));
+                }
+            }
+            if (out_word != 0u) {
+                bl_staged[dst_off + w] = bl_staged[dst_off + w] | out_word;
+                local_dirty = 1u;
+            }
+        }
+    }
+
+    if (local_dirty != 0u) {
+        atomicStore(&wg_bl_dirty, 1u);
+    }
+    workgroupBarrier();
+    if (tid == 0u && atomicLoad(&wg_bl_dirty) != 0u) {
+        bl_dirty[row] = 1u;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 4. Commit (inline-clears `prev_changed[row]` and `dirty[row]`, writes `next_changed[row]`)
 // ---------------------------------------------------------------------------
 @group(0) @binding(0) var<storage, read_write> cm_full: array<u32>;
