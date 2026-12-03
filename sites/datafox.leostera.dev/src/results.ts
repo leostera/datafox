@@ -2,7 +2,7 @@
  * Renders the twig-style horizontal bar comparison card, full engine table,
  * capability comparison table, and provenance note.
  */
-import type { BenchmarkData, CapabilityCell, EngineCell, EngineId, Workload } from './benchmark.ts';
+import { type BenchmarkData, type CapabilityCell, type EngineCell, type EngineId, type Workload, XL_TIMEOUT_MS } from './benchmark.ts';
 import { esc } from './html.ts';
 import { REPO } from './onboarding.ts';
 
@@ -63,31 +63,33 @@ function barRows(workloads: Workload[], mode: 'par' | '1t'): string {
 function gpuBarRows(workloads: Workload[]): string {
   return workloads
     .map((w) => {
-      const otherMs = w.fastestOther.ms;
-      const cpuMs = w.datafoxPar.ms;
-      const gpuMs = w.datafoxGpu.ms;
-      const maxMs = Math.max(otherMs, cpuMs, gpuMs);
+      const { fastestOther: other, cpu, gpu } = w.xl;
+      const otherMs = other ? other.ms : XL_TIMEOUT_MS;
+      const maxMs = Math.max(otherMs, cpu.ms, gpu.ms);
       const pct = (ms: number) => Math.max(1.5, (ms / maxMs) * 100);
-      const ratio = formatRatio(otherMs, gpuMs);
+      const ratio = formatRatio(otherMs, gpu.ms);
+      const badge = other ? ratio.label : `> ${ratio.label}`;
+      const otherLabel = other ? `${other.label} ${other.threads}T` : 'all others';
+      const otherVal = other ? formatTime(other.ms) : `> ${XL_TIMEOUT_MS / 60_000} min`;
       return `    <div class="bar-group">
       <div class="bar-head">
-        <span class="bar-title"><b>${esc(w.name)}</b> <small>${esc(w.scale)}</small></span>
-        <span class="bar-badge${ratio.slower ? ' slower' : ''}">${esc(ratio.label)}</span>
+        <span class="bar-title"><b>${esc(w.name)}</b> <small>${esc(w.xl.scale)}</small></span>
+        <span class="bar-badge${ratio.slower ? ' slower' : ''}">${esc(badge)}</span>
       </div>
       <div class="bar-row">
-        <span class="bar-engine">${esc(`${w.fastestOther.label} ${w.fastestOther.threads}T`)}</span>
+        <span class="bar-engine">${esc(otherLabel)}</span>
         ${svgBar('other', pct(otherMs))}
-        <span class="bar-val">${formatTime(otherMs)}</span>
+        <span class="bar-val">${esc(otherVal)}</span>
       </div>
       <div class="bar-row">
-        <span class="bar-engine us-label">${esc(`datafox CPU ${w.datafoxPar.threads}T`)}</span>
-        ${svgBar('us-soft', pct(cpuMs))}
-        <span class="bar-val">${formatTime(cpuMs)}</span>
+        <span class="bar-engine us-label">${esc(`datafox CPU ${cpu.threads}T`)}</span>
+        ${svgBar('us-soft', pct(cpu.ms))}
+        <span class="bar-val">${formatTime(cpu.ms)}</span>
       </div>
       <div class="bar-row">
-        <span class="bar-engine us-label">${esc(`datafox GPU ${w.datafoxGpu.threads}T`)}</span>
-        ${svgBar('us', pct(gpuMs))}
-        <span class="bar-val us-val">${formatTime(gpuMs)}</span>
+        <span class="bar-engine us-label">${esc(`datafox GPU ${gpu.threads}T`)}</span>
+        ${svgBar('us', pct(gpu.ms))}
+        <span class="bar-val us-val">${formatTime(gpu.ms)}</span>
       </div>
     </div>`;
     })
@@ -100,17 +102,17 @@ export function barComparisonCard(b: BenchmarkData): string {
     <div class="mode-switch" role="group" aria-label="datafox execution mode">
       <button type="button" class="mode-btn" data-mode="par" aria-pressed="true">16–20 threads</button>
       <button type="button" class="mode-btn" data-mode="1t" aria-pressed="false">1 thread</button>
-      <button type="button" class="mode-btn" data-mode="gpu" aria-pressed="false">GPU vs CPU</button>
+      <button type="button" class="mode-btn" data-mode="gpu" aria-pressed="false">GPU, 10× data</button>
     </div>
   </div>
   <figure class="bench-card">
     <figcaption class="bench-card-head">
       <span class="bench-card-title" data-mode-title="cpu">Time to answer</span>
-      <span class="bench-card-title" data-mode-title="gpu" hidden>Time to answer, with GPU</span>
+      <span class="bench-card-title" data-mode-title="gpu" hidden>Time to answer at 10× size l, with GPU</span>
       <a class="bench-card-sub" data-mode-sub="cpu" href="#speed">Fastest other = 100%</a>
       <a class="bench-card-sub" data-mode-sub="gpu" href="#speed" hidden>Slowest = 100%</a>
     </figcaption>
-    <p class="sr">Each benchmark compares datafox’s wall-clock time to answer against the fastest of Soufflé, Ascent, Crepe, datafrog and Nemo at its best thread count, or warm GPU evaluation via wgpu against 20-core CPU evaluation.</p>
+    <p class="sr">Each benchmark compares datafox’s wall-clock time to answer against the fastest of Soufflé, Ascent, Crepe, datafrog and Nemo at its best thread count, or, at ten times the data, datafox on the GPU via wgpu and on the CPU, each starting fresh.</p>
     <div class="bar-panel" data-mode-panel="par">
 ${barRows(b.workloads, 'par')}
     </div>

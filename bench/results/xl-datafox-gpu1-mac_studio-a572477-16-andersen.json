@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-03T20:00:54Z",
+  "git": {
+    "commit": "a572477c4190ebc06259da3568cb5b03a1dcf05b",
+    "dirty": false
+  },
+  "machine": {
+    "label": "mac_studio",
+    "os": "macOS 26.5",
+    "cpu": "Apple M1 Ultra",
+    "cores": 20,
+    "memoryBytes": 137438953472
+  },
+  "engines": {
+    "datafox": "a572477c4190ebc06259da3568cb5b03a1dcf05b (this repository), built by rustc 1.95.0 (59807616e 2026-04-14)",
+    "souffle": "2.5"
+  },
+  "config": {
+    "workloads": [
+      "andersen"
+    ],
+    "sizes": [
+      "xl"
+    ],
+    "engines": [
+      "datafox"
+    ],
+    "runs": 3,
+    "warmup": 0,
+    "threads": 16,
+    "timeoutS": 600,
+    "oracle": "none"
+  },
+  "notes": [
+    "Each run is one process: the engine reads the dataset's facts, evaluates the program, and prints each output's size. Wall time is from spawning it to reaping it, by the harness's monotonic clock; CPU time and peak RSS come from wait4.",
+    "Engines may use 16 threads: Soufflé with -j16 (no more than one unless it was built with OpenMP; souffle-compiled's C++ is written with -j16 too), the Rust runners with a rayon pool of 16, which datafox's evaluator and ascent-par use.",
+    "Before a point is timed, the engine writes its outputs once, and they're compared, as sets of rows, with the oracle's (Soufflé's interpreter, on one thread).",
+    "loadMs and evalMs are the Rust runners' own clocks around reading the facts and evaluating; Soufflé reports neither, so its wall time includes reading the program.",
+    "souffle-compiled's compileMs is compiling the program to a binary (souffle -o), done once and not part of its runs."
+  ],
+  "points": [
+    {
+      "workload": "andersen",
+      "size": "xl",
+      "dataset": {
+        "address_of": 40000,
+        "assign": 320000,
+        "kind": "pointers",
+        "load": 40000,
+        "seed": 14318320,
+        "store": 40000,
+        "variables": 400000
+      },
+      "inputRows": {
+        "addressOf": 40000,
+        "assign": 320000,
+        "load": 40000,
+        "store": 40000
+      },
+      "datasetFingerprint": "064561d134c48bca",
+      "engine": "datafox",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "pointsTo": 389853715
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 8331.237874999999,
+          "userMs": 1243.7069999999999,
+          "sysMs": 1440.725,
+          "maxRssBytes": 7007715328,
+          "loadMs": 6.107457999999999,
+          "evalMs": 8246.574792000001
+        },
+        {
+          "wallMs": 7995.300792,
+          "userMs": 1286.114,
+          "sysMs": 1429.208,
+          "maxRssBytes": 6064095232,
+          "loadMs": 4.667209000000001,
+          "evalMs": 7921.746959
+        },
+        {
+          "wallMs": 7840.242333,
+          "userMs": 1293.165,
+          "sysMs": 1544.424,
+          "maxRssBytes": 7009861632,
+          "loadMs": 4.245291,
+          "evalMs": 7755.116084
+        }
+      ]
+    }
+  ]
+}

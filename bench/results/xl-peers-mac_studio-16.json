@@ -1,0 +1,1167 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-03T17:22:05Z",
+  "git": {
+    "commit": "08ca17343d81137e26c2e3e049197c98761eb9a4",
+    "dirty": true
+  },
+  "machine": {
+    "label": "mac_studio",
+    "os": "macOS 26.5",
+    "cpu": "Apple M1 Ultra",
+    "cores": 20,
+    "memoryBytes": 137438953472
+  },
+  "engines": {
+    "ascent-par": "0.8.1, ascent_par!, built by rustc 1.95.0 (59807616e 2026-04-14)",
+    "nemo": "nemo-cli 0.10.1",
+    "souffle": "2.5, with OpenMP",
+    "souffle-compiled": "2.5, with OpenMP, Apple clang version 21.0.0 (clang-2100.1.1.101), with -Xpreprocessor -fopenmp -I/opt/homebrew/opt/libomp/include -L/opt/homebrew/opt/libomp/lib -lomp"
+  },
+  "config": {
+    "workloads": [
+      "tc-chain",
+      "tc-random",
+      "reach",
+      "sg",
+      "andersen",
+      "unreachable",
+      "degrees",
+      "code"
+    ],
+    "sizes": [
+      "xl"
+    ],
+    "engines": [
+      "souffle",
+      "souffle-compiled",
+      "ascent-par",
+      "nemo"
+    ],
+    "runs": 1,
+    "warmup": 0,
+    "threads": 16,
+    "timeoutS": 300,
+    "oracle": "none"
+  },
+  "notes": [
+    "Each run is one process: the engine reads the dataset's facts, evaluates the program, and prints each output's size. Wall time is from spawning it to reaping it, by the harness's monotonic clock; CPU time and peak RSS come from wait4.",
+    "Engines may use 16 threads: Soufflé with -j16 (no more than one unless it was built with OpenMP; souffle-compiled's C++ is written with -j16 too), the Rust runners with a rayon pool of 16, which datafox's evaluator and ascent-par use.",
+    "Before a point is timed, the engine writes its outputs once, and they're compared, as sets of rows, with the oracle's (Soufflé's interpreter, on one thread).",
+    "loadMs and evalMs are the Rust runners' own clocks around reading the facts and evaluating; Soufflé reports neither, so its wall time includes reading the program.",
+    "souffle-compiled's compileMs is compiling the program to a binary (souffle -o), done once and not part of its runs."
+  ],
+  "points": [
+    {
+      "workload": "tc-chain",
+      "size": "xl",
+      "dataset": {
+        "kind": "chain",
+        "nodes": 20000
+      },
+      "inputRows": {
+        "edge": 19999,
+        "node": 20000,
+        "source": 10
+      },
+      "datasetFingerprint": "8e1676f29475373b",
+      "engine": "souffle",
+      "status": {
+        "kind": "failed",
+        "message": "exit status 256: in file timing.dl [8:1-8:38] |    edge(y,z). |    path(x,y), | path(x,z) :-  | Segmentation violation signal in rule:"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {},
+      "compileMs": null,
+      "runs": []
+    },
+    {
+      "workload": "tc-chain",
+      "size": "xl",
+      "dataset": {
+        "kind": "chain",
+        "nodes": 20000
+      },
+      "inputRows": {
+        "edge": 19999,
+        "node": 20000,
+        "source": 10
+      },
+      "datasetFingerprint": "8e1676f29475373b",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "failed",
+        "message": "exit status 256: in file timing.dl [8:1-8:38] |    edge(y,z). |    path(x,y), | path(x,z) :-  | Segmentation violation signal in rule:"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {},
+      "compileMs": 3988.329958,
+      "runs": []
+    },
+    {
+      "workload": "tc-chain",
+      "size": "xl",
+      "dataset": {
+        "kind": "chain",
+        "nodes": 20000
+      },
+      "inputRows": {
+        "edge": 19999,
+        "node": 20000,
+        "source": 10
+      },
+      "datasetFingerprint": "8e1676f29475373b",
+      "engine": "ascent-par",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "path": 199990000
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 66194.86525,
+          "userMs": 670031.704,
+          "sysMs": 151129.65,
+          "maxRssBytes": 8954314752,
+          "loadMs": 0.828708,
+          "evalMs": 65727.128083
+        }
+      ]
+    },
+    {
+      "workload": "tc-chain",
+      "size": "xl",
+      "dataset": {
+        "kind": "chain",
+        "nodes": 20000
+      },
+      "inputRows": {
+        "edge": 19999,
+        "node": 20000,
+        "source": 10
+      },
+      "datasetFingerprint": "8e1676f29475373b",
+      "engine": "nemo",
+      "status": {
+        "kind": "timeout"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {},
+      "compileMs": null,
+      "runs": []
+    },
+    {
+      "workload": "tc-random",
+      "size": "xl",
+      "dataset": {
+        "edges": 40000,
+        "kind": "random",
+        "nodes": 20000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 40000,
+        "node": 20000,
+        "source": 10
+      },
+      "datasetFingerprint": "58bda47bd3364763",
+      "engine": "souffle",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "path": 254660047
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 57432.36975,
+          "userMs": 328672.061,
+          "sysMs": 5228.299,
+          "maxRssBytes": 7374553088,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "tc-random",
+      "size": "xl",
+      "dataset": {
+        "edges": 40000,
+        "kind": "random",
+        "nodes": 20000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 40000,
+        "node": 20000,
+        "source": 10
+      },
+      "datasetFingerprint": "58bda47bd3364763",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "path": 254660047
+      },
+      "compileMs": 3988.329958,
+      "runs": [
+        {
+          "wallMs": 34299.075458,
+          "userMs": 165402.467,
+          "sysMs": 4076.893,
+          "maxRssBytes": 7370194944,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "tc-random",
+      "size": "xl",
+      "dataset": {
+        "edges": 40000,
+        "kind": "random",
+        "nodes": 20000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 40000,
+        "node": 20000,
+        "source": 10
+      },
+      "datasetFingerprint": "58bda47bd3364763",
+      "engine": "ascent-par",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "path": 254660047
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 58344.326582999995,
+          "userMs": 809445.333,
+          "sysMs": 18292.041,
+          "maxRssBytes": 13745946624,
+          "loadMs": 1.86525,
+          "evalMs": 58204.664875
+        }
+      ]
+    },
+    {
+      "workload": "tc-random",
+      "size": "xl",
+      "dataset": {
+        "edges": 40000,
+        "kind": "random",
+        "nodes": 20000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 40000,
+        "node": 20000,
+        "source": 10
+      },
+      "datasetFingerprint": "58bda47bd3364763",
+      "engine": "nemo",
+      "status": {
+        "kind": "timeout"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {},
+      "compileMs": null,
+      "runs": []
+    },
+    {
+      "workload": "reach",
+      "size": "xl",
+      "dataset": {
+        "edges": 160000000,
+        "kind": "random",
+        "nodes": 40000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 160000000,
+        "node": 40000000,
+        "source": 10
+      },
+      "datasetFingerprint": "a0f6e2aa317ff718",
+      "engine": "souffle",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "reach": 39206205
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 222967.831417,
+          "userMs": 349216.488,
+          "sysMs": 3730.297,
+          "maxRssBytes": 5278580736,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "reach",
+      "size": "xl",
+      "dataset": {
+        "edges": 160000000,
+        "kind": "random",
+        "nodes": 40000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 160000000,
+        "node": 40000000,
+        "source": 10
+      },
+      "datasetFingerprint": "a0f6e2aa317ff718",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "reach": 39206205
+      },
+      "compileMs": 3944.7217920000003,
+      "runs": [
+        {
+          "wallMs": 211547.0215,
+          "userMs": 326303.827,
+          "sysMs": 3821.9,
+          "maxRssBytes": 5274828800,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "reach",
+      "size": "xl",
+      "dataset": {
+        "edges": 160000000,
+        "kind": "random",
+        "nodes": 40000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 160000000,
+        "node": 40000000,
+        "source": 10
+      },
+      "datasetFingerprint": "a0f6e2aa317ff718",
+      "engine": "ascent-par",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "reach": 39206205
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 31717.819583,
+          "userMs": 252546.059,
+          "sysMs": 29910.962,
+          "maxRssBytes": 12078006272,
+          "loadMs": 8110.42325,
+          "evalMs": 21412.17375
+        }
+      ]
+    },
+    {
+      "workload": "reach",
+      "size": "xl",
+      "dataset": {
+        "edges": 160000000,
+        "kind": "random",
+        "nodes": 40000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 160000000,
+        "node": 40000000,
+        "source": 10
+      },
+      "datasetFingerprint": "a0f6e2aa317ff718",
+      "engine": "nemo",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {},
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 257564.85508399998,
+          "userMs": 254157.842,
+          "sysMs": 2693.598,
+          "maxRssBytes": 7396622336,
+          "loadMs": 153543.0,
+          "evalMs": 103950.0
+        }
+      ]
+    },
+    {
+      "workload": "sg",
+      "size": "xl",
+      "dataset": {
+        "depth": 14,
+        "kind": "binaryTree"
+      },
+      "inputRows": {
+        "parent": 32766
+      },
+      "datasetFingerprint": "fa2b1a6ed34e5a17",
+      "engine": "souffle",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "sg": 357881174
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 42067.164416,
+          "userMs": 129050.392,
+          "sysMs": 4142.592,
+          "maxRssBytes": 11421843456,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "sg",
+      "size": "xl",
+      "dataset": {
+        "depth": 14,
+        "kind": "binaryTree"
+      },
+      "inputRows": {
+        "parent": 32766
+      },
+      "datasetFingerprint": "fa2b1a6ed34e5a17",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "sg": 357881174
+      },
+      "compileMs": 4029.928083,
+      "runs": [
+        {
+          "wallMs": 18766.928917,
+          "userMs": 38480.232,
+          "sysMs": 3043.971,
+          "maxRssBytes": 11418501120,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "sg",
+      "size": "xl",
+      "dataset": {
+        "depth": 14,
+        "kind": "binaryTree"
+      },
+      "inputRows": {
+        "parent": 32766
+      },
+      "datasetFingerprint": "fa2b1a6ed34e5a17",
+      "engine": "ascent-par",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "sg": 357881174
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 82203.216667,
+          "userMs": 1108114.262,
+          "sysMs": 24319.41,
+          "maxRssBytes": 21715238912,
+          "loadMs": 1.335042,
+          "evalMs": 81979.842042
+        }
+      ]
+    },
+    {
+      "workload": "sg",
+      "size": "xl",
+      "dataset": {
+        "depth": 14,
+        "kind": "binaryTree"
+      },
+      "inputRows": {
+        "parent": 32766
+      },
+      "datasetFingerprint": "fa2b1a6ed34e5a17",
+      "engine": "nemo",
+      "status": {
+        "kind": "timeout"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {},
+      "compileMs": null,
+      "runs": []
+    },
+    {
+      "workload": "andersen",
+      "size": "xl",
+      "dataset": {
+        "address_of": 40000,
+        "assign": 320000,
+        "kind": "pointers",
+        "load": 40000,
+        "seed": 14318320,
+        "store": 40000,
+        "variables": 400000
+      },
+      "inputRows": {
+        "addressOf": 40000,
+        "assign": 320000,
+        "load": 40000,
+        "store": 40000
+      },
+      "datasetFingerprint": "064561d134c48bca",
+      "engine": "souffle",
+      "status": {
+        "kind": "timeout"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {},
+      "compileMs": null,
+      "runs": []
+    },
+    {
+      "workload": "andersen",
+      "size": "xl",
+      "dataset": {
+        "address_of": 40000,
+        "assign": 320000,
+        "kind": "pointers",
+        "load": 40000,
+        "seed": 14318320,
+        "store": 40000,
+        "variables": 400000
+      },
+      "inputRows": {
+        "addressOf": 40000,
+        "assign": 320000,
+        "load": 40000,
+        "store": 40000
+      },
+      "datasetFingerprint": "064561d134c48bca",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "timeout"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {},
+      "compileMs": 4262.534875,
+      "runs": []
+    },
+    {
+      "workload": "andersen",
+      "size": "xl",
+      "dataset": {
+        "address_of": 40000,
+        "assign": 320000,
+        "kind": "pointers",
+        "load": 40000,
+        "seed": 14318320,
+        "store": 40000,
+        "variables": 400000
+      },
+      "inputRows": {
+        "addressOf": 40000,
+        "assign": 320000,
+        "load": 40000,
+        "store": 40000
+      },
+      "datasetFingerprint": "064561d134c48bca",
+      "engine": "ascent-par",
+      "status": {
+        "kind": "timeout"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {},
+      "compileMs": null,
+      "runs": []
+    },
+    {
+      "workload": "andersen",
+      "size": "xl",
+      "dataset": {
+        "address_of": 40000,
+        "assign": 320000,
+        "kind": "pointers",
+        "load": 40000,
+        "seed": 14318320,
+        "store": 40000,
+        "variables": 400000
+      },
+      "inputRows": {
+        "addressOf": 40000,
+        "assign": 320000,
+        "load": 40000,
+        "store": 40000
+      },
+      "datasetFingerprint": "064561d134c48bca",
+      "engine": "nemo",
+      "status": {
+        "kind": "timeout"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {},
+      "compileMs": null,
+      "runs": []
+    },
+    {
+      "workload": "unreachable",
+      "size": "xl",
+      "dataset": {
+        "edges": 80000000,
+        "kind": "random",
+        "nodes": 40000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 80000000,
+        "node": 40000000,
+        "source": 10
+      },
+      "datasetFingerprint": "1585923a83b5fb09",
+      "engine": "souffle",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "reach": 31868273,
+        "unreachable": 8131727
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 113392.902875,
+          "userMs": 181483.486,
+          "sysMs": 2745.8360000000002,
+          "maxRssBytes": 3114319872,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "unreachable",
+      "size": "xl",
+      "dataset": {
+        "edges": 80000000,
+        "kind": "random",
+        "nodes": 40000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 80000000,
+        "node": 40000000,
+        "source": 10
+      },
+      "datasetFingerprint": "1585923a83b5fb09",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "reach": 31868273,
+        "unreachable": 8131727
+      },
+      "compileMs": 4251.480167000001,
+      "runs": [
+        {
+          "wallMs": 114499.977167,
+          "userMs": 172153.374,
+          "sysMs": 3003.472,
+          "maxRssBytes": 3096739840,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "unreachable",
+      "size": "xl",
+      "dataset": {
+        "edges": 80000000,
+        "kind": "random",
+        "nodes": 40000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 80000000,
+        "node": 40000000,
+        "source": 10
+      },
+      "datasetFingerprint": "1585923a83b5fb09",
+      "engine": "ascent-par",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "reach": 31868273,
+        "unreachable": 8131727
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 25056.560042,
+          "userMs": 213943.252,
+          "sysMs": 21516.98,
+          "maxRssBytes": 8648785920,
+          "loadMs": 5011.765625,
+          "evalMs": 18235.371084
+        }
+      ]
+    },
+    {
+      "workload": "unreachable",
+      "size": "xl",
+      "dataset": {
+        "edges": 80000000,
+        "kind": "random",
+        "nodes": 40000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 80000000,
+        "node": 40000000,
+        "source": 10
+      },
+      "datasetFingerprint": "1585923a83b5fb09",
+      "engine": "nemo",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {},
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 143849.323459,
+          "userMs": 141279.453,
+          "sysMs": 1964.347,
+          "maxRssBytes": 4652072960,
+          "loadMs": 80329.0,
+          "evalMs": 63461.0
+        }
+      ]
+    },
+    {
+      "workload": "degrees",
+      "size": "xl",
+      "dataset": {
+        "edges": 160000000,
+        "kind": "random",
+        "nodes": 40000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 160000000,
+        "node": 40000000,
+        "source": 10
+      },
+      "datasetFingerprint": "a0f6e2aa317ff718",
+      "engine": "souffle",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "maxout": 1,
+        "outdeg": 39268914
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 211745.209792,
+          "userMs": 272992.505,
+          "sysMs": 2823.118,
+          "maxRssBytes": 5219106816,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "degrees",
+      "size": "xl",
+      "dataset": {
+        "edges": 160000000,
+        "kind": "random",
+        "nodes": 40000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 160000000,
+        "node": 40000000,
+        "source": 10
+      },
+      "datasetFingerprint": "a0f6e2aa317ff718",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "maxout": 1,
+        "outdeg": 39268914
+      },
+      "compileMs": 4465.338333,
+      "runs": [
+        {
+          "wallMs": 217537.03024999998,
+          "userMs": 229452.259,
+          "sysMs": 3393.57,
+          "maxRssBytes": 5214715904,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "degrees",
+      "size": "xl",
+      "dataset": {
+        "edges": 160000000,
+        "kind": "random",
+        "nodes": 40000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 160000000,
+        "node": 40000000,
+        "source": 10
+      },
+      "datasetFingerprint": "a0f6e2aa317ff718",
+      "engine": "ascent-par",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "maxout": 1,
+        "outdeg": 39268914
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 36858.895042000004,
+          "userMs": 291746.779,
+          "sysMs": 33727.183,
+          "maxRssBytes": 15710896128,
+          "loadMs": 6622.481334,
+          "evalMs": 26434.884416999997
+        }
+      ]
+    },
+    {
+      "workload": "degrees",
+      "size": "xl",
+      "dataset": {
+        "edges": 160000000,
+        "kind": "random",
+        "nodes": 40000000,
+        "seed": 14318320
+      },
+      "inputRows": {
+        "edge": 160000000,
+        "node": 40000000,
+        "source": 10
+      },
+      "datasetFingerprint": "a0f6e2aa317ff718",
+      "engine": "nemo",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {},
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 202211.948125,
+          "userMs": 197003.073,
+          "sysMs": 3995.451,
+          "maxRssBytes": 12442681344,
+          "loadMs": 175682.0,
+          "evalMs": 26371.0
+        }
+      ]
+    },
+    {
+      "workload": "code",
+      "size": "xl",
+      "dataset": {
+        "kind": "code",
+        "seed": 14318320,
+        "symbols": 20000000
+      },
+      "inputRows": {
+        "defined": 20000000,
+        "name": 20000000,
+        "uses": 60000000
+      },
+      "datasetFingerprint": "c7fa393b489c42a1",
+      "engine": "souffle",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "crossFile": 59999831,
+        "testName": 2000993,
+        "unused": 996833
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 200449.108167,
+          "userMs": 333691.861,
+          "sysMs": 4070.494,
+          "maxRssBytes": 9242886144,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "code",
+      "size": "xl",
+      "dataset": {
+        "kind": "code",
+        "seed": 14318320,
+        "symbols": 20000000
+      },
+      "inputRows": {
+        "defined": 20000000,
+        "name": 20000000,
+        "uses": 60000000
+      },
+      "datasetFingerprint": "c7fa393b489c42a1",
+      "engine": "souffle-compiled",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "crossFile": 59999831,
+        "testName": 2000993,
+        "unused": 996833
+      },
+      "compileMs": 5196.081583,
+      "runs": [
+        {
+          "wallMs": 188712.211667,
+          "userMs": 304160.099,
+          "sysMs": 3980.0389999999998,
+          "maxRssBytes": 9239003136,
+          "loadMs": null,
+          "evalMs": null
+        }
+      ]
+    },
+    {
+      "workload": "code",
+      "size": "xl",
+      "dataset": {
+        "kind": "code",
+        "seed": 14318320,
+        "symbols": 20000000
+      },
+      "inputRows": {
+        "defined": 20000000,
+        "name": 20000000,
+        "uses": 60000000
+      },
+      "datasetFingerprint": "c7fa393b489c42a1",
+      "engine": "ascent-par",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {
+        "crossFile": 59999831,
+        "testName": 2000993,
+        "unused": 996833
+      },
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 69077.721208,
+          "userMs": 396215.571,
+          "sysMs": 19944.595,
+          "maxRssBytes": 15690121216,
+          "loadMs": 37485.287416,
+          "evalMs": 28413.395458
+        }
+      ]
+    },
+    {
+      "workload": "code",
+      "size": "xl",
+      "dataset": {
+        "kind": "code",
+        "seed": 14318320,
+        "symbols": 20000000
+      },
+      "inputRows": {
+        "defined": 20000000,
+        "name": 20000000,
+        "uses": 60000000
+      },
+      "datasetFingerprint": "c7fa393b489c42a1",
+      "engine": "nemo",
+      "status": {
+        "kind": "ok"
+      },
+      "verification": {
+        "kind": "notChecked",
+        "why": "run without an oracle: compare output sizes"
+      },
+      "sizes": {},
+      "compileMs": null,
+      "runs": [
+        {
+          "wallMs": 220218.646292,
+          "userMs": 217521.775,
+          "sysMs": 2101.651,
+          "maxRssBytes": 3912220672,
+          "loadMs": 167655.0,
+          "evalMs": 52484.0
+        }
+      ]
+    }
+  ]
+}

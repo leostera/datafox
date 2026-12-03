@@ -30,13 +30,26 @@ export interface Workload {
   scale: string;
   datafox1T: number;
   datafoxPar: { ms: number; threads: number };
-  /** End-to-end wall clock with --features gpu (wgpu on Metal), at its faster of 16 and 20 threads. */
-  datafoxGpu: { ms: number; threads: number };
+  /** At ten times size l (xl): every engine's end-to-end wall clock in a fresh process. */
+  xl: XlResult;
   /** Fastest other engine at its best working thread count. */
   fastestOther: { engine: EngineId; label: string; ms: number; threads: number };
   /** Every engine's fastest working result at size l. */
   engines: Record<Exclude<EngineId, 'datafox'>, EngineCell>;
 }
+
+export interface XlResult {
+  scale: string;
+  /** Fastest other engine at its best thread count, or `null` if every one timed out. */
+  fastestOther: { engine: EngineId; label: string; ms: number; threads: number } | null;
+  /** datafox on the CPU, at its faster of 16 and 20 threads. */
+  cpu: { ms: number; threads: number };
+  /** datafox with --features gpu (wgpu on Metal), paying the GPU's startup, at its faster of 16 and 20 threads. */
+  gpu: { ms: number; threads: number };
+}
+
+/** How long the other engines had at size xl before they were stopped. */
+export const XL_TIMEOUT_MS = 300_000;
 
 export type CapabilityCell = 'yes' | 'some' | 'no';
 
@@ -71,14 +84,18 @@ export const BENCHMARK: BenchmarkData = {
     memoryGb: 128,
     os: 'macOS 26.5',
     runs: 3,
-    commits: ['3c55d32', '8d40a5c', '5313cb4', 'caf9b67'],
+    commits: ['3c55d32', '8d40a5c', '5313cb4', 'caf9b67', 'a572477'],
     sources: [
       'bench/results/full-2-mac_studio-3c55d32-1.json',
       'bench/results/fair-mac_studio-8d40a5c-16.json',
       'bench/results/fair-mac_studio-8d40a5c-all.json',
       'bench/results/fair-mac_studio-5313cb4-compiled-all.json',
-      'bench/results/gpuwall-mac_studio-98eec78-16.json',
-      'bench/results/gpuwall-mac_studio-98eec78-20.json',
+      'bench/results/xl-peers-mac_studio-16.json',
+      'bench/results/xl-peers-mac_studio-1.json',
+      'bench/results/xl-datafox-gpu0-mac_studio-a572477-16.json',
+      'bench/results/xl-datafox-gpu0-mac_studio-a572477-20.json',
+      'bench/results/xl-datafox-gpu1-mac_studio-a572477-16.json',
+      'bench/results/xl-datafox-gpu1-mac_studio-a572477-20.json',
     ],
   },
   engineLabels: {
@@ -97,7 +114,12 @@ export const BENCHMARK: BenchmarkData = {
       scale: 'count + max, 4M nodes',
       datafox1T: 523.5,
       datafoxPar: { ms: 156.4, threads: 16 },
-      datafoxGpu: { ms: 186.7, threads: 16 },
+      xl: {
+        scale: '40M nodes, 160M edges',
+        fastestOther: { engine: 'ascent', label: 'Ascent', ms: 36858.9, threads: 16 },
+        cpu: { ms: 1626.0, threads: 20 },
+        gpu: { ms: 1573.2, threads: 16 },
+      },
       fastestOther: { engine: 'ascent', label: 'Ascent', ms: 3134.4, threads: 20 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 14556.8, threads: 1 },
@@ -114,7 +136,12 @@ export const BENCHMARK: BenchmarkData = {
       scale: '40,000 variables',
       datafox1T: 167.2,
       datafoxPar: { ms: 87.5, threads: 16 },
-      datafoxGpu: { ms: 101.4, threads: 20 },
+      xl: {
+        scale: '400,000 variables',
+        fastestOther: null,
+        cpu: { ms: 354920.9, threads: 16 },
+        gpu: { ms: 7995.3, threads: 16 },
+      },
       fastestOther: { engine: 'souffle-compiled', label: 'Soufflé (C++)', ms: 1322.7, threads: 20 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 1322.7, threads: 20 },
@@ -131,7 +158,12 @@ export const BENCHMARK: BenchmarkData = {
       scale: '2,000-node graph',
       datafox1T: 17.9,
       datafoxPar: { ms: 18.5, threads: 16 },
-      datafoxGpu: { ms: 42.0, threads: 16 },
+      xl: {
+        scale: '20,000-node graph',
+        fastestOther: { engine: 'datafrog', label: 'datafrog', ms: 33064.8, threads: 1 },
+        cpu: { ms: 748.0, threads: 20 },
+        gpu: { ms: 170.8, threads: 20 },
+      },
       fastestOther: { engine: 'ascent', label: 'Ascent', ms: 231.2, threads: 1 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 341.8, threads: 20 },
@@ -148,7 +180,12 @@ export const BENCHMARK: BenchmarkData = {
       scale: 'unused + cross-file, 2M symbols',
       datafox1T: 2316.4,
       datafoxPar: { ms: 355.1, threads: 20 },
-      datafoxGpu: { ms: 398.9, threads: 20 },
+      xl: {
+        scale: '20M symbols',
+        fastestOther: { engine: 'ascent', label: 'Ascent', ms: 61092.1, threads: 1 },
+        cpu: { ms: 5122.7, threads: 20 },
+        gpu: { ms: 5818.5, threads: 16 },
+      },
       fastestOther: { engine: 'ascent', label: 'Ascent', ms: 3794.6, threads: 1 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 15082.9, threads: 20 },
@@ -165,7 +202,12 @@ export const BENCHMARK: BenchmarkData = {
       scale: '4M nodes, 16M edges',
       datafox1T: 1046.2,
       datafoxPar: { ms: 195.5, threads: 16 },
-      datafoxGpu: { ms: 194.1, threads: 16 },
+      xl: {
+        scale: '40M nodes, 160M edges',
+        fastestOther: { engine: 'datafrog', label: 'datafrog', ms: 19381.1, threads: 1 },
+        cpu: { ms: 2229.7, threads: 20 },
+        gpu: { ms: 1496.7, threads: 16 },
+      },
       fastestOther: { engine: 'datafrog', label: 'datafrog', ms: 1702.4, threads: 1 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 15731.0, threads: 20 },
@@ -182,7 +224,12 @@ export const BENCHMARK: BenchmarkData = {
       scale: '2,000-node chain',
       datafox1T: 27.1,
       datafoxPar: { ms: 26.2, threads: 16 },
-      datafoxGpu: { ms: 46.2, threads: 16 },
+      xl: {
+        scale: '20,000-node chain',
+        fastestOther: { engine: 'ascent', label: 'Ascent', ms: 33244.4, threads: 1 },
+        cpu: { ms: 2307.6, threads: 16 },
+        gpu: { ms: 2322.8, threads: 16 },
+      },
       fastestOther: { engine: 'ascent', label: 'Ascent', ms: 172.5, threads: 1 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 558.2, threads: 1 },
@@ -199,7 +246,12 @@ export const BENCHMARK: BenchmarkData = {
       scale: '4M nodes, 8M edges',
       datafox1T: 597.6,
       datafoxPar: { ms: 144.1, threads: 16 },
-      datafoxGpu: { ms: 166.7, threads: 16 },
+      xl: {
+        scale: '40M nodes, 80M edges',
+        fastestOther: { engine: 'datafrog', label: 'datafrog', ms: 11006.2, threads: 1 },
+        cpu: { ms: 1504.1, threads: 20 },
+        gpu: { ms: 958.1, threads: 20 },
+      },
       fastestOther: { engine: 'datafrog', label: 'datafrog', ms: 990.0, threads: 1 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 8090.8, threads: 20 },
@@ -216,7 +268,12 @@ export const BENCHMARK: BenchmarkData = {
       scale: 'binary tree, depth 11',
       datafox1T: 112.4,
       datafoxPar: { ms: 68.0, threads: 16 },
-      datafoxGpu: { ms: 51.7, threads: 16 },
+      xl: {
+        scale: 'binary tree, depth 14',
+        fastestOther: { engine: 'souffle-compiled', label: 'Soufflé (C++)', ms: 18766.9, threads: 16 },
+        cpu: { ms: 5838.7, threads: 20 },
+        gpu: { ms: 889.2, threads: 20 },
+      },
       fastestOther: { engine: 'souffle-compiled', label: 'Soufflé (C++)', ms: 306.6, threads: 20 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 306.6, threads: 20 },
@@ -328,7 +385,7 @@ export const BENCHMARK: BenchmarkData = {
   ],
   notes: [
     'Every benchmark time is end-to-end wall clock (starting the process, loading facts, evaluating rules, printing the answer count). Ascent, Crepe and datafrog compile each program into their binary, and Soufflé (C++) compiles it to C++; datafox and Soufflé’s interpreter parse and plan the program at runtime.',
-    'With --features gpu and a warm DatafoxEnvironment on the same Mac Studio (M1 Ultra, 64 GPU cores, wgpu on Metal, median of 5 runs), 6 of 8 workloads accelerate by 1.3× to 5.0× over 20-core CPU with exact parity: out-degrees (46.6 → 9.4 ms, 5.0×), same-generation (54.7 → 14.7 ms, 3.7×), reachability (44.2 → 19.6 ms, 2.3×), unreachable (69.4 → 30.7 ms, 2.3×), Andersen’s (80.0 → 40.8 ms, 2.0×, 32.4× faster than compiled Soufflé), and random-graph TC (11.9 → 8.9 ms, 1.3×); sequential chains and string/join strata fall back to CPU automatically.',
+    'At ten times size l, every engine runs once in a fresh process, and datafox with --features gpu opens the GPU (wgpu on Metal, 64 cores) in every run, as an embedder would. Every other engine was stopped after 5 minutes, and none finished Andersen’s; datafox took 8.0 s on the GPU and 355 s on the CPU. The GPU helps recursive joins most: same generation 5.84 → 0.89 s, random-graph TC 748 → 171 ms, Andersen’s 44× faster; chains and string joins stay on the CPU.',
     'On 16 and 20 threads, Soufflé 2.5 crashed on tc-chain (and Andersen in the interpreter), so the table shows its fastest working thread count. Nemo timed out at 5 minutes on Andersen.',
     'At the smallest sizes, starting threads can cost more than it saves: on 1 thread datafox runs the smallest random graph in 8.6 ms (15.7 ms on 16), and the smallest code benchmark in 39.4 ms (1.1× slower than Ascent’s 36.2 ms).',
   ],
