@@ -26,7 +26,7 @@ export function formatRatio(otherMs: number, datafoxMs: number): { label: string
 }
 
 /** A bar as SVG, sized with an attribute so strict CSP (style-src 'self') needs no inline styles. */
-function svgBar(kind: 'other' | 'us', pct: number): string {
+function svgBar(kind: 'other' | 'us' | 'us-soft', pct: number): string {
   return `<svg class="bar-track" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect class="bar-fill ${kind}" width="${pct.toFixed(2)}" height="10"/></svg>`;
 }
 
@@ -61,35 +61,32 @@ function barRows(workloads: Workload[], mode: 'par' | '1t'): string {
 }
 
 function gpuBarRows(workloads: Workload[]): string {
-  // Show GPU-offloaded workloads first (sorted by speedup), followed by automatic CPU-fallback workloads.
-  const ordered = [...workloads].sort((a, b) => {
-    const offDiff = Number(b.gpuEval.offloaded) - Number(a.gpuEval.offloaded);
-    if (offDiff !== 0) return offDiff;
-    return b.gpuEval.cpuMs / b.gpuEval.gpuMs - a.gpuEval.cpuMs / a.gpuEval.gpuMs;
-  });
-  return ordered
+  return workloads
     .map((w) => {
-      const { cpuMs, gpuMs, offloaded } = w.gpuEval;
-      const maxMs = Math.max(cpuMs, gpuMs);
-      const cpuPct = Math.max(1.5, (cpuMs / maxMs) * 100);
-      const gpuPct = Math.max(1.5, (gpuMs / maxMs) * 100);
-      const ratio = formatRatio(cpuMs, gpuMs);
-      const badge = offloaded ? ratio.label : 'CPU fallback';
-      const badgeCls = offloaded ? (ratio.slower ? ' slower' : '') : ' fallback';
-      const gpuLabel = offloaded ? 'datafox GPU' : 'datafox GPU (CPU)';
+      const otherMs = w.fastestOther.ms;
+      const cpuMs = w.datafoxPar.ms;
+      const gpuMs = w.datafoxGpu.ms;
+      const maxMs = Math.max(otherMs, cpuMs, gpuMs);
+      const pct = (ms: number) => Math.max(1.5, (ms / maxMs) * 100);
+      const ratio = formatRatio(otherMs, gpuMs);
       return `    <div class="bar-group">
       <div class="bar-head">
         <span class="bar-title"><b>${esc(w.name)}</b> <small>${esc(w.scale)}</small></span>
-        <span class="bar-badge${badgeCls}">${esc(badge)}</span>
+        <span class="bar-badge${ratio.slower ? ' slower' : ''}">${esc(ratio.label)}</span>
       </div>
       <div class="bar-row">
-        <span class="bar-engine">datafox CPU 20T</span>
-        ${svgBar('other', cpuPct)}
+        <span class="bar-engine">${esc(`${w.fastestOther.label} ${w.fastestOther.threads}T`)}</span>
+        ${svgBar('other', pct(otherMs))}
+        <span class="bar-val">${formatTime(otherMs)}</span>
+      </div>
+      <div class="bar-row">
+        <span class="bar-engine us-label">${esc(`datafox CPU ${w.datafoxPar.threads}T`)}</span>
+        ${svgBar('us-soft', pct(cpuMs))}
         <span class="bar-val">${formatTime(cpuMs)}</span>
       </div>
       <div class="bar-row">
-        <span class="bar-engine us-label">${esc(gpuLabel)}</span>
-        ${svgBar('us', gpuPct)}
+        <span class="bar-engine us-label">${esc(`datafox GPU ${w.datafoxGpu.threads}T`)}</span>
+        ${svgBar('us', pct(gpuMs))}
         <span class="bar-val us-val">${formatTime(gpuMs)}</span>
       </div>
     </div>`;
@@ -109,9 +106,9 @@ export function barComparisonCard(b: BenchmarkData): string {
   <figure class="bench-card">
     <figcaption class="bench-card-head">
       <span class="bench-card-title" data-mode-title="cpu">Time to answer</span>
-      <span class="bench-card-title" data-mode-title="gpu" hidden>GPU vs CPU evaluation</span>
+      <span class="bench-card-title" data-mode-title="gpu" hidden>Time to answer, with GPU</span>
       <a class="bench-card-sub" data-mode-sub="cpu" href="#speed">Fastest other = 100%</a>
-      <span class="bench-card-sub" data-mode-sub="gpu" hidden>Warm eval · datafox CPU 20T = 100%</span>
+      <a class="bench-card-sub" data-mode-sub="gpu" href="#speed" hidden>Slowest = 100%</a>
     </figcaption>
     <p class="sr">Each benchmark compares datafox’s wall-clock time to answer against the fastest of Soufflé, Ascent, Crepe, datafrog and Nemo at its best thread count, or warm GPU evaluation via wgpu against 20-core CPU evaluation.</p>
     <div class="bar-panel" data-mode-panel="par">
@@ -122,7 +119,6 @@ ${barRows(b.workloads, '1t')}
     </div>
     <div class="bar-panel" data-mode-panel="gpu" hidden>
 ${gpuBarRows(b.workloads)}
-      <p class="gpu-panel-note"><code>--features gpu</code> (safe <code>wgpu</code> on Metal, Apple M1 Ultra 64 GPU cores, warm <code>DatafoxEnvironment</code>, median of 5 runs, exact parity). 6 of 8 workloads run on GPU (matrix, bilinear, frontier &amp; distinct-count CSR kernels); sequential chains and string/join strata fall back to CPU automatically.</p>
     </div>
   </figure>`;
 }

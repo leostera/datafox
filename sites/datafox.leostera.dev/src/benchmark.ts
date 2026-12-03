@@ -30,8 +30,8 @@ export interface Workload {
   scale: string;
   datafox1T: number;
   datafoxPar: { ms: number; threads: number };
-  /** Warm-environment evaluation time (ms) on CPU 20T vs optional --features gpu (wgpu on Metal). */
-  gpuEval: { cpuMs: number; gpuMs: number; offloaded: boolean };
+  /** End-to-end wall clock with --features gpu (wgpu on Metal), at its faster of 16 and 20 threads. */
+  datafoxGpu: { ms: number; threads: number };
   /** Fastest other engine at its best working thread count. */
   fastestOther: { engine: EngineId; label: string; ms: number; threads: number };
   /** Every engine's fastest working result at size l. */
@@ -77,6 +77,8 @@ export const BENCHMARK: BenchmarkData = {
       'bench/results/fair-mac_studio-8d40a5c-16.json',
       'bench/results/fair-mac_studio-8d40a5c-all.json',
       'bench/results/fair-mac_studio-5313cb4-compiled-all.json',
+      'bench/results/gpuwall-mac_studio-98eec78-16.json',
+      'bench/results/gpuwall-mac_studio-98eec78-20.json',
     ],
   },
   engineLabels: {
@@ -95,7 +97,7 @@ export const BENCHMARK: BenchmarkData = {
       scale: 'count + max, 4M nodes',
       datafox1T: 523.5,
       datafoxPar: { ms: 156.4, threads: 16 },
-      gpuEval: { cpuMs: 46.6, gpuMs: 9.4, offloaded: true },
+      datafoxGpu: { ms: 186.7, threads: 16 },
       fastestOther: { engine: 'ascent', label: 'Ascent', ms: 3134.4, threads: 20 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 14556.8, threads: 1 },
@@ -112,7 +114,7 @@ export const BENCHMARK: BenchmarkData = {
       scale: '40,000 variables',
       datafox1T: 167.2,
       datafoxPar: { ms: 87.5, threads: 16 },
-      gpuEval: { cpuMs: 80.0, gpuMs: 40.8, offloaded: true },
+      datafoxGpu: { ms: 101.4, threads: 20 },
       fastestOther: { engine: 'souffle-compiled', label: 'Soufflé (C++)', ms: 1322.7, threads: 20 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 1322.7, threads: 20 },
@@ -129,7 +131,7 @@ export const BENCHMARK: BenchmarkData = {
       scale: '2,000-node graph',
       datafox1T: 17.9,
       datafoxPar: { ms: 18.5, threads: 16 },
-      gpuEval: { cpuMs: 11.9, gpuMs: 8.9, offloaded: true },
+      datafoxGpu: { ms: 42.0, threads: 16 },
       fastestOther: { engine: 'ascent', label: 'Ascent', ms: 231.2, threads: 1 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 341.8, threads: 20 },
@@ -146,7 +148,7 @@ export const BENCHMARK: BenchmarkData = {
       scale: 'unused + cross-file, 2M symbols',
       datafox1T: 2316.4,
       datafoxPar: { ms: 355.1, threads: 20 },
-      gpuEval: { cpuMs: 95.9, gpuMs: 95.3, offloaded: false },
+      datafoxGpu: { ms: 398.9, threads: 20 },
       fastestOther: { engine: 'ascent', label: 'Ascent', ms: 3794.6, threads: 1 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 15082.9, threads: 20 },
@@ -163,7 +165,7 @@ export const BENCHMARK: BenchmarkData = {
       scale: '4M nodes, 16M edges',
       datafox1T: 1046.2,
       datafoxPar: { ms: 195.5, threads: 16 },
-      gpuEval: { cpuMs: 44.2, gpuMs: 19.6, offloaded: true },
+      datafoxGpu: { ms: 194.1, threads: 16 },
       fastestOther: { engine: 'datafrog', label: 'datafrog', ms: 1702.4, threads: 1 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 15731.0, threads: 20 },
@@ -180,7 +182,7 @@ export const BENCHMARK: BenchmarkData = {
       scale: '2,000-node chain',
       datafox1T: 27.1,
       datafoxPar: { ms: 26.2, threads: 16 },
-      gpuEval: { cpuMs: 21.5, gpuMs: 21.3, offloaded: false },
+      datafoxGpu: { ms: 46.2, threads: 16 },
       fastestOther: { engine: 'ascent', label: 'Ascent', ms: 172.5, threads: 1 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 558.2, threads: 1 },
@@ -197,7 +199,7 @@ export const BENCHMARK: BenchmarkData = {
       scale: '4M nodes, 8M edges',
       datafox1T: 597.6,
       datafoxPar: { ms: 144.1, threads: 16 },
-      gpuEval: { cpuMs: 69.4, gpuMs: 30.7, offloaded: true },
+      datafoxGpu: { ms: 166.7, threads: 16 },
       fastestOther: { engine: 'datafrog', label: 'datafrog', ms: 990.0, threads: 1 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 8090.8, threads: 20 },
@@ -214,7 +216,7 @@ export const BENCHMARK: BenchmarkData = {
       scale: 'binary tree, depth 11',
       datafox1T: 112.4,
       datafoxPar: { ms: 68.0, threads: 16 },
-      gpuEval: { cpuMs: 54.7, gpuMs: 14.7, offloaded: true },
+      datafoxGpu: { ms: 51.7, threads: 16 },
       fastestOther: { engine: 'souffle-compiled', label: 'Soufflé (C++)', ms: 306.6, threads: 20 },
       engines: {
         'souffle-compiled': { kind: 'ok', ms: 306.6, threads: 20 },
