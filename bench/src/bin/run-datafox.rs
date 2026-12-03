@@ -27,11 +27,12 @@ fn run() -> Result<std::convert::Infallible, Box<dyn std::error::Error>> {
     let source = std::fs::read_to_string(&source_path)?;
     let mut report = Report::default();
 
+    // The environment comes first, so a GPU opens while the facts load.
+    let env = build_environment()?;
+
     let (storage, load_ms) = timed(|| load(&args.facts, args.program));
     let storage = storage?;
     report.load_ms = load_ms;
-
-    let env = build_environment()?;
 
     let (derived, eval_ms) = timed(|| {
         let program = parse_program(&source)?;
@@ -65,7 +66,8 @@ fn build_environment() -> Result<DatafoxEnvironment, Box<dyn std::error::Error>>
         && !mode.is_empty()
         && mode != "0"
     {
-        let mut gpu = GpuAccelerator::new()?;
+        // Opening the GPU overlaps loading the facts, as an embedding program would do it.
+        let mut gpu = GpuAccelerator::start();
         if mode == "force" {
             gpu = gpu.with_min_work(0, 0);
         }

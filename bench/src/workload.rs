@@ -170,6 +170,7 @@ pub const WORKLOADS: &[Workload] = &[
             ("s", Dataset::Chain { nodes: 500 }),
             ("m", Dataset::Chain { nodes: 1_000 }),
             ("l", Dataset::Chain { nodes: 2_000 }),
+            ("xl", Dataset::Chain { nodes: 20_000 }),
         ],
     },
     Workload {
@@ -197,6 +198,14 @@ pub const WORKLOADS: &[Workload] = &[
                 Dataset::Random {
                     nodes: 2_000,
                     edges: 4_000,
+                    seed: SEED,
+                },
+            ),
+            (
+                "xl",
+                Dataset::Random {
+                    nodes: 20_000,
+                    edges: 40_000,
                     seed: SEED,
                 },
             ),
@@ -230,6 +239,14 @@ pub const WORKLOADS: &[Workload] = &[
                     seed: SEED,
                 },
             ),
+            (
+                "xl",
+                Dataset::Random {
+                    nodes: 40_000_000,
+                    edges: 160_000_000,
+                    seed: SEED,
+                },
+            ),
         ],
     },
     Workload {
@@ -239,6 +256,7 @@ pub const WORKLOADS: &[Workload] = &[
             ("s", Dataset::BinaryTree { depth: 9 }),
             ("m", Dataset::BinaryTree { depth: 10 }),
             ("l", Dataset::BinaryTree { depth: 11 }),
+            ("xl", Dataset::BinaryTree { depth: 14 }),
         ],
     },
     Workload {
@@ -248,6 +266,7 @@ pub const WORKLOADS: &[Workload] = &[
             ("s", pointers(10_000)),
             ("m", pointers(20_000)),
             ("l", pointers(40_000)),
+            ("xl", pointers(400_000)),
         ],
     },
     Workload {
@@ -275,6 +294,14 @@ pub const WORKLOADS: &[Workload] = &[
                 Dataset::Random {
                     nodes: 4_000_000,
                     edges: 8_000_000,
+                    seed: SEED,
+                },
+            ),
+            (
+                "xl",
+                Dataset::Random {
+                    nodes: 40_000_000,
+                    edges: 80_000_000,
                     seed: SEED,
                 },
             ),
@@ -308,6 +335,14 @@ pub const WORKLOADS: &[Workload] = &[
                     seed: SEED,
                 },
             ),
+            (
+                "xl",
+                Dataset::Random {
+                    nodes: 40_000_000,
+                    edges: 160_000_000,
+                    seed: SEED,
+                },
+            ),
         ],
     },
     Workload {
@@ -332,6 +367,13 @@ pub const WORKLOADS: &[Workload] = &[
                 "l",
                 Dataset::Code {
                     symbols: 2_000_000,
+                    seed: SEED,
+                },
+            ),
+            (
+                "xl",
+                Dataset::Code {
+                    symbols: 20_000_000,
                     seed: SEED,
                 },
             ),

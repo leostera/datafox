@@ -35,6 +35,9 @@ const ORACLE: Engine = Engine::Souffle;
 /// Soufflé 2.5's interpreter sometimes crashes with a segmentation fault.
 const ORACLE_THREADS: usize = 1;
 
+/// Why answers weren't compared, in a run with `--oracle none`: by their sizes alone.
+const NO_ORACLE: &str = "run without an oracle: compare output sizes";
+
 /// Where the oracle writes its outputs for the point in `point_dir`: apart from the
 /// engines', since Soufflé's interpreter is an engine too.
 fn oracle_dir(point_dir: &Path) -> PathBuf {
@@ -61,7 +64,8 @@ fn main() {
 
 fn usage(problem: &str) -> io::Error {
     let text = "usage:\n  bench run [--workloads a,b] [--sizes s,m,l] [--engines e,f] [--runs 5] \
-                [--warmup 1] [--timeout 300] [--threads 1|N|all] [--machine LABEL] [--name NAME]\n  bench generate \
+                [--warmup 1] [--timeout 300] [--threads 1|N|all] [--oracle souffle|none] [--machine LABEL] \
+                [--name NAME]\n  bench generate \
                 [--workloads a,b] [--sizes s,m,l]\n  bench report <results.json>... \
                 [--against LABEL]\n  bench list";
     io::Error::new(io::ErrorKind::InvalidInput, format!("{problem}\n{text}"))
@@ -584,6 +588,9 @@ struct Options {
     runs: usize,
     warmup: usize,
     timeout: Duration,
+    /// Whether engines' answers are compared with the oracle's: without it, as for sizes too
+    /// large to write out, only each output's size is kept, to compare by.
+    oracle: bool,
     /// The threads each engine may use: Soufflé's `-j`, the Rust runners' rayon pool.
     threads: usize,
     machine: String,
@@ -599,6 +606,7 @@ impl Options {
             runs: 5,
             warmup: 1,
             timeout: Duration::from_secs(300),
+            oracle: true,
             threads: 1,
             machine: "unlabeled".into(),
             name: None,
@@ -639,6 +647,8 @@ impl Options {
                     options.threads = std::thread::available_parallelism().map_or(1, usize::from);
                 }
                 "--threads" => options.threads = number()?.max(1),
+                "--oracle" if value == "none" => options.oracle = false,
+                "--oracle" if value == ORACLE.name() => options.oracle = true,
                 "--machine" => options.machine = value,
                 "--name" => options.name = Some(value),
                 _ => return Err(usage(&format!("unknown flag {flag}"))),
@@ -675,7 +685,7 @@ fn run(options: Options) -> io::Result<()> {
             warmup: options.warmup,
             threads: options.threads,
             timeout_s: options.timeout.as_secs(),
-            oracle: ORACLE.name().to_owned(),
+            oracle: if options.oracle { ORACLE.name() } else { "none" }.to_owned(),
         },
         notes: notes(options.threads),
         git,
@@ -714,16 +724,20 @@ fn run(options: Options) -> io::Result<()> {
         let program = workload.program;
         let (facts, manifest) = data::ensure(&data_root, dataset)?;
         let point_dir = work.join(format!("{}-{size}", workload.name));
-        let oracle = answers(
-            ORACLE,
-            program,
-            &facts,
-            &oracle_dir(&point_dir),
-            &work,
-            &mut prepared,
-            options.timeout,
-            ORACLE_THREADS,
-        )?;
+        let oracle = if options.oracle {
+            answers(
+                ORACLE,
+                program,
+                &facts,
+                &oracle_dir(&point_dir),
+                &work,
+                &mut prepared,
+                options.timeout,
+                ORACLE_THREADS,
+            )?
+        } else {
+            Answers::Failed(NO_ORACLE.into())
+        };
         for &engine in &options.engines {
             done += 1;
             let point = measure_point(
@@ -848,7 +862,11 @@ fn measure_point(
 
     // Its answers first: a run whose answers are wrong isn't worth timing.
     let engine_dir = point_dir.join(engine.name());
-    if engine == ORACLE && options.threads == ORACLE_THREADS {
+    if !options.oracle {
+        point.verification = Verification::NotChecked {
+            why: NO_ORACLE.into(),
+        };
+    } else if engine == ORACLE && options.threads == ORACLE_THREADS {
         point.verification = Verification::Oracle;
         match oracle {
             Answers::Failed(message) => {
