@@ -10,12 +10,12 @@ readme = "README.md"
 keywords = ["datalog", "query", "facts", "logic", "rules"]
 categories = ["data-structures", "parser-implementations"]
 include = [
-    "Cargo.toml",
-    "LICENSE",
-    "README.md",
-    "src/**/*.rs",
-    "src/**/*.wgsl",
-    "examples/**/*.rs",
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+    "/src/**/*.rs",
+    "/src/**/*.wgsl",
+    "/examples/**/*.rs",
 ]
 
 [features]
