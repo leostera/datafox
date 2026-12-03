@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 title: "Datafox: Fast, Streaming, Embeddable Datalog in Safe Rust"
-message: "If you use Datafox in research, talks, benchmarks, or derivative tools, please cite the technical report below."
+message: "If you use Datafox or its adaptive dense representation techniques in research, talks, benchmarks, or derivative tools, please cite the relevant paper below."
 type: software
 authors:
   - family-names: Ostera
@@ -30,3 +30,14 @@ preferred-citation:
   year: 2026
   month: 12
   url: "https://datafox.leostera.dev/paper.pdf"
+references:
+  - type: report
+    title: "Origin-Guided Adaptive Representations and Pass-Through Word-OR Lifting for Unannotated Datalog"
+    authors:
+      - family-names: Ostera
+        given-names: Leandro
+        email: leandro@ostera.io
+        affiliation: Cloudflare
+    year: 2026
+    month: 12
+    url: "https://datafox.leostera.dev/adaptive-dense.pdf"

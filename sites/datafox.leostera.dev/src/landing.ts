@@ -122,12 +122,12 @@ ${capabilityTable(BENCHMARK)}
   <section class="results" aria-labelledby="correct">
     <h2 id="correct">Verified against Soufflé</h2>
     <p>Before timing anything, every benchmark compares each engine’s derived relations against Soufflé’s as sets of rows—a run whose answers differ isn’t a result. Alongside the benchmarks, <code>oracle</code> generates thousands of random programs with recursion, negation, comparisons and arithmetic, checks datafox against Soufflé, and shrinks any disagreement to a minimal reproducer. The parser and evaluator are also continuously fuzzed.</p>
-    <p class="learn-links"><a href="/paper.pdf">Paper (PDF)</a> · <a href="https://docs.rs/datafox">API docs</a> · <a href="${REPO}/blob/main/ARCHITECTURE.md">Architecture</a> · <a href="${REPO}/tree/main/bench">Benchmark harness</a> · <a href="${REPO}/tree/main/docs/rfds">Design RFDs</a></p>
+    <p class="learn-links"><a href="/paper.pdf">Systems Paper (PDF)</a> · <a href="/adaptive-dense.pdf">Adaptive Dense Paper (PDF)</a> · <a href="https://docs.rs/datafox">API docs</a> · <a href="${REPO}/blob/main/ARCHITECTURE.md">Architecture</a> · <a href="${REPO}/tree/main/bench">Benchmark harness</a></p>
   </section>
 </main>
 <footer>
   <p>made with &lt;3 by <a href="https://github.com/leostera">@leostera</a> at <a href="https://cloudflare.com">@cloudflare</a></p>
-  <p class="links"><a href="${REPO}">GitHub</a> · <a href="https://crates.io/crates/datafox">crates.io</a> · <a href="https://docs.rs/datafox">docs.rs</a> · <a href="/paper.pdf">Paper</a> · <a href="/llms.txt">llms.txt</a></p>
+  <p class="links"><a href="${REPO}">GitHub</a> · <a href="https://crates.io/crates/datafox">crates.io</a> · <a href="https://docs.rs/datafox">docs.rs</a> · <a href="/paper.pdf">Paper</a> · <a href="/adaptive-dense.pdf">Theory</a> · <a href="/llms.txt">llms.txt</a></p>
 </footer>
 </div>
 </body>
