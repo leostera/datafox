@@ -356,16 +356,18 @@ impl Iterator for Walk<'_> {
 }
 
 /// A complete relation's rows grouped by the numbers in some of their columns: each key's
-/// rows next to each other, in the order they were added.
+/// non-key payload columns next to each other, in the order they were added.
 #[derive(Debug)]
 pub(crate) struct Grouped {
-    arity: usize,
     columns: Vec<usize>,
+    /// Columns stored in `payload`, in ascending order: every column not in `columns`.
+    payload_columns: Vec<usize>,
+    payload_width: usize,
     by: By,
     /// Where each group starts, in rows; the last is how many rows there are.
     starts: Vec<u32>,
-    /// Every row, by group.
-    rows: Vec<u32>,
+    /// Every row's non-key payload numbers, by group (empty when `payload_width == 0`).
+    payload: Vec<u32>,
 }
 
 /// How a key finds its group.
@@ -392,6 +394,10 @@ impl Grouped {
     pub(crate) fn new(rows: &Rows, columns: Vec<usize>) -> Self {
         debug_assert!(!columns.is_empty(), "a grouping is by a key");
         let arity = rows.arity();
+        let payload_columns: Vec<usize> = (0..arity)
+            .filter(|column| !columns.contains(column))
+            .collect();
+        let payload_width = payload_columns.len();
         let all = rows.each(0..rows.len());
         let dense = match columns[..] {
             [column] => {
@@ -418,17 +424,23 @@ impl Grouped {
             _ => None,
         };
         if let Some((first, groups)) = dense {
-            let (starts, grouped) = group_by_number(rows, columns[0], first, groups);
+            let (starts, payload) =
+                group_by_number(rows, columns[0], &payload_columns, first, groups);
             return Self {
-                arity,
                 columns,
+                payload_columns,
+                payload_width,
                 by: By::Number { first },
                 starts,
-                rows: grouped,
+                payload,
             };
         }
         // The group of each row, and how many rows each group has.
-        let mut group_of: Vec<u32> = Vec::with_capacity(rows.len());
+        let mut group_of: Vec<u32> = if payload_width > 0 {
+            Vec::with_capacity(rows.len())
+        } else {
+            Vec::new()
+        };
         let mut groups = HashTable::new();
         let mut keys: Vec<u32> = Vec::new();
         let mut counts: Vec<u32> = Vec::new();
@@ -451,7 +463,9 @@ impl Grouped {
                 group
             };
             counts[group as usize] += 1;
-            group_of.push(group);
+            if payload_width > 0 {
+                group_of.push(group);
+            }
         }
         let mut starts = Vec::with_capacity(counts.len() + 1);
         let mut total = 0_u32;
@@ -460,19 +474,28 @@ impl Grouped {
             total += count;
         }
         starts.push(total);
-        let mut next = starts.clone();
-        let mut grouped = vec![0_u32; rows.len() * arity];
-        for (row, &group) in rows.each(0..rows.len()).zip(&group_of) {
-            let at = &mut next[group as usize];
-            grouped[*at as usize * arity..][..arity].copy_from_slice(row);
-            *at += 1;
-        }
+        let payload = if payload_width == 0 {
+            Vec::new()
+        } else {
+            let mut next = starts.clone();
+            let mut payload = vec![0_u32; rows.len() * payload_width];
+            for (row, &group) in rows.each(0..rows.len()).zip(&group_of) {
+                let at = &mut next[group as usize];
+                let dst = &mut payload[*at as usize * payload_width..][..payload_width];
+                for (slot, &col) in dst.iter_mut().zip(&payload_columns) {
+                    *slot = row[col];
+                }
+                *at += 1;
+            }
+            payload
+        };
         Self {
-            arity,
             columns,
+            payload_columns,
+            payload_width,
             by: By::Hash { groups, keys },
             starts,
-            rows: grouped,
+            payload,
         }
     }
 
@@ -480,37 +503,92 @@ impl Grouped {
         &self.columns
     }
 
-    pub(crate) fn arity(&self) -> usize {
-        self.arity
+    pub(crate) fn payload_columns(&self) -> &[usize] {
+        &self.payload_columns
     }
 
-    /// The numbers of the rows whose key is `key`, one row after another.
+    pub(crate) fn payload_width(&self) -> usize {
+        self.payload_width
+    }
+
+    /// The row range of `key`'s group.
     #[inline]
-    pub(crate) fn lookup(&self, key: &[u32]) -> &[u32] {
+    pub(crate) fn lookup_range(&self, key: &[u32]) -> Range<usize> {
         let group = match &self.by {
             By::Number { first } => match key[0].checked_sub(*first) {
                 Some(group) => group as usize,
-                None => return &[],
+                None => return 0..0,
             },
             By::Hash { groups, keys } => {
                 let width = self.columns.len();
                 let same = |&group: &u32| &keys[group as usize * width..][..width] == key;
                 match groups.find(hash_row(key), same) {
                     Some(&group) => group as usize,
-                    None => return &[],
+                    None => return 0..0,
                 }
             }
         };
         if group + 1 >= self.starts.len() {
-            return &[];
+            return 0..0;
         }
-        let (start, end) = (self.starts[group] as usize, self.starts[group + 1] as usize);
-        &self.rows[start * self.arity..end * self.arity]
+        self.starts[group] as usize..self.starts[group + 1] as usize
+    }
+
+    /// Fast single-number key lookup range.
+    #[inline]
+    pub(crate) fn lookup_range_1(&self, key: u32) -> Range<usize> {
+        let group = match &self.by {
+            By::Number { first } => match key.checked_sub(*first) {
+                Some(group) => group as usize,
+                None => return 0..0,
+            },
+            By::Hash { groups, keys } => {
+                let same = |&group: &u32| keys[group as usize] == key;
+                match groups.find(fold(u64::from(key)), same) {
+                    Some(&group) => group as usize,
+                    None => return 0..0,
+                }
+            }
+        };
+        if group + 1 >= self.starts.len() {
+            return 0..0;
+        }
+        self.starts[group] as usize..self.starts[group + 1] as usize
+    }
+
+    /// The payload numbers of the rows whose key is `key`, `payload_width` per row.
+    #[inline]
+    pub(crate) fn lookup_payload(&self, key: &[u32]) -> &[u32] {
+        let range = self.lookup_range(key);
+        &self.payload[range.start * self.payload_width..range.end * self.payload_width]
+    }
+
+    /// Fast payload slice for a single-column key and single-column payload (`payload_width == 1`).
+    #[inline]
+    pub(crate) fn lookup_payload_1(&self, key: u32) -> &[u32] {
+        debug_assert_eq!(self.columns.len(), 1);
+        debug_assert_eq!(self.payload_width, 1);
+        let range = self.lookup_range_1(key);
+        &self.payload[range]
+    }
+
+    /// Whether any row has `key`.
+    #[inline]
+    pub(crate) fn contains(&self, key: &[u32]) -> bool {
+        !self.lookup_range(key).is_empty()
+    }
+
+    /// Fast membership check for a single-number key.
+    #[inline]
+    pub(crate) fn contains_1(&self, key: u32) -> bool {
+        debug_assert_eq!(self.columns.len(), 1);
+        !self.lookup_range_1(key).is_empty()
     }
 
     /// How many rows have `key`.
+    #[inline]
     pub(crate) fn count(&self, key: &[u32]) -> usize {
-        self.lookup(key).len() / self.arity.max(1)
+        self.lookup_range(key).len()
     }
 }
 
@@ -525,29 +603,71 @@ const GROUP_RANGE_SHIFT: u32 = 14;
 const MOST_GROUP_RANGES: usize = 4096;
 
 /// `rows` grouped by `column`, whose numbers are `groups` from `first` up: where each
-/// group starts, and then the rows' numbers by group, each group's in the order added.
+/// group starts, and then each row's `payload_columns` by group, each group's in the
+/// order added.
 ///
-/// Many rows are grouped on every core: each block of rows is put by the range of groups
-/// each row is in, ranges in order and each range's rows in the order added, then each
-/// range is grouped on its own, in the cache.
-fn group_by_number(rows: &Rows, column: usize, first: u32, groups: usize) -> (Vec<u32>, Vec<u32>) {
+/// When `payload_columns` is empty (full-key membership index), no payload or range
+/// buffer is allocated: only per-group counts are accumulated.
+fn group_by_number(
+    rows: &Rows,
+    column: usize,
+    payload_columns: &[usize],
+    first: u32,
+    groups: usize,
+) -> (Vec<u32>, Vec<u32>) {
     let arity = rows.arity();
+    let payload_width = payload_columns.len();
     let group_of = |row: &[u32]| (row[column] - first) as usize;
     let cores = rayon::current_num_threads();
     let mut starts = vec![0_u32; groups + 1];
-    let mut grouped = vec![0_u32; rows.len() * arity];
+
+    // Zero-payload (full-key) grouping: count only, no scatter or payload buffer.
+    if payload_width == 0 {
+        if cores < 2 || rows.len() < PARALLEL_GROUPING {
+            for row in rows.each(0..rows.len()) {
+                starts[group_of(row)] += 1;
+            }
+        } else {
+            use std::sync::atomic::AtomicU32;
+            let atomic_counts: Vec<AtomicU32> = (0..groups).map(|_| AtomicU32::new(0)).collect();
+            rows.numbers(0..rows.len())
+                .par_chunks(arity * PARALLEL_GROUPING)
+                .for_each(|part| {
+                    for row in part.chunks_exact(arity) {
+                        atomic_counts[(row[column] - first) as usize]
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            for (dst, src) in starts[..groups].iter_mut().zip(&atomic_counts) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+        }
+        let mut total = 0_u32;
+        for start in &mut starts[..groups] {
+            let count = *start;
+            *start = total;
+            total += count;
+        }
+        starts[groups] = total;
+        return (starts, Vec::new());
+    }
+
+    let mut payload = vec![0_u32; rows.len() * payload_width];
     if cores < 2 || rows.len() < PARALLEL_GROUPING {
-        group_rows(
+        group_rows_payload(
             rows.numbers(0..rows.len()),
             arity,
+            column,
+            payload_columns,
+            first,
             0,
             &mut starts[..groups],
-            &mut grouped,
-            group_of,
+            &mut payload,
         );
         starts[groups] = u32::try_from(rows.len()).expect("fewer than 2^32 rows");
-        return (starts, grouped);
+        return (starts, payload);
     }
+
     let mut shift = GROUP_RANGE_SHIFT;
     while groups.div_ceil(1 << shift) > MOST_GROUP_RANGES {
         shift += 1;
@@ -578,14 +698,18 @@ fn group_by_number(rows: &Rows, column: usize, first: u32, groups: usize) -> (Ve
         total += counts.iter().map(|counts| counts[range]).sum::<usize>();
     }
     range_starts.push(total);
-    let mut by_range = vec![0_u32; rows.len() * arity];
+
+    // Stage only `[key_in_range, payload...]` (width = 1 + payload_width <= arity).
+    let staged_width = 1 + payload_width;
+    let mut by_range = vec![0_u32; rows.len() * staged_width];
     {
         let mut parts: Vec<Vec<&mut [u32]>> =
             blocks.iter().map(|_| Vec::with_capacity(ranges)).collect();
         let mut rest: &mut [u32] = &mut by_range;
         for range in 0..ranges {
             for (parts, counts) in parts.iter_mut().zip(&counts) {
-                let (part, after) = std::mem::take(&mut rest).split_at_mut(counts[range] * arity);
+                let (part, after) =
+                    std::mem::take(&mut rest).split_at_mut(counts[range] * staged_width);
                 parts.push(part);
                 rest = after;
             }
@@ -595,19 +719,35 @@ fn group_by_number(rows: &Rows, column: usize, first: u32, groups: usize) -> (Ve
             .zip(&blocks)
             .for_each(|(mut parts, block)| {
                 let mut filled = vec![0; ranges];
-                for row in rows.each(block.clone()) {
-                    let range = range_of(row);
-                    let at = filled[range];
-                    parts[range][at..at + arity].copy_from_slice(row);
-                    filled[range] = at + arity;
+                if let [val_col] = *payload_columns {
+                    for row in rows.each(block.clone()) {
+                        let key = row[column] - first;
+                        let range = (key as usize) >> shift;
+                        let at = filled[range];
+                        parts[range][at] = key;
+                        parts[range][at + 1] = row[val_col];
+                        filled[range] = at + 2;
+                    }
+                } else {
+                    for row in rows.each(block.clone()) {
+                        let key = row[column] - first;
+                        let range = (key as usize) >> shift;
+                        let at = filled[range];
+                        parts[range][at] = key;
+                        for (i, &col) in payload_columns.iter().enumerate() {
+                            parts[range][at + 1 + i] = row[col];
+                        }
+                        filled[range] = at + staged_width;
+                    }
                 }
             });
     }
+
     let mut outs: Vec<&mut [u32]> = Vec::with_capacity(ranges);
-    let mut rest: &mut [u32] = &mut grouped;
+    let mut rest: &mut [u32] = &mut payload;
     for range in 0..ranges {
         let len = range_starts[range + 1] - range_starts[range];
-        let (out, after) = std::mem::take(&mut rest).split_at_mut(len * arity);
+        let (out, after) = std::mem::take(&mut rest).split_at_mut(len * payload_width);
         outs.push(out);
         rest = after;
     }
@@ -616,30 +756,32 @@ fn group_by_number(rows: &Rows, column: usize, first: u32, groups: usize) -> (Ve
         .zip(outs)
         .enumerate()
         .for_each(|(range, (starts, out))| {
-            let input = &by_range[range_starts[range] * arity..range_starts[range + 1] * arity];
-            let base = range << shift;
+            let input = &by_range
+                [range_starts[range] * staged_width..range_starts[range + 1] * staged_width];
+            let base = u32::try_from(range << shift).expect("group range fits in u32");
             let offset = u32::try_from(range_starts[range]).expect("fewer than 2^32 rows");
-            group_rows(input, arity, offset, starts, out, |row| {
-                group_of(row) - base
-            });
+            group_staged_payload(input, payload_width, base, offset, starts, out);
         });
     starts[groups] = u32::try_from(rows.len()).expect("fewer than 2^32 rows");
-    (starts, grouped)
+    (starts, payload)
 }
 
-/// Groups the rows of `numbers`, each `arity` wide, into `out`, by `group_of` each, below
-/// `starts.len()`: `starts` is where each group starts, from `offset` up, and `out` is
-/// each group's rows in the order in `numbers`.
-fn group_rows(
+/// Groups raw `numbers` (`arity` wide) by `column` (`- first`) into `out` storing only
+/// `payload_columns`.
+#[allow(clippy::too_many_arguments)]
+fn group_rows_payload(
     numbers: &[u32],
     arity: usize,
+    column: usize,
+    payload_columns: &[usize],
+    first: u32,
     offset: u32,
     starts: &mut [u32],
     out: &mut [u32],
-    group_of: impl Fn(&[u32]) -> usize,
 ) {
+    let payload_width = payload_columns.len();
     for row in numbers.chunks_exact(arity) {
-        starts[group_of(row)] += 1;
+        starts[(row[column] - first) as usize] += 1;
     }
     let mut total = offset;
     for start in starts.iter_mut() {
@@ -648,11 +790,58 @@ fn group_rows(
         total += count;
     }
     let mut next = starts.to_vec();
-    for row in numbers.chunks_exact(arity) {
-        let at = &mut next[group_of(row)];
-        let local = (*at - offset) as usize;
-        out[local * arity..][..arity].copy_from_slice(row);
-        *at += 1;
+    if let [val_col] = *payload_columns {
+        for row in numbers.chunks_exact(arity) {
+            let at = &mut next[(row[column] - first) as usize];
+            out[(*at - offset) as usize] = row[val_col];
+            *at += 1;
+        }
+    } else {
+        for row in numbers.chunks_exact(arity) {
+            let at = &mut next[(row[column] - first) as usize];
+            let dst = &mut out[(*at - offset) as usize * payload_width..][..payload_width];
+            for (slot, &col) in dst.iter_mut().zip(payload_columns) {
+                *slot = row[col];
+            }
+            *at += 1;
+        }
+    }
+}
+
+/// Groups staged `[key_minus_first, payload...]` rows (`1 + payload_width` wide) within
+/// one range `[base..]` into payload-only `out`.
+fn group_staged_payload(
+    staged: &[u32],
+    payload_width: usize,
+    base: u32,
+    offset: u32,
+    starts: &mut [u32],
+    out: &mut [u32],
+) {
+    let staged_width = 1 + payload_width;
+    for row in staged.chunks_exact(staged_width) {
+        starts[(row[0] - base) as usize] += 1;
+    }
+    let mut total = offset;
+    for start in starts.iter_mut() {
+        let count = *start;
+        *start = total;
+        total += count;
+    }
+    let mut next = starts.to_vec();
+    if payload_width == 1 {
+        for &[key, val] in staged.as_chunks::<2>().0 {
+            let at = &mut next[(key - base) as usize];
+            out[(*at - offset) as usize] = val;
+            *at += 1;
+        }
+    } else {
+        for row in staged.chunks_exact(staged_width) {
+            let at = &mut next[(row[0] - base) as usize];
+            let dst = &mut out[(*at - offset) as usize * payload_width..][..payload_width];
+            dst.copy_from_slice(&row[1..]);
+            *at += 1;
+        }
     }
 }
 
@@ -2887,16 +3076,26 @@ mod tests {
         let rows = Rows::from_numbers(2, numbers, len);
         let by_key = Grouped::new(&rows, vec![1]);
         assert!(matches!(by_key.by, By::Number { first: 100.. }));
+        assert_eq!(by_key.payload_columns(), &[0]);
         let mut expected: std::collections::BTreeMap<u32, Vec<u32>> =
             std::collections::BTreeMap::new();
         for row in rows.each(0..rows.len()) {
-            expected.entry(row[1]).or_default().extend_from_slice(row);
+            expected.entry(row[1]).or_default().push(row[0]);
         }
-        for (key, numbers) in &expected {
-            assert_eq!(by_key.lookup(&[*key]), numbers.as_slice(), "key {key}");
+        for (key, payload) in &expected {
+            assert_eq!(
+                by_key.lookup_payload(&[*key]),
+                payload.as_slice(),
+                "key {key}"
+            );
+            assert_eq!(
+                by_key.lookup_payload_1(*key),
+                payload.as_slice(),
+                "key {key}"
+            );
         }
-        assert!(by_key.lookup(&[99]).is_empty());
-        assert!(by_key.lookup(&[70_100]).is_empty());
+        assert!(by_key.lookup_payload(&[99]).is_empty());
+        assert!(by_key.lookup_payload(&[70_100]).is_empty());
         let total: usize = expected.keys().map(|&key| by_key.count(&[key])).sum();
         assert_eq!(total, rows.len());
     }
@@ -2909,13 +3108,15 @@ mod tests {
             matches!(by_first.by, By::Number { .. }),
             "small numbers group directly"
         );
-        assert_eq!(by_first.lookup(&[3]), [3, 1, 3, 3]);
-        assert_eq!(by_first.lookup(&[1]), [1, 2]);
-        assert!(by_first.lookup(&[2]).is_empty());
-        assert!(by_first.lookup(&[99]).is_empty());
+        assert_eq!(by_first.lookup_payload(&[3]), [1, 3]);
+        assert_eq!(by_first.lookup_payload(&[1]), [2]);
+        assert!(by_first.lookup_payload(&[2]).is_empty());
+        assert!(by_first.lookup_payload(&[99]).is_empty());
         let both = Grouped::new(&pairs, vec![0, 1]);
-        assert_eq!(both.lookup(&[3, 3]), [3, 3]);
-        assert!(both.lookup(&[3, 2]).is_empty());
+        assert_eq!(both.payload_width(), 0);
+        assert!(both.contains(&[3, 3]));
+        assert_eq!(both.count(&[3, 3]), 1);
+        assert!(!both.contains(&[3, 2]));
         let sparse = rows(1, &[&[NUMBERED + 5], &[7], &[NUMBERED + 5]]);
         let by_number = Grouped::new(&sparse, vec![0]);
         assert!(
@@ -2934,14 +3135,14 @@ mod tests {
             matches!(by_symbol.by, By::Number { first } if first == NUMBERED + 7),
             "a dictionary's numbers, one after another, group by indexing"
         );
-        assert_eq!(
-            by_symbol.lookup(&[NUMBERED + 9]),
-            [NUMBERED + 9, 1, NUMBERED + 9, 3]
-        );
-        assert!(by_symbol.lookup(&[NUMBERED + 8]).is_empty());
-        assert!(by_symbol.lookup(&[NUMBERED]).is_empty(), "below the first");
+        assert_eq!(by_symbol.lookup_payload(&[NUMBERED + 9]), [1, 3]);
+        assert!(by_symbol.lookup_payload(&[NUMBERED + 8]).is_empty());
         assert!(
-            by_symbol.lookup(&[NUMBERED + 99]).is_empty(),
+            by_symbol.lookup_payload(&[NUMBERED]).is_empty(),
+            "below the first"
+        );
+        assert!(
+            by_symbol.lookup_payload(&[NUMBERED + 99]).is_empty(),
             "past the last"
         );
     }

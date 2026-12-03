@@ -28,7 +28,7 @@ use crate::compiled::{
 };
 use crate::counts::Counts;
 use crate::numbers::{NUMBERED, Numbering, own_number};
-use crate::pipeline::{Batch, Context, Pipeline, Relation, Relations};
+use crate::pipeline::{Batch, Context, FusedPlan, Pipeline, Relation, Relations};
 use crate::program::{Derived, DerivedNumbers};
 use crate::table::{
     BITS, Bits, Candidates, ColumnRange, Grouped, Keys, Matrix, Positions, Rows, Staged, Stored,
@@ -1237,6 +1237,53 @@ fn count_solutions<'a>(
     let numbering = context.numbering;
     let mut others = Groups::new(aggregating, 0);
     let parts = pipeline.first_scan(context);
+    if let Some((rows, take)) = pipeline.direct_scan(context)
+        && let Some(range) = parts
+    {
+        let (key_col, counted_col) = (take[key], take[counted]);
+        let Some(blocks) = blocks(range.clone(), context.delta.len()) else {
+            let mut counts = Counts::new(key_col, counted_col, limit);
+            let mut solution = vec![0_u32; take.len()];
+            for row in rows.each(range) {
+                if !counts.add(row) {
+                    for (slot, &col) in solution.iter_mut().zip(take) {
+                        *slot = row[col];
+                    }
+                    others.add_solution(&solution, numbering, predicate)?;
+                }
+            }
+            return Ok((vec![counts], others));
+        };
+        let found = blocks
+            .into_par_iter()
+            .fold(
+                || {
+                    let counts = Counts::new(key_col, counted_col, limit);
+                    Ok((counts, Vec::new()))
+                },
+                |state: Result<_>, block| {
+                    let (mut counts, mut rest) = state?;
+                    for row in rows.each(block) {
+                        if !counts.add(row) {
+                            for &col in take {
+                                rest.push(row[col]);
+                            }
+                        }
+                    }
+                    Ok((counts, rest))
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
+        let width = take.len().max(1);
+        let mut counts = Vec::with_capacity(found.len());
+        for (core, rest) in found {
+            for solution in rest.chunks_exact(width) {
+                others.add_solution(solution, numbering, predicate)?;
+            }
+            counts.push(core);
+        }
+        return Ok((counts, others));
+    }
     let Some(blocks) = parts.and_then(|first| blocks(first, context.delta.len())) else {
         let mut counts = Counts::new(key, counted, limit);
         pipeline.run(context, &mut |batch| {
@@ -1286,8 +1333,12 @@ fn count_solutions<'a>(
 
 /// What a rule's head does with its body's solutions.
 enum Sink {
-    /// Stages a row of these numbers of each solution.
-    Project(Vec<Number>),
+    /// Stages a row of these numbers of each solution, with an optional fused loop for
+    /// common 1–3 step pipelines.
+    Project {
+        head: Vec<Number>,
+        fused: Option<FusedPlan>,
+    },
     Aggregate(Aggregating),
     /// Stages the rows of the head's relation whose first number is `key`'s, the last
     /// round's if `delta`, as rows of `target`'s: for a head that takes whole rows of an
@@ -1631,7 +1682,7 @@ impl Evaluation<'_> {
         let table = &self.tables[rule.head];
         let staged = &mut self.staged[rule.head];
         match sink {
-            Sink::Project(head) => {
+            Sink::Project { head, fused } => {
                 let project = |batch: &Batch, staged: &mut Staged, row: &mut Vec<u32>| {
                     for solution in batch.rows() {
                         row.clear();
@@ -1642,7 +1693,13 @@ impl Evaluation<'_> {
                 let mut row = Vec::with_capacity(head.len());
                 let delta = context.delta.len();
                 let parts = pipeline.first_scan(&context);
-                let Some(blocks) = parts.and_then(|first| blocks(first, delta)) else {
+                let Some(blocks) = parts.clone().and_then(|first| blocks(first, delta)) else {
+                    if let (Some(fused), Some(first)) = (fused, parts) {
+                        pipeline.run_fused_part(fused, &context, first, &mut |row| {
+                            staged.stage(table, row);
+                        });
+                        return Ok(());
+                    }
                     return pipeline.run(&context, &mut |batch| {
                         project(batch, staged, &mut row);
                         Ok(())
@@ -1651,25 +1708,44 @@ impl Evaluation<'_> {
                 if let Some(matrix) = table.as_matrix() {
                     // Cores find the rows: the round's commit sets their bits, a part of the
                     // matrix on each core.
-                    let taken = blocks
-                        .into_par_iter()
-                        .fold(
-                            || Ok((Taken::default(), pipeline.batches(), row.clone())),
-                            |state: Result<_>, block| {
-                                let (mut taken, mut batches, mut row) = state?;
-                                pipeline.run_part(&context, block, &mut batches, &mut |batch| {
-                                    for solution in batch.rows() {
-                                        row.clear();
-                                        row.extend(head.iter().map(|number| number.of(solution)));
-                                        taken.push(matrix, &row);
-                                    }
-                                    Ok(())
-                                })?;
-                                Ok((taken, batches, row))
-                            },
-                        )
-                        .map(|state| state.map(|(taken, _, _)| taken))
-                        .collect::<Result<Vec<_>>>()?;
+                    let taken = if let Some(fused) = fused {
+                        blocks
+                            .into_par_iter()
+                            .fold(Taken::default, |mut taken, block| {
+                                pipeline.run_fused_part(fused, &context, block, &mut |row| {
+                                    taken.push(matrix, row);
+                                });
+                                taken
+                            })
+                            .collect::<Vec<_>>()
+                    } else {
+                        blocks
+                            .into_par_iter()
+                            .fold(
+                                || Ok((Taken::default(), pipeline.batches(), row.clone())),
+                                |state: Result<_>, block| {
+                                    let (mut taken, mut batches, mut row) = state?;
+                                    pipeline.run_part(
+                                        &context,
+                                        block,
+                                        &mut batches,
+                                        &mut |batch| {
+                                            for solution in batch.rows() {
+                                                row.clear();
+                                                row.extend(
+                                                    head.iter().map(|number| number.of(solution)),
+                                                );
+                                                taken.push(matrix, &row);
+                                            }
+                                            Ok(())
+                                        },
+                                    )?;
+                                    Ok((taken, batches, row))
+                                },
+                            )
+                            .map(|state| state.map(|(taken, _, _)| taken))
+                            .collect::<Result<Vec<_>>>()?
+                    };
                     staged.add_taken(taken);
                     return Ok(());
                 }
@@ -1679,28 +1755,43 @@ impl Evaluation<'_> {
                 // it in the order of their blocks, and the parts are staged in order.
                 let arity = head.len();
                 let parts = table.parts(rayon::current_num_threads() * 4);
-                let found = blocks
-                    .into_par_iter()
-                    .fold(
-                        || {
-                            let found = Candidates::new(arity, parts.count());
-                            Ok((found, pipeline.batches(), Vec::with_capacity(arity)))
-                        },
-                        |state: Result<_>, block| {
-                            let (mut found, mut batches, mut row) = state?;
-                            pipeline.run_part(&context, block, &mut batches, &mut |batch| {
-                                for solution in batch.rows() {
-                                    row.clear();
-                                    row.extend(head.iter().map(|number| number.of(solution)));
-                                    table.find(&parts, &mut found, &row);
-                                }
-                                Ok(())
-                            })?;
-                            Ok((found, batches, row))
-                        },
-                    )
-                    .map(|state| state.map(|(found, _, _)| found))
-                    .collect::<Result<Vec<_>>>()?;
+                let found = if let Some(fused) = fused {
+                    blocks
+                        .into_par_iter()
+                        .fold(
+                            || Candidates::new(arity, parts.count()),
+                            |mut found, block| {
+                                pipeline.run_fused_part(fused, &context, block, &mut |row| {
+                                    table.find(&parts, &mut found, row);
+                                });
+                                found
+                            },
+                        )
+                        .collect::<Vec<_>>()
+                } else {
+                    blocks
+                        .into_par_iter()
+                        .fold(
+                            || {
+                                let found = Candidates::new(arity, parts.count());
+                                Ok((found, pipeline.batches(), Vec::with_capacity(arity)))
+                            },
+                            |state: Result<_>, block| {
+                                let (mut found, mut batches, mut row) = state?;
+                                pipeline.run_part(&context, block, &mut batches, &mut |batch| {
+                                    for solution in batch.rows() {
+                                        row.clear();
+                                        row.extend(head.iter().map(|number| number.of(solution)));
+                                        table.find(&parts, &mut found, &row);
+                                    }
+                                    Ok(())
+                                })?;
+                                Ok((found, batches, row))
+                            },
+                        )
+                        .map(|state| state.map(|(found, _, _)| found))
+                        .collect::<Result<Vec<_>>>()?
+                };
                 let before = &*staged;
                 let staged_parts: Vec<Staged> = (0..parts.count())
                     .into_par_iter()
@@ -1876,15 +1967,31 @@ impl Evaluation<'_> {
         };
         let pipeline = Pipeline::new(plan, &sink_slots(&rule.made), &mut resolver);
         let sink = match &rule.made {
-            Made::Projected(terms) => Sink::Project(
-                terms
+            Made::Projected(terms) => {
+                let head: Vec<Number> = terms
                     .iter()
                     .map(|term| match term {
                         Projected::Slot(slot) => Number::Position(pipeline.position(*slot)),
                         Projected::Const(value) => Number::Constant(self.numbering.number(value)),
                     })
-                    .collect(),
-            ),
+                    .collect();
+                let positions: Vec<Option<usize>> = head
+                    .iter()
+                    .map(|number| match number {
+                        Number::Position(at) => Some(*at),
+                        Number::Constant(_) => None,
+                    })
+                    .collect();
+                let consts: Vec<u32> = head
+                    .iter()
+                    .map(|number| match number {
+                        Number::Position(_) => 0,
+                        Number::Constant(value) => *value,
+                    })
+                    .collect();
+                let fused = pipeline.fused_project(&positions, &consts);
+                Sink::Project { head, fused }
+            }
             Made::Aggregated(aggregation) => Sink::Aggregate(Aggregating::new(
                 aggregation,
                 &pipeline,

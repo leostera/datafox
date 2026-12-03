@@ -99,6 +99,36 @@ impl Batch {
         self.len += 1;
     }
 
+    #[inline]
+    fn push_grouped(
+        &mut self,
+        input: &[u32],
+        carry: &[usize],
+        key: &[u32],
+        payload: &[u32],
+        take: &[GroupedCol],
+    ) {
+        self.numbers.extend(carry.iter().map(|&at| input[at]));
+        self.numbers
+            .extend(take.iter().map(|&col| col.get(key, payload)));
+        self.len += 1;
+    }
+
+    #[inline]
+    fn push_pair(&mut self, a: u32, b: u32) {
+        self.numbers.push(a);
+        self.numbers.push(b);
+        self.len += 1;
+    }
+
+    #[inline]
+    fn push_triple(&mut self, a: u32, b: u32, c: u32) {
+        self.numbers.push(a);
+        self.numbers.push(b);
+        self.numbers.push(c);
+        self.len += 1;
+    }
+
     fn is_full(&self) -> bool {
         self.len >= self.capacity
     }
@@ -279,14 +309,8 @@ impl Read {
                     }
                 }
             }
-            Self::Grouped(grouped) => {
-                let numbers = grouped.lookup(key);
-                let arity = grouped.arity();
-                for row in Each::new(numbers, arity, numbers.len() / arity) {
-                    if each(row)? {
-                        break;
-                    }
-                }
+            Self::Grouped(_) => {
+                unreachable!("grouped reads are handled via payload-only accessors")
             }
             Self::Growing { number, delta } => {
                 let (table, range) = growing(*number, *delta);
@@ -406,12 +430,46 @@ impl Read {
 
     /// Whether a row has `key`.
     fn any(&self, key: &[u32], context: &Context<'_>) -> Result<bool> {
+        if let Self::Grouped(grouped) = self {
+            return Ok(grouped.contains(key));
+        }
         let mut found = false;
         self.each(key, context, &mut |_| {
             found = true;
             Ok(true)
         })?;
         Ok(found)
+    }
+}
+
+/// Where a column of a [`Grouped`] relation lives: either in the lookup `key` or in the
+/// stored non-key `payload`.
+#[derive(Clone, Copy)]
+enum GroupedCol {
+    Key(usize),
+    Payload(usize),
+}
+
+impl GroupedCol {
+    fn resolve(grouped: &Grouped, column: usize) -> Self {
+        if let Some(at) = grouped.columns().iter().position(|&c| c == column) {
+            Self::Key(at)
+        } else {
+            let at = grouped
+                .payload_columns()
+                .iter()
+                .position(|&c| c == column)
+                .expect("every column of a grouped relation is a key or payload column");
+            Self::Payload(at)
+        }
+    }
+
+    #[inline]
+    fn get(self, key: &[u32], payload: &[u32]) -> u32 {
+        match self {
+            Self::Key(at) => key[at],
+            Self::Payload(at) => payload[at],
+        }
     }
 }
 
@@ -427,6 +485,10 @@ struct Join {
     carry: Vec<usize>,
     /// The columns of the relation's row that go on, after them.
     take: Vec<usize>,
+    /// Pre-resolved `same` pairs for payload-only [`Read::Grouped`] lookups.
+    grouped_same: Vec<(GroupedCol, GroupedCol)>,
+    /// Pre-resolved `take` columns for payload-only [`Read::Grouped`] lookups.
+    grouped_take: Vec<GroupedCol>,
     /// Nothing after it reads what it binds: one row that agrees is enough.
     exists: bool,
 }
@@ -439,6 +501,9 @@ impl Join {
         context: &Context<'_>,
         flush: &mut Flush<'_>,
     ) -> Result<()> {
+        if let Read::Grouped(grouped) = &self.read {
+            return self.run_grouped(grouped, input, out, context, flush);
+        }
         let mut key = Vec::with_capacity(self.key.len());
         for row in input.rows() {
             if !fill(&self.key, row, context.numbering, &mut key) {
@@ -459,6 +524,135 @@ impl Join {
                 }
                 Ok(self.exists)
             })?;
+        }
+        if out.len() > 0 {
+            flush(out)?;
+            out.clear();
+        }
+        Ok(())
+    }
+
+    fn run_grouped(
+        &self,
+        grouped: &Grouped,
+        input: &Batch,
+        out: &mut Batch,
+        context: &Context<'_>,
+        flush: &mut Flush<'_>,
+    ) -> Result<()> {
+        // Fast path: 1-col key from Position, 1-col payload, single payload take, no `same`.
+        if self.same.is_empty()
+            && !self.exists
+            && grouped.payload_width() == 1
+            && let [Part::Position(k_pos)] = self.key.as_slice()
+            && let [GroupedCol::Payload(0)] = self.grouped_take.as_slice()
+        {
+            match self.carry.as_slice() {
+                [] => {
+                    for row in input.rows() {
+                        let mut vals = grouped.lookup_payload_1(row[*k_pos]);
+                        while !vals.is_empty() {
+                            let take = vals.len().min(out.room().max(1));
+                            out.extend(&vals[..take], take);
+                            vals = &vals[take..];
+                            if out.is_full() {
+                                flush(out)?;
+                                out.clear();
+                            }
+                        }
+                    }
+                }
+                [c0] => {
+                    let c0 = *c0;
+                    for row in input.rows() {
+                        let a = row[c0];
+                        for &b in grouped.lookup_payload_1(row[*k_pos]) {
+                            out.push_pair(a, b);
+                            if out.is_full() {
+                                flush(out)?;
+                                out.clear();
+                            }
+                        }
+                    }
+                }
+                [c0, c1] => {
+                    let (c0, c1) = (*c0, *c1);
+                    for row in input.rows() {
+                        let (a, b) = (row[c0], row[c1]);
+                        for &c in grouped.lookup_payload_1(row[*k_pos]) {
+                            out.push_triple(a, b, c);
+                            if out.is_full() {
+                                flush(out)?;
+                                out.clear();
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for row in input.rows() {
+                        for &val in grouped.lookup_payload_1(row[*k_pos]) {
+                            out.push_grouped(row, &self.carry, &[], &[val], &self.grouped_take);
+                            if out.is_full() {
+                                flush(out)?;
+                                out.clear();
+                            }
+                        }
+                    }
+                }
+            }
+            if out.len() > 0 {
+                flush(out)?;
+                out.clear();
+            }
+            return Ok(());
+        }
+
+        let pw = grouped.payload_width();
+        let mut key = Vec::with_capacity(self.key.len());
+        for row in input.rows() {
+            if !fill(&self.key, row, context.numbering, &mut key) {
+                continue;
+            }
+            if pw == 0 {
+                let count = if self.exists {
+                    usize::from(grouped.contains(&key))
+                } else {
+                    grouped.count(&key)
+                };
+                if count > 0
+                    && self
+                        .grouped_same
+                        .iter()
+                        .all(|&(at, earlier)| at.get(&key, &[]) == earlier.get(&key, &[]))
+                {
+                    for _ in 0..count {
+                        out.push_grouped(row, &self.carry, &key, &[], &self.grouped_take);
+                        if out.is_full() {
+                            flush(out)?;
+                            out.clear();
+                        }
+                    }
+                }
+                continue;
+            }
+            let payload = grouped.lookup_payload(&key);
+            for p_row in payload.chunks_exact(pw) {
+                if !self
+                    .grouped_same
+                    .iter()
+                    .all(|&(at, earlier)| at.get(&key, p_row) == earlier.get(&key, p_row))
+                {
+                    continue;
+                }
+                out.push_grouped(row, &self.carry, &key, p_row, &self.grouped_take);
+                if out.is_full() {
+                    flush(out)?;
+                    out.clear();
+                }
+                if self.exists {
+                    break;
+                }
+            }
         }
         if out.len() > 0 {
             flush(out)?;
@@ -550,6 +744,26 @@ impl Not {
         context: &Context<'_>,
         flush: &mut Flush<'_>,
     ) -> Result<()> {
+        if let Read::Grouped(grouped) = &self.read
+            && let [Part::Position(k_pos)] = self.key.as_slice()
+        {
+            let k_pos = *k_pos;
+            for row in input.rows() {
+                if grouped.contains_1(row[k_pos]) {
+                    continue;
+                }
+                out.push(row, &self.carry, &[], &[]);
+                if out.is_full() {
+                    flush(out)?;
+                    out.clear();
+                }
+            }
+            if out.len() > 0 {
+                flush(out)?;
+                out.clear();
+            }
+            return Ok(());
+        }
         let mut key = Vec::with_capacity(self.key.len());
         for row in input.rows() {
             let found = fill(&self.key, row, context.numbering, &mut key)
@@ -880,6 +1094,22 @@ impl Builder<'_> {
             }
         }
         let read = self.read(atom, &columns, nothing);
+        let (grouped_same, grouped_take) = match &read {
+            Read::Grouped(grouped) => (
+                same.iter()
+                    .map(|&(at, earlier)| {
+                        (
+                            GroupedCol::resolve(grouped, at),
+                            GroupedCol::resolve(grouped, earlier),
+                        )
+                    })
+                    .collect(),
+                take.iter()
+                    .map(|&col| GroupedCol::resolve(grouped, col))
+                    .collect(),
+            ),
+            _ => (Vec::new(), Vec::new()),
+        };
         self.layout = layout;
         Op::Join(Join {
             read,
@@ -887,6 +1117,8 @@ impl Builder<'_> {
             same,
             carry,
             take,
+            grouped_same,
+            grouped_take,
             exists,
         })
     }
@@ -1095,6 +1327,257 @@ impl Pipeline {
         let mut flush = |full: &Batch| push(ops, batches, context, sink, full);
         first.scan(rows, part, out, &mut flush)
     }
+
+    /// If the pipeline is a single unconditional scan of a relation (no joins, filters,
+    /// `same` checks, or `exists`), returns its backing [`Rows`] and the column-to-position
+    /// mapping `take` so callers (such as [`crate::counts::Counts`]) can read `rows`
+    /// directly without copying through a [`Batch`].
+    pub(crate) fn direct_scan<'a>(&self, context: &Context<'a>) -> Option<(&'a Rows, &[usize])> {
+        let [Op::Join(first)] = self.ops.as_slice() else {
+            return None;
+        };
+        if !first.key.is_empty() || !first.same.is_empty() || first.exists {
+            return None;
+        }
+        let (rows, _) = first.read.scan(context)?;
+        Some((rows, &first.take))
+    }
+
+    /// Compiles a fused direct-to-sink plan for common 1–3 step pipelines whose first
+    /// operation is a scan, avoiding intermediate [`Batch`] copies and `Vec` allocations.
+    pub(crate) fn fused_project(
+        &self,
+        head: &[Option<usize>],
+        consts: &[u32],
+    ) -> Option<FusedPlan> {
+        let (Op::Join(first), rest) = self.ops.split_first()? else {
+            return None;
+        };
+        if !first.key.is_empty() || !first.same.is_empty() || first.exists {
+            return None;
+        }
+        let resolve_head = |map: &dyn Fn(usize) -> FusedVal| -> Option<FusedHead> {
+            let resolve_one = |i: usize| match head[i] {
+                Some(pos) => map(pos),
+                None => FusedVal::Const(consts[i]),
+            };
+            match head.len() {
+                1 => Some(FusedHead::One(resolve_one(0))),
+                2 => Some(FusedHead::Two(resolve_one(0), resolve_one(1))),
+                3 => Some(FusedHead::Three(
+                    resolve_one(0),
+                    resolve_one(1),
+                    resolve_one(2),
+                )),
+                _ => None,
+            }
+        };
+
+        match rest {
+            [] => {
+                let out = resolve_head(&|pos| FusedVal::Src(first.take[pos]))?;
+                Some(FusedPlan(FusedKind::Scan { out }))
+            }
+            [Op::Not(not)] => {
+                let Read::Grouped(grouped) = &not.read else {
+                    return None;
+                };
+                let [Part::Position(k_pos)] = not.key.as_slice() else {
+                    return None;
+                };
+                let key_col = first.take[*k_pos];
+                let out = resolve_head(&|pos| FusedVal::Src(first.take[not.carry[pos]]))?;
+                Some(FusedPlan(FusedKind::AntiJoin {
+                    key_col,
+                    grouped: Arc::clone(grouped),
+                    out,
+                }))
+            }
+            [Op::Join(second)] => {
+                let (key_col, grouped, map_pos) = fused_grouped_join(first, second)?;
+                let out = resolve_head(&map_pos)?;
+                Some(FusedPlan(FusedKind::JoinGrouped {
+                    key_col,
+                    grouped,
+                    filter: None,
+                    out,
+                }))
+            }
+            [Op::Join(second), Op::Filter(filter)] => {
+                let want_same = match filter.check {
+                    Check::Same => true,
+                    Check::Different => false,
+                    _ => return None,
+                };
+                let (Expr::Position(l_pos), Expr::Position(r_pos)) = (&filter.left, &filter.right)
+                else {
+                    return None;
+                };
+                let (key_col, grouped, map_pos) = fused_grouped_join(first, second)?;
+                let left = map_pos(*l_pos);
+                let right = map_pos(*r_pos);
+                let out = resolve_head(&|pos| map_pos(filter.carry[pos]))?;
+                Some(FusedPlan(FusedKind::JoinGrouped {
+                    key_col,
+                    grouped,
+                    filter: Some((left, right, want_same)),
+                    out,
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    /// Executes a pre-analyzed [`FusedPlan`] over `part` of the first scan's rows.
+    #[inline]
+    pub(crate) fn run_fused_part(
+        &self,
+        plan: &FusedPlan,
+        context: &Context<'_>,
+        part: Range<usize>,
+        emit: &mut impl FnMut(&[u32]),
+    ) {
+        let Some(Op::Join(first)) = self.ops.first() else {
+            unreachable!("fused plan starts with a scan join");
+        };
+        let (rows, _) = first
+            .read
+            .scan(context)
+            .expect("fused plan reads its first relation in order");
+        match &plan.0 {
+            FusedKind::Scan { out } => {
+                for src in rows.each(part) {
+                    out.emit(src, 0, emit);
+                }
+            }
+            FusedKind::AntiJoin {
+                key_col,
+                grouped,
+                out,
+            } => {
+                let key_col = *key_col;
+                for src in rows.each(part) {
+                    if !grouped.contains_1(src[key_col]) {
+                        out.emit(src, 0, emit);
+                    }
+                }
+            }
+            FusedKind::JoinGrouped {
+                key_col,
+                grouped,
+                filter: None,
+                out,
+            } => {
+                let key_col = *key_col;
+                for src in rows.each(part) {
+                    for &val in grouped.lookup_payload_1(src[key_col]) {
+                        out.emit(src, val, emit);
+                    }
+                }
+            }
+            FusedKind::JoinGrouped {
+                key_col,
+                grouped,
+                filter: Some((left, right, want_same)),
+                out,
+            } => {
+                let key_col = *key_col;
+                let (left, right, want_same) = (*left, *right, *want_same);
+                for src in rows.each(part) {
+                    for &val in grouped.lookup_payload_1(src[key_col]) {
+                        if (left.get(src, val) == right.get(src, val)) == want_same {
+                            out.emit(src, val, emit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Source of one output number in a [`FusedPlan`].
+#[derive(Clone, Copy)]
+enum FusedVal {
+    Src(usize),
+    Val,
+    Const(u32),
+}
+
+impl FusedVal {
+    #[inline]
+    fn get(self, src: &[u32], val: u32) -> u32 {
+        match self {
+            Self::Src(col) => src[col],
+            Self::Val => val,
+            Self::Const(number) => number,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FusedHead {
+    One(FusedVal),
+    Two(FusedVal, FusedVal),
+    Three(FusedVal, FusedVal, FusedVal),
+}
+
+impl FusedHead {
+    #[inline]
+    fn emit(self, src: &[u32], val: u32, emit: &mut impl FnMut(&[u32])) {
+        match self {
+            Self::One(a) => emit(&[a.get(src, val)]),
+            Self::Two(a, b) => emit(&[a.get(src, val), b.get(src, val)]),
+            Self::Three(a, b, c) => emit(&[a.get(src, val), b.get(src, val), c.get(src, val)]),
+        }
+    }
+}
+
+/// A pre-analyzed direct-to-sink loop for common 1–3 step pipelines.
+pub(crate) struct FusedPlan(FusedKind);
+
+enum FusedKind {
+    Scan {
+        out: FusedHead,
+    },
+    AntiJoin {
+        key_col: usize,
+        grouped: Arc<Grouped>,
+        out: FusedHead,
+    },
+    JoinGrouped {
+        key_col: usize,
+        grouped: Arc<Grouped>,
+        filter: Option<(FusedVal, FusedVal, bool)>,
+        out: FusedHead,
+    },
+}
+
+fn fused_grouped_join<'a>(
+    first: &'a Join,
+    second: &'a Join,
+) -> Option<(usize, Arc<Grouped>, impl Fn(usize) -> FusedVal + 'a)> {
+    let Read::Grouped(grouped) = &second.read else {
+        return None;
+    };
+    if !second.same.is_empty() || second.exists || grouped.payload_width() != 1 {
+        return None;
+    }
+    let [Part::Position(k_pos)] = second.key.as_slice() else {
+        return None;
+    };
+    let key_col = first.take[*k_pos];
+    let map_pos = move |pos: usize| {
+        if pos < second.carry.len() {
+            FusedVal::Src(first.take[second.carry[pos]])
+        } else {
+            match second.grouped_take[pos - second.carry.len()] {
+                GroupedCol::Key(0) => FusedVal::Src(key_col),
+                GroupedCol::Payload(0) => FusedVal::Val,
+                _ => unreachable!("1-col key and 1-col payload"),
+            }
+        }
+    };
+    Some((key_col, Arc::clone(grouped), map_pos))
 }
 
 /// Runs `input` through `ops`, each writing into its batch of `batches`, and the last
