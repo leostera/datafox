@@ -998,11 +998,12 @@ impl Builder<'_> {
             }
             Relation::Growing(number)
                 if atom.delta
-                    && let Some(transposed) = self.relations.matrix(number)
-                    && matches!(
-                        (transposed, atom.args.as_slice()),
-                        (false, [Arg::Bind(_), Arg::Any]) | (true, [Arg::Any, Arg::Bind(_)])
-                    ) =>
+                    && self.relations.matrix(number).is_some_and(|transposed| {
+                        matches!(
+                            (transposed, atom.args.as_slice()),
+                            (false, [Arg::Bind(_), Arg::Any]) | (true, [Arg::Any, Arg::Bind(_)])
+                        )
+                    }) =>
             {
                 Read::Keys { number }
             }
@@ -1011,8 +1012,10 @@ impl Builder<'_> {
                 delta: atom.delta,
             },
             Relation::Growing(number)
-                if let Some(transposed) = self.relations.matrix(number)
-                    && columns == [usize::from(transposed)] =>
+                if self
+                    .relations
+                    .matrix(number)
+                    .is_some_and(|transposed| columns == [usize::from(transposed)]) =>
             {
                 Read::Row {
                     number,
