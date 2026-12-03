@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+title: "Datafox: Fast, Streaming, Embeddable Datalog in Safe Rust"
+message: "If you use Datafox in research, talks, benchmarks, or derivative tools, please cite the technical report below."
+type: software
+authors:
+  - family-names: Ostera
+    given-names: Leandro
+    email: leandro@ostera.io
+    affiliation: Cloudflare
+repository-code: "https://github.com/leostera/datafox"
+url: "https://datafox.leostera.dev"
+license: MIT
+version: "0.3.0"
+date-released: "2026-12-02"
+keywords:
+  - datalog
+  - query-engine
+  - static-analysis
+  - rust
+  - bit-matrix
+  - semi-naive-evaluation
+preferred-citation:
+  type: report
+  title: "Datafox: Fast, Streaming, Embeddable Datalog in Safe Rust via Adaptive Dense Representations"
+  authors:
+    - family-names: Ostera
+      given-names: Leandro
+      email: leandro@ostera.io
+      affiliation: Cloudflare
+  year: 2026
+  month: 12
+  url: "https://datafox.leostera.dev/paper.pdf"
