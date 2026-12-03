@@ -25,6 +25,12 @@ struct MatrixParams {
     num_cols: u32,
     stride: u32,
     num_items: u32,
+    // A row's chunks of `WG_SIZE` words: `delta_chunks` has a flag for each, nonzero
+    // when that chunk of the row's delta has a bit, so kernels skip reading empty ones.
+    num_chunks: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -40,6 +46,7 @@ struct MatrixParams {
 @group(0) @binding(5) var<storage, read_write> csr_staged: array<u32>;
 @group(0) @binding(6) var<storage, read_write> csr_dirty: array<u32>;
 @group(0) @binding(7) var<uniform> csr_params: MatrixParams;
+@group(0) @binding(8) var<storage, read> csr_delta_chunks: array<u32>;
 
 var<workgroup> wg_csr_any_src: u32;
 var<workgroup> wg_csr_wrote: atomic<u32>;
@@ -76,14 +83,16 @@ fn matrix_or_csr(
 
     let dst_off = u * csr_params.stride;
     var wrote_any = 0u;
+    var chunk = 0u;
     for (var w = tid; w < csr_params.stride; w = w + WG_SIZE) {
         var acc = 0u;
         for (var e = start; e < end; e = e + 1u) {
             let v = csr_sources[e];
-            if (csr_changed[v] != 0u) {
+            if (csr_delta_chunks[v * csr_params.num_chunks + chunk] != 0u) {
                 acc = acc | csr_delta[v * csr_params.stride + w];
             }
         }
+        chunk = chunk + 1u;
         if (acc != 0u) {
             csr_staged[dst_off + w] = csr_staged[dst_off + w] | acc;
             wrote_any = 1u;
@@ -116,6 +125,7 @@ fn matrix_or_csr(
 @group(0) @binding(6) var<storage, read_write> ld_staged: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> ld_dirty: array<atomic<u32>>;
 @group(0) @binding(8) var<uniform> ld_params: MatrixParams;
+@group(0) @binding(9) var<storage, read> ld_delta_chunks: array<u32>;
 
 var<workgroup> wg_ld_mask: array<u32, 128>;
 var<workgroup> wg_ld_nz: array<u32, 128>;
@@ -153,6 +163,9 @@ fn matrix_or_load(
         // Mode (a): delta(Q, R) -> full(R, w)
         if (q_changed) {
             for (var mask_base = 0u; mask_base < stride; mask_base = mask_base + WG_SIZE) {
+                if (ld_delta_chunks[e.v * ld_params.num_chunks + mask_base / WG_SIZE] == 0u) {
+                    continue;
+                }
                 if (tid == 0u) {
                     atomicStore(&wg_ld_cnt, 0u);
                 }
@@ -224,7 +237,8 @@ fn matrix_or_load(
                     let col = (rw << 5u) | b;
                     if (col < ld_params.num_cols) {
                         let r = ld_col_to_row[col];
-                        if (r != NO_ROW && active_w) {
+                        if (r != NO_ROW && active_w
+                            && ld_delta_chunks[r * ld_params.num_chunks + out_base / WG_SIZE] != 0u) {
                             acc = acc | ld_delta[r * stride + w];
                         }
                     }
@@ -430,6 +444,7 @@ fn matrix_or_store(
 @group(0) @binding(6) var<storage, read_write> bl_staged: array<u32>;
 @group(0) @binding(7) var<storage, read_write> bl_dirty: array<u32>;
 @group(0) @binding(8) var<uniform> bl_params: MatrixParams;
+@group(0) @binding(9) var<storage, read> bl_delta_chunks: array<u32>;
 
 const BL_SRAM_WORDS: u32 = 1024u;
 
@@ -482,9 +497,10 @@ fn matrix_bilinear_csr(
         // into workgroup SRAM, then map columns through `right_csr`.
         for (var w = tid; w < stride; w = w + WG_SIZE) {
             var acc = 0u;
+            let chunk = w / WG_SIZE;
             for (var e = l_start; e < l_end; e = e + 1u) {
                 let src = bl_left_sources[e];
-                if (bl_changed[src] != 0u) {
+                if (bl_delta_chunks[src * bl_params.num_chunks + chunk] != 0u) {
                     acc = acc | bl_delta[src * stride + w];
                 }
             }
@@ -568,6 +584,7 @@ fn matrix_bilinear_csr(
 @group(0) @binding(5) var<storage, read_write> cm_next_changed: array<u32>;
 @group(0) @binding(6) var<storage, read_write> cm_round_new: array<atomic<u32>>;
 @group(0) @binding(7) var<uniform> cm_params: MatrixParams;
+@group(0) @binding(8) var<storage, read_write> cm_delta_chunks: array<u32>;
 
 var<workgroup> wg_cm_mode: u32;
 var<workgroup> wg_cm_sums: array<u32, 128>;
@@ -600,14 +617,20 @@ fn matrix_commit_dirty(
     }
 
     let off = row * cm_params.stride;
+    let chunks_off = row * cm_params.num_chunks;
+    for (var k = tid; k < cm_params.num_chunks; k = k + WG_SIZE) {
+        cm_delta_chunks[chunks_off + k] = 0u;
+    }
     if (mode == 1u) {
         for (var w = tid; w < cm_params.stride; w = w + WG_SIZE) {
             cm_delta[off + w] = 0u;
         }
         return;
     }
+    storageBarrier();
 
     var local_new = 0u;
+    var chunk = 0u;
     for (var w = tid; w < cm_params.stride; w = w + WG_SIZE) {
         let st = cm_staged[off + w];
         cm_staged[off + w] = 0u;
@@ -617,7 +640,9 @@ fn matrix_commit_dirty(
         if (nw != 0u) {
             cm_full[off + w] = fl | nw;
             local_new = local_new + countOneBits(nw);
+            cm_delta_chunks[chunks_off + chunk] = 1u;
         }
+        chunk = chunk + 1u;
     }
 
     wg_cm_sums[tid] = local_new;
@@ -679,7 +704,15 @@ struct ReachParams {
 @group(0) @binding(3) var<storage, read_write> r_visited: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> r_frontier_out: array<u32>;
 @group(0) @binding(5) var<storage, read_write> r_out_count: array<atomic<u32>>;
-@group(0) @binding(6) var<uniform> r_params: ReachParams;
+@group(0) @binding(6) var<storage, read> r_in_count: array<u32>;
+
+var<workgroup> wg_r_count: atomic<u32>;
+var<workgroup> wg_r_base: u32;
+
+// Newly discovered nodes are kept per thread and reserved in the output frontier with one
+// global atomicAdd per workgroup instead of one per node; a thread that discovers more than
+// `R_LOCAL` nodes appends the rest directly.
+const R_LOCAL: u32 = 16u;
 
 @compute @workgroup_size(128)
 fn reach_step(
@@ -688,21 +721,67 @@ fn reach_step(
     @builtin(local_invocation_id) local_id: vec3<u32>,
 ) {
     let tid = (wg_id.y * num_wg.x + wg_id.x) * WG_SIZE + local_id.x;
-    if (tid >= r_params.frontier_len) {
-        return;
+    if (local_id.x == 0u) {
+        atomicStore(&wg_r_count, 0u);
     }
-    let u = r_frontier_in[tid];
-    let start = r_offsets[u];
-    let end = r_offsets[u + 1u];
-    for (var e = start; e < end; e = e + 1u) {
-        let v = r_neighbors[e];
-        let mask = 1u << (v & 31u);
-        let old = atomicOr(&r_visited[v >> 5u], mask);
-        if ((old & mask) == 0u) {
-            let pos = atomicAdd(&r_out_count[0], 1u);
-            r_frontier_out[pos] = v;
+    workgroupBarrier();
+
+    var found: array<u32, 16>;
+    var n = 0u;
+    if (tid < r_in_count[0]) {
+        let u = r_frontier_in[tid];
+        let start = r_offsets[u];
+        let end = r_offsets[u + 1u];
+        for (var e = start; e < end; e = e + 1u) {
+            let v = r_neighbors[e];
+            let mask = 1u << (v & 31u);
+            let old = atomicOr(&r_visited[v >> 5u], mask);
+            if ((old & mask) == 0u) {
+                if (n < R_LOCAL) {
+                    found[n] = v;
+                    n = n + 1u;
+                } else {
+                    let pos = atomicAdd(&r_out_count[0], 1u);
+                    r_frontier_out[pos] = v;
+                }
+            }
         }
     }
+    var offset = 0u;
+    if (n > 0u) {
+        offset = atomicAdd(&wg_r_count, n);
+    }
+    workgroupBarrier();
+    if (local_id.x == 0u) {
+        let total = atomicLoad(&wg_r_count);
+        var base = 0u;
+        if (total > 0u) {
+            base = atomicAdd(&r_out_count[0], total);
+        }
+        wg_r_base = base;
+    }
+    let base = workgroupUniformLoad(&wg_r_base);
+    for (var i = 0u; i < n; i = i + 1u) {
+        r_frontier_out[base + offset + i] = found[i];
+    }
+}
+
+// Between two `reach_step` rounds, on one thread: turns the frontier the last round found
+// into the next round's indirect dispatch size, and zeroes the counter the next round
+// appends to. The rounds then run back to back on the GPU, without the CPU reading the
+// frontier's size after each.
+@group(0) @binding(0) var<storage, read> rp_found: array<u32>;
+@group(0) @binding(1) var<storage, read_write> rp_args: array<u32>;
+@group(0) @binding(2) var<storage, read_write> rp_next_out: array<u32>;
+
+@compute @workgroup_size(1)
+fn reach_prepare() {
+    let groups = (rp_found[0] + WG_SIZE - 1u) / WG_SIZE;
+    let x = min(groups, 65535u);
+    rp_args[0] = x;
+    rp_args[1] = select(1u, (groups + x - 1u) / max(x, 1u), x > 0u);
+    rp_args[2] = 1u;
+    rp_next_out[0] = 0u;
 }
 
 // ---------------------------------------------------------------------------

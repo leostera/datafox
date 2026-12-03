@@ -11,7 +11,8 @@
 use std::ops::Range;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::thread::JoinHandle;
 
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
@@ -42,11 +43,19 @@ const DEFAULT_MIN_FRONTIER_EDGES: usize = 500_000;
 /// Maximum number of cached GPU frontier CSRs retained per [`GpuAccelerator`].
 const MAX_CACHED_FRONTIER_CSRS: usize = 8;
 
+/// Uploads at least this large (4 MiB) are copied into mapped GPU memory on every core.
+const PARALLEL_UPLOAD_BYTES: usize = 4 << 20;
+const UPLOAD_CHUNK_BYTES: usize = 1 << 20;
+
+/// Reachability rounds per submit: the first batch, and the most a batch doubles to.
+const MIN_REACH_BATCH: usize = 4;
+const MAX_REACH_BATCH: usize = 32;
+
 /// Maximum adaptive rounds packed into a single GPU command submission.
 const MAX_BATCH_ROUNDS: usize = 8;
 
-/// Maximum dense key range for GPU distinct-count aggregates (64 MiB of `u32` counts).
-const MAX_COUNT_NODES: usize = 1 << 24;
+/// Maximum dense key range for GPU distinct-count aggregates (1 GiB of `u32` counts).
+const MAX_COUNT_NODES: usize = 1 << 28;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -62,6 +71,10 @@ struct MatrixParams {
     num_cols: u32,
     stride: u32,
     num_items: u32,
+    num_chunks: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 #[repr(C)]
@@ -76,19 +89,30 @@ struct ReachParams {
 /// Reusable GPU compute device and precompiled pipelines for accelerating dense recursive
 /// Datalog strata.
 ///
-/// Creating a `GpuAccelerator` initializes the GPU adapter and compiles the WGSL compute
-/// shaders once (~25–45 ms). Share one `Arc<GpuAccelerator>` via
-/// [`crate::DatafoxEnvironmentBuilder::with_gpu`] across evaluations to amortize startup.
+/// Opening the GPU adapter and compiling the WGSL compute shaders takes about 20 ms.
+/// [`GpuAccelerator::new`] pays it up front; [`GpuAccelerator::start`] pays it on a
+/// background thread, so it overlaps loading facts, and evaluation waits for it only when a
+/// stratum first needs the GPU. Share one `Arc<GpuAccelerator>` via
+/// [`crate::DatafoxEnvironmentBuilder::with_gpu`] across evaluations to pay it once.
 pub struct GpuAccelerator {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    device_name: String,
-    pipelines: Pipelines,
+    /// The device once it's open: `None` if opening it failed, so every stratum runs on
+    /// the CPU.
+    gpu: OnceLock<Option<Gpu>>,
+    /// The thread still opening the device, for [`GpuAccelerator::start`].
+    opening: Mutex<Option<JoinHandle<Result<Gpu>>>>,
     min_matrix_words: usize,
     min_frontier_edges: usize,
     frontier_cache: Mutex<Vec<CachedFrontierCsr>>,
     #[cfg(test)]
     dispatched_strata: AtomicUsize,
+}
+
+/// An open GPU device, its queue and the compiled compute pipelines.
+struct Gpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    device_name: String,
+    pipelines: Pipelines,
 }
 
 struct CachedFrontierCsr {
@@ -108,13 +132,14 @@ struct Pipelines {
     matrix_commit_dirty: wgpu::ComputePipeline,
     refresh_changed_cols: wgpu::ComputePipeline,
     reach_step: wgpu::ComputePipeline,
+    reach_prepare: wgpu::ComputePipeline,
     count_distinct_csr: wgpu::ComputePipeline,
 }
 
 impl std::fmt::Debug for GpuAccelerator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GpuAccelerator")
-            .field("device_name", &self.device_name)
+            .field("device_name", &self.device_name())
             .field("min_matrix_words", &self.min_matrix_words)
             .field("min_frontier_edges", &self.min_frontier_edges)
             .finish_non_exhaustive()
@@ -127,6 +152,50 @@ impl GpuAccelerator {
     /// # Errors
     /// Returns [`Error::Gpu`] if no compatible GPU adapter is found or device creation fails.
     pub fn new() -> Result<Self> {
+        let gpu = Gpu::open()?;
+        Ok(Self::with_state(OnceLock::from(Some(gpu)), None))
+    }
+
+    /// Starts opening the default high-performance GPU adapter on a background thread and
+    /// returns at once.
+    ///
+    /// Evaluation waits for the device only when a stratum is first large enough to run
+    /// on the GPU. If no device can be opened, every stratum runs on the CPU instead.
+    #[must_use]
+    pub fn start() -> Self {
+        let opening = std::thread::Builder::new()
+            .name("datafox-gpu-open".into())
+            .spawn(Gpu::open)
+            .ok();
+        Self::with_state(OnceLock::new(), opening)
+    }
+
+    fn with_state(gpu: OnceLock<Option<Gpu>>, opening: Option<JoinHandle<Result<Gpu>>>) -> Self {
+        Self {
+            gpu,
+            opening: Mutex::new(opening),
+            min_matrix_words: DEFAULT_MIN_MATRIX_WORDS,
+            min_frontier_edges: DEFAULT_MIN_FRONTIER_EDGES,
+            frontier_cache: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            dispatched_strata: AtomicUsize::new(0),
+        }
+    }
+
+    /// The open device, waiting for [`GpuAccelerator::start`]'s thread if it's still
+    /// opening it; `None` if it couldn't be opened.
+    fn gpu(&self) -> Option<&Gpu> {
+        self.gpu
+            .get_or_init(|| {
+                let opening = self.opening.lock().ok()?.take()?;
+                opening.join().ok()?.ok()
+            })
+            .as_ref()
+    }
+}
+
+impl Gpu {
+    fn open() -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -175,6 +244,7 @@ impl GpuAccelerator {
             matrix_commit_dirty: make("matrix_commit_dirty"),
             refresh_changed_cols: make("refresh_changed_cols"),
             reach_step: make("reach_step"),
+            reach_prepare: make("reach_prepare"),
             count_distinct_csr: make("count_distinct_csr"),
         };
 
@@ -183,22 +253,20 @@ impl GpuAccelerator {
             queue,
             device_name,
             pipelines,
-            min_matrix_words: DEFAULT_MIN_MATRIX_WORDS,
-            min_frontier_edges: DEFAULT_MIN_FRONTIER_EDGES,
-            frontier_cache: Mutex::new(Vec::new()),
-            #[cfg(test)]
-            dispatched_strata: AtomicUsize::new(0),
         })
     }
+}
 
+impl GpuAccelerator {
     #[cfg(test)]
     pub(crate) fn dispatched_strata(&self) -> usize {
         self.dispatched_strata.load(Ordering::Relaxed)
     }
 
-    /// Returns the name of the active GPU adapter (for example, `"Apple M1 Ultra"`).
+    /// Returns the name of the active GPU adapter (for example, `"Apple M1 Ultra"`), waiting
+    /// for it to open; empty if no adapter could be opened.
     pub fn device_name(&self) -> &str {
-        &self.device_name
+        self.gpu().map_or("", |gpu| gpu.device_name.as_str())
     }
 
     /// Overrides the minimum working-set thresholds for offloading strata to the GPU.
@@ -296,13 +364,6 @@ impl GpuAccelerator {
         let Some(matrix_bytes) = matrix_words.checked_mul(4) else {
             return false;
         };
-        let limits = self.device.limits();
-        let max_binding =
-            usize::try_from(limits.max_storage_buffer_binding_size).unwrap_or(usize::MAX);
-        let max_buffer = usize::try_from(limits.max_buffer_size).unwrap_or(usize::MAX);
-        if matrix_bytes > max_binding || matrix_bytes > max_buffer {
-            return false;
-        }
 
         let has_load = plan
             .rules
@@ -452,6 +513,18 @@ impl GpuAccelerator {
             }
         }
 
+        // Wait for the device only now that the stratum is known to go to the GPU.
+        let Some(gpu) = self.gpu() else {
+            return false;
+        };
+        let limits = gpu.device.limits();
+        let max_binding =
+            usize::try_from(limits.max_storage_buffer_binding_size).unwrap_or(usize::MAX);
+        let max_buffer = usize::try_from(limits.max_buffer_size).unwrap_or(usize::MAX);
+        if matrix_bytes > max_binding || matrix_bytes > max_buffer {
+            return false;
+        }
+
         // Check edge buffer sizes against device limits.
         for csr in &copy_csrs {
             if csr.sources.len().saturating_mul(4) > max_binding
@@ -525,7 +598,7 @@ impl GpuAccelerator {
             return true;
         }
 
-        let Some(full_result) = self.execute_matrix_fixpoint(
+        let Some(full_result) = gpu.execute_matrix_fixpoint(
             num_rows,
             num_cols,
             stride,
@@ -555,7 +628,9 @@ impl GpuAccelerator {
         self.dispatched_strata.fetch_add(1, Ordering::Relaxed);
         true
     }
+}
 
+impl Gpu {
     #[allow(clippy::too_many_arguments)]
     fn execute_matrix_fixpoint(
         &self,
@@ -598,6 +673,21 @@ impl GpuAccelerator {
                 buf
             }
         };
+        // Which chunks of `WG_SIZE` words of each row's delta have a bit.
+        let num_chunks = stride.div_ceil(WG_SIZE as usize);
+        let delta_chunks_host: Vec<u32> = delta_host
+            .unwrap_or(full_host)
+            .par_chunks(stride.max(1))
+            .flat_map_iter(|row| {
+                row.chunks(WG_SIZE as usize)
+                    .map(|chunk| u32::from(chunk.iter().any(|&word| word != 0)))
+            })
+            .collect();
+        let b_delta_chunks = self.storage_init(
+            "delta_chunks",
+            &delta_chunks_host,
+            wgpu::BufferUsages::empty(),
+        );
         let b_staged = self.storage_zero("staged", matrix_bytes);
         let b_ch0 = self.storage_init("ch0", changed_host, wgpu::BufferUsages::empty());
         let b_ch1 = self.storage_zero("ch1", row_flags_bytes);
@@ -629,6 +719,10 @@ impl GpuAccelerator {
             num_cols: num_cols_u32,
             stride: stride_u32,
             num_items: num_rows_u32,
+            num_chunks: u32::try_from(num_chunks).ok()?,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
         let u_common = self.uniform_init("matrix_params", &common_params);
 
@@ -662,6 +756,7 @@ impl GpuAccelerator {
                         bg_entry(5, &b_staged),
                         bg_entry(6, &b_dirty),
                         bg_entry(7, &u_p),
+                        bg_entry(8, &b_delta_chunks),
                     ],
                 })
             };
@@ -695,6 +790,7 @@ impl GpuAccelerator {
                         bg_entry(6, &b_staged),
                         bg_entry(7, &b_dirty),
                         bg_entry(8, &u_p),
+                        bg_entry(9, &b_delta_chunks),
                     ],
                 })
             };
@@ -755,6 +851,7 @@ impl GpuAccelerator {
                         bg_entry(6, &b_staged),
                         bg_entry(7, &b_dirty),
                         bg_entry(8, &u_common),
+                        bg_entry(9, &b_delta_chunks),
                     ],
                 })
             };
@@ -775,6 +872,7 @@ impl GpuAccelerator {
                     bg_entry(5, &b_ch1),
                     bg_entry(6, &b_round_new),
                     bg_entry(7, &u_common),
+                    bg_entry(8, &b_delta_chunks),
                 ],
             }),
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -789,6 +887,7 @@ impl GpuAccelerator {
                     bg_entry(5, &b_ch0),
                     bg_entry(6, &b_round_new),
                     bg_entry(7, &u_common),
+                    bg_entry(8, &b_delta_chunks),
                 ],
             }),
         ];
@@ -835,6 +934,7 @@ impl GpuAccelerator {
             for r in 0..batch_rounds {
                 for (count, bgs) in &csr_dispatches {
                     dispatch_pass(
+                        "matrix_or_csr",
                         &mut encoder,
                         &self.pipelines.matrix_or_csr,
                         &bgs[phase],
@@ -843,6 +943,7 @@ impl GpuAccelerator {
                 }
                 for bgs in &bilinear_dispatches {
                     dispatch_pass(
+                        "matrix_bilinear_csr",
                         &mut encoder,
                         &self.pipelines.matrix_bilinear_csr,
                         &bgs[phase],
@@ -853,7 +954,7 @@ impl GpuAccelerator {
                     // `Load` and `Store` both only read immutable round buffers and atomically
                     // accumulate into `staged` / `dirty`, so they run safely in one pass.
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: None,
+                        label: Some("matrix_or_load_store"),
                         timestamp_writes: None,
                     });
                     for (count, bgs) in &load_dispatches {
@@ -877,6 +978,7 @@ impl GpuAccelerator {
                     encoder.clear_buffer(&b_round_new, 0, None);
                 }
                 dispatch_pass(
+                    "matrix_commit_dirty",
                     &mut encoder,
                     &self.pipelines.matrix_commit_dirty,
                     &bg_commit[phase],
@@ -884,6 +986,7 @@ impl GpuAccelerator {
                 );
                 if has_load {
                     dispatch_pass(
+                        "refresh_changed_cols",
                         &mut encoder,
                         &self.pipelines.refresh_changed_cols,
                         &bg_rcols[phase],
@@ -918,7 +1021,9 @@ impl GpuAccelerator {
 
         self.read_u32_vec(&b_full_read, full_host.len())
     }
+}
 
+impl GpuAccelerator {
     fn try_run_frontier_stratum(
         &self,
         stratum: &Stratum,
@@ -969,7 +1074,10 @@ impl GpuAccelerator {
             return true;
         }
 
-        let limits = self.device.limits();
+        let Some(gpu) = self.gpu() else {
+            return false;
+        };
+        let limits = gpu.device.limits();
         let max_binding =
             usize::try_from(limits.max_storage_buffer_binding_size).unwrap_or(usize::MAX);
         let max_buffer = usize::try_from(limits.max_buffer_size).unwrap_or(usize::MAX);
@@ -1003,12 +1111,12 @@ impl GpuAccelerator {
                         let grouped = stored.grouped(&[src_col]);
                         grouped.dense_csr(num_nodes).map(|(offsets, neighbors)| {
                             let edge_count = neighbors.len();
-                            let b_offsets = Arc::new(self.storage_init(
+                            let b_offsets = Arc::new(gpu.storage_init(
                                 "r_offsets_cached",
                                 &offsets,
                                 wgpu::BufferUsages::empty(),
                             ));
-                            let b_neighbors = Arc::new(self.storage_init(
+                            let b_neighbors = Arc::new(gpu.storage_init(
                                 "r_neighbors_cached",
                                 neighbors,
                                 wgpu::BufferUsages::empty(),
@@ -1086,8 +1194,8 @@ impl GpuAccelerator {
                 }
             }
             (
-                Arc::new(self.storage_init("r_offsets", &offsets, wgpu::BufferUsages::empty())),
-                Arc::new(self.storage_init("r_neighbors", &neighbors, wgpu::BufferUsages::empty())),
+                Arc::new(gpu.storage_init("r_offsets", &offsets, wgpu::BufferUsages::empty())),
+                Arc::new(gpu.storage_init("r_neighbors", &neighbors, wgpu::BufferUsages::empty())),
                 edge_count,
             )
         };
@@ -1113,7 +1221,7 @@ impl GpuAccelerator {
             return true;
         }
 
-        let Some(visited_result) = self.execute_frontier_fixpoint(
+        let Some(visited_result) = gpu.execute_frontier_fixpoint(
             num_nodes,
             &b_offsets,
             &b_neighbors,
@@ -1205,8 +1313,11 @@ impl GpuAccelerator {
         if num_nodes > MAX_COUNT_NODES {
             return false;
         }
-        let max_binding = self.device.limits().max_storage_buffer_binding_size as usize;
-        let max_buf = self.device.limits().max_buffer_size as usize;
+        let Some(gpu) = self.gpu() else {
+            return false;
+        };
+        let max_binding = gpu.device.limits().max_storage_buffer_binding_size as usize;
+        let max_buf = gpu.device.limits().max_buffer_size as usize;
         let limit = max_binding.min(max_buf);
         if (num_nodes + 1).saturating_mul(4) > limit
             || stored.rows().len().saturating_mul(4) > limit
@@ -1223,12 +1334,12 @@ impl GpuAccelerator {
                     return false;
                 };
                 let edge_count = neighbors.len();
-                let b_offsets = Arc::new(self.storage_init(
+                let b_offsets = Arc::new(gpu.storage_init(
                     "r_offsets_cached",
                     &offsets,
                     wgpu::BufferUsages::empty(),
                 ));
-                let b_neighbors = Arc::new(self.storage_init(
+                let b_neighbors = Arc::new(gpu.storage_init(
                     "r_neighbors_cached",
                     neighbors,
                     wgpu::BufferUsages::empty(),
@@ -1249,7 +1360,7 @@ impl GpuAccelerator {
         }
 
         let Some((mut counts, overflow)) =
-            self.execute_count_distinct(num_nodes, &b_offsets, &b_neighbors)
+            gpu.execute_count_distinct(num_nodes, &b_offsets, &b_neighbors)
         else {
             return false;
         };
@@ -1286,7 +1397,9 @@ impl GpuAccelerator {
         self.dispatched_strata.fetch_add(1, Ordering::Relaxed);
         true
     }
+}
 
+impl Gpu {
     fn execute_count_distinct(
         &self,
         num_nodes: usize,
@@ -1342,6 +1455,7 @@ impl GpuAccelerator {
                 label: Some("datafox-count-distinct"),
             });
         dispatch_pass(
+            "count_distinct_csr",
             &mut encoder,
             &self.pipelines.count_distinct_csr,
             &bg,
@@ -1355,7 +1469,9 @@ impl GpuAccelerator {
         let counts = self.read_u32_vec(&b_counts_read, num_nodes)?;
         Some((counts, overflow))
     }
+}
 
+impl GpuAccelerator {
     fn lookup_frontier_csr(
         &self,
         stored: &Arc<Stored>,
@@ -1402,7 +1518,9 @@ impl GpuAccelerator {
             b_neighbors,
         });
     }
+}
 
+impl Gpu {
     fn execute_frontier_fixpoint(
         &self,
         num_nodes: usize,
@@ -1425,84 +1543,99 @@ impl GpuAccelerator {
         self.queue
             .write_buffer(&b_f0, 0, bytemuck::cast_slice(frontier_host));
 
-        let b_out_count = self.storage_init(
-            "r_out_count",
-            &[0_u32],
-            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        // Two frontier counters: a round reads one and appends to the other.
+        let counter = |label, value: u32| {
+            self.storage_init(
+                label,
+                &[value],
+                wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            )
+        };
+        let start_len = u32::try_from(frontier_host.len()).ok()?;
+        let counts = [counter("r_count_0", start_len), counter("r_count_1", 0)];
+        let groups = start_len.div_ceil(WG_SIZE);
+        let grid_x = groups.min(MAX_WORKGROUPS_PER_DIM);
+        let b_args = self.storage_init(
+            "r_dispatch_args",
+            &[grid_x, groups.div_ceil(grid_x.max(1)).max(1), 1],
+            wgpu::BufferUsages::INDIRECT,
         );
-        let b_out_read = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("r_out_read"),
+        let b_count_read = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("r_count_read"),
             size: 4,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let u_params = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("r_params"),
-            size: std::mem::size_of::<ReachParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
 
-        let layout = self.pipelines.reach_step.get_bind_group_layout(0);
-        let bg = [
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_reach_0"),
-                layout: &layout,
-                entries: &[
-                    bg_entry(0, b_offsets),
-                    bg_entry(1, b_neighbors),
-                    bg_entry(2, &b_f0),
-                    bg_entry(3, &b_visited),
-                    bg_entry(4, &b_f1),
-                    bg_entry(5, &b_out_count),
-                    bg_entry(6, &u_params),
-                ],
-            }),
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("bg_reach_1"),
-                layout: &layout,
-                entries: &[
-                    bg_entry(0, b_offsets),
-                    bg_entry(1, b_neighbors),
-                    bg_entry(2, &b_f1),
-                    bg_entry(3, &b_visited),
-                    bg_entry(4, &b_f0),
-                    bg_entry(5, &b_out_count),
-                    bg_entry(6, &u_params),
-                ],
-            }),
-        ];
+        let frontiers = [&b_f0, &b_f1];
+        let step_layout = self.pipelines.reach_step.get_bind_group_layout(0);
+        let prepare_layout = self.pipelines.reach_prepare.get_bind_group_layout(0);
+        let step: Vec<wgpu::BindGroup> = (0..2)
+            .map(|p| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_reach_step"),
+                    layout: &step_layout,
+                    entries: &[
+                        bg_entry(0, b_offsets),
+                        bg_entry(1, b_neighbors),
+                        bg_entry(2, frontiers[p]),
+                        bg_entry(3, &b_visited),
+                        bg_entry(4, frontiers[p ^ 1]),
+                        bg_entry(5, &counts[p ^ 1]),
+                        bg_entry(6, &counts[p]),
+                    ],
+                })
+            })
+            .collect();
+        let prepare: Vec<wgpu::BindGroup> = (0..2)
+            .map(|p| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_reach_prepare"),
+                    layout: &prepare_layout,
+                    entries: &[
+                        bg_entry(0, &counts[p ^ 1]),
+                        bg_entry(1, &b_args),
+                        bg_entry(2, &counts[p]),
+                    ],
+                })
+            })
+            .collect();
 
-        let mut cur_len = u32::try_from(frontier_host.len()).ok()?;
+        let mut batch = MIN_REACH_BATCH;
         let mut phase = 0_usize;
-        while cur_len > 0 {
-            let params = ReachParams {
-                frontier_len: cur_len,
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
-            };
-            self.queue
-                .write_buffer(&u_params, 0, bytemuck::bytes_of(&params));
-            self.queue
-                .write_buffer(&b_out_count, 0, bytemuck::bytes_of(&0_u32));
-
+        // Rounds run in batches on the GPU; the CPU reads the frontier's size once a batch.
+        // Rounds after the frontier empties dispatch no workgroups.
+        loop {
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("datafox-reach-round"),
+                    label: Some("datafox-reach-batch"),
                 });
-            dispatch_pass(
-                &mut encoder,
-                &self.pipelines.reach_step,
-                &bg[phase],
-                cur_len.div_ceil(WG_SIZE),
-            );
-            encoder.copy_buffer_to_buffer(&b_out_count, 0, &b_out_read, 0, 4);
+            for _ in 0..batch {
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("reach_step"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pipelines.reach_step);
+                    pass.set_bind_group(0, &step[phase], &[]);
+                    pass.dispatch_workgroups_indirect(&b_args, 0);
+                }
+                dispatch_pass(
+                    "reach_prepare",
+                    &mut encoder,
+                    &self.pipelines.reach_prepare,
+                    &prepare[phase],
+                    1,
+                );
+                phase ^= 1;
+            }
+            encoder.copy_buffer_to_buffer(&counts[phase], 0, &b_count_read, 0, 4);
             self.queue.submit(Some(encoder.finish()));
-
-            cur_len = self.read_u32(&b_out_read)?;
-            phase ^= 1;
+            if self.read_u32(&b_count_read)? == 0 {
+                break;
+            }
+            batch = (batch * 2).min(MAX_REACH_BATCH);
         }
 
         let b_visited_read = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1528,12 +1661,42 @@ impl GpuAccelerator {
         data: &[T],
         extra: wgpu::BufferUsages,
     ) -> wgpu::Buffer {
-        self.device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytemuck::cast_slice(data),
-                usage: wgpu::BufferUsages::STORAGE | extra,
-            })
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        if bytes.len() < PARALLEL_UPLOAD_BYTES || !bytes.len().is_multiple_of(4) {
+            return self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(label),
+                    contents: bytes,
+                    usage: wgpu::BufferUsages::STORAGE | extra,
+                });
+        }
+        // Large uploads: copy into the mapped buffer on every core instead of one memcpy.
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes.len() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
+            mapped_at_creation: true,
+        });
+        let mapped_ok = bytes
+            .par_chunks(UPLOAD_CHUNK_BYTES)
+            .enumerate()
+            .all(|(at, src)| {
+                let start = (at * UPLOAD_CHUNK_BYTES) as u64;
+                let end = start + src.len() as u64;
+                match buffer.slice(start..end).get_mapped_range_mut() {
+                    Ok(mut view) => {
+                        view.copy_from_slice(src);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            });
+        buffer.unmap();
+        if !mapped_ok {
+            self.queue.write_buffer(&buffer, 0, bytes);
+        }
+        buffer
     }
 
     fn storage_zero(&self, label: &str, size: u64) -> wgpu::Buffer {
@@ -1596,6 +1759,7 @@ fn bg_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
 /// Dispatches `workgroups` workgroups in a single compute pass using a 2D grid when
 /// `workgroups > 65_535`.
 fn dispatch_pass(
+    label: &'static str,
     encoder: &mut wgpu::CommandEncoder,
     pipeline: &wgpu::ComputePipeline,
     bind_group: &wgpu::BindGroup,
@@ -1605,7 +1769,7 @@ fn dispatch_pass(
         return;
     }
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: None,
+        label: Some(label),
         timestamp_writes: None,
     });
     dispatch_in_pass(&mut pass, pipeline, bind_group, workgroups);
@@ -2202,6 +2366,26 @@ mod tests {
                 "CPU vs GPU mismatch for predicate `{pred}`"
             );
         }
+    }
+
+    #[test]
+    fn gpu_started_in_background_matches_cpu() {
+        let edges: Vec<_> = (0..60_i64)
+            .map(|i| vec![Value::integer(i), Value::integer((i * 7 + 1) % 60)])
+            .collect();
+        let store = InMemoryStorage::from_facts([("edge".to_string(), edges)]);
+        let program =
+            parse_program("path(X, Y) :- edge(X, Y).\npath(X, Z) :- path(X, Y), edge(Y, Z).")
+                .expect("valid program");
+        let cpu = evaluate(&program, &store, None).expect("cpu evaluate");
+        let gpu = Arc::new(GpuAccelerator::start().with_min_work(0, 0));
+        let env = DatafoxEnvironment::builder()
+            .with_gpu(Arc::clone(&gpu))
+            .build();
+        let derived = evaluate_in(&env, &program, &store, None).expect("gpu evaluate");
+        assert_eq!(gpu.dispatched_strata(), 1);
+        assert!(!gpu.device_name().is_empty());
+        assert_eq!(sorted_tuples(&derived, "path"), sorted_tuples(&cpu, "path"));
     }
 
     #[test]
