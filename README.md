@@ -8,11 +8,12 @@ that say what follows from them. Then you ask questions: what reaches what, what
 to what, what's never used. datafox finds every answer, fast.
 
 - **Fast.** At the largest size of each of our benchmarks, datafox on one thread is
-  **1.3× to 13.9× faster** than the fastest of Soufflé, Ascent, Crepe, datafrog and Nemo
-  on any number of threads. On 16 or 20 threads, it's **4.6× to 20.0× faster**
-  ([numbers](#performance)), and enabling the optional `gpu` feature accelerates dense
-  recursive fixpoints further on Metal, Vulkan or DX12 via `wgpu`. It reads your program
-  when it runs, so there's no code to generate and no build step.
+  **1.6× to 12.9× faster** than the fastest of Soufflé, Ascent, Crepe, datafrog and Nemo
+  on any number of threads. On 16 or 20 threads, it's **4.5× to 20.0× faster**
+  ([numbers](#performance)), and enabling the optional `gpu` feature accelerates 6 of 8
+  benchmarks an additional **1.3× to 5.0×** over 20-core CPU on Metal, Vulkan or DX12 via
+  `wgpu`. It reads your program when it runs, so there's no code to generate and no build
+  step.
 - **Correct.** Before timing anything, every benchmark run checks datafox's answers
   against Soufflé's. An oracle compares the two on tens of thousands of random programs,
   and the adaptive dense representation proofs are mechanized in Lean 4
@@ -29,7 +30,7 @@ to what, what's never used. datafox finds every answer, fast.
 
 ```toml
 [dependencies]
-datafox = "0.4"
+datafox = "0.5"
 ```
 
 To enable optional GPU compute acceleration (zero extra dependencies when disabled, still
@@ -37,7 +38,7 @@ zero `unsafe`):
 
 ```toml
 [dependencies]
-datafox = { version = "0.4", features = ["gpu"] }
+datafox = { version = "0.5", features = ["gpu"] }
 ```
 
 datafox needs Rust 1.88 or later.
@@ -277,20 +278,23 @@ datafox at the faster of 16 and 20 in the last column.
 
 | Benchmark, largest size | Fastest other engine | datafox, 1 thread | datafox, 16 or 20 threads |
 | --- | --- | --- | --- |
-| Transitive closure of a 2,000-node chain | 172.5, Ascent on 1 thread | 25.3, 6.8× faster | 25.8, 6.7× faster |
-| Transitive closure of a random graph, 2,000 nodes | 231.2, Ascent on 1 thread | 16.6, 13.9× faster | 17.0, 13.6× faster |
-| Reachability in a random graph, 4M nodes and 16M edges | 1,702.4, datafrog on 1 thread | 1,193.8, 1.4× faster | 194.6, 8.7× faster |
-| Same generation in a binary tree of depth 11 | 306.6, compiled Soufflé on 20 threads | 109.4, 2.8× faster | 66.4, 4.6× faster |
-| Andersen's points-to analysis, 40,000 variables | 1,322.7, compiled Soufflé on 20 threads | 175.3, 7.5× faster | 94.4, 14.0× faster |
-| Unreachable nodes, 4M nodes and 8M edges | 990.0, datafrog on 1 thread | 683.2, 1.4× faster | 156.2, 6.3× faster |
-| Out-degrees, a count and a max, 4M nodes | 3,134.4, parallel Ascent on 20 threads | 514.5, 6.1× faster | 157.1, 20.0× faster |
-| Unused and cross-file symbols in code, 2M symbols | 3,794.6, Ascent on 1 thread | 2,816.2, 1.3× faster | 402.6, 9.4× faster |
+| Transitive closure of a 2,000-node chain | 172.5, Ascent on 1 thread | 27.1, 6.4× faster | 26.2, 6.6× faster |
+| Transitive closure of a random graph, 2,000 nodes | 231.2, Ascent on 1 thread | 17.9, 12.9× faster | 18.5, 12.5× faster |
+| Reachability in a random graph, 4M nodes and 16M edges | 1,702.4, datafrog on 1 thread | 1,046.2, 1.6× faster | 195.5, 8.7× faster |
+| Same generation in a binary tree of depth 11 | 306.6, compiled Soufflé on 20 threads | 112.4, 2.7× faster | 68.0, 4.5× faster |
+| Andersen's points-to analysis, 40,000 variables | 1,322.7, compiled Soufflé on 20 threads | 167.2, 7.9× faster | 87.5, 15.1× faster |
+| Unreachable nodes, 4M nodes and 8M edges | 990.0, datafrog on 1 thread | 597.6, 1.7× faster | 144.1, 6.9× faster |
+| Out-degrees, a count and a max, 4M nodes | 3,134.4, parallel Ascent on 20 threads | 523.5, 6.0× faster | 156.4, 20.0× faster |
+| Unused and cross-file symbols in code, 2M symbols | 3,794.6, Ascent on 1 thread | 2,316.4, 1.6× faster | 355.1, 10.7× faster |
 
-With `--features gpu` and a warm `DatafoxEnvironment` on the same Mac Studio (M1 Ultra GPU,
-`wgpu` on Metal, exact parity with CPU and Soufflé), Andersen's evaluation drops to
-**51.1 ms** (1.84× faster than 20-core CPU, 25.9× faster than compiled Soufflé), and
-random-graph transitive closure runs in **8.0–12.1 ms**; non-matching or small strata fall
-back to CPU automatically.
+With `--features gpu` and a warm `DatafoxEnvironment` on the same Mac Studio (Apple M1
+Ultra 64-core GPU, `wgpu` on Metal, median of 5 runs, exact parity with CPU and Soufflé),
+6 of 8 workloads accelerate on GPU by **1.3× to 5.0×** over 20-core CPU: out-degrees drops
+from 46.6 ms to **9.4 ms** (5.0×), same-generation from 54.7 ms to **14.7 ms** (3.7×,
+20.8× faster than compiled Soufflé), reachability from 44.2 ms to **19.6 ms** (2.3×),
+unreachable from 69.4 ms to **30.7 ms** (2.3×), Andersen's from 80.0 ms to **40.8 ms**
+(2.0×, 32.4× faster than compiled Soufflé), and random-graph TC from 11.9 ms to **8.9 ms**
+(1.3×); sequential chains and string/join strata fall back to CPU automatically.
 
 Ascent, Crepe and datafrog compile each program into their binary, and compiled Soufflé
 into C++, while datafox and Soufflé's interpreter read it when they run. On 16 and 20

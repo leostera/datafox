@@ -6,8 +6,8 @@
 
 export const ORIGIN = 'https://datafox.leostera.dev';
 export const REPO = 'https://github.com/leostera/datafox';
-export const CRATE_VERSION = '0.4.0';
-export const CRATE_SPEC = '0.4';
+export const CRATE_VERSION = '0.5.0';
+export const CRATE_SPEC = '0.5';
 
 export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}/llms.txt to use datafox in this project.`;
 

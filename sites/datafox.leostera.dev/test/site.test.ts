@@ -75,11 +75,14 @@ test('bar comparison card renders thread and GPU panels with SVG bars and ratios
   expect(card).toContain('data-mode="gpu"');
   expect(card).toContain('GPU vs CPU');
   expect(card).toContain('20.0× faster');
-  expect(card).toContain('14.0× faster');
-  expect(card).toContain('13.9× faster');
+  expect(card).toContain('15.1× faster');
+  expect(card).toContain('10.7× faster');
   expect(card).toContain('8.7× faster');
+  expect(card).toContain('5.0× faster');
+  expect(card).toContain('3.7× faster');
+  expect(card).toContain('2.3× faster');
   expect(card).toContain('2.0× faster');
-  expect(card).toContain('1.4× faster');
+  expect(card).toContain('1.3× faster');
   expect(card).toContain('CPU fallback');
   expect(card).not.toContain('slower');
   expect(card).not.toContain('style="');

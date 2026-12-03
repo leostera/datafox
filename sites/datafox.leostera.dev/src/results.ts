@@ -61,8 +61,12 @@ function barRows(workloads: Workload[], mode: 'par' | '1t'): string {
 }
 
 function gpuBarRows(workloads: Workload[]): string {
-  // Show GPU-offloaded workloads first, followed by automatic CPU-fallback workloads.
-  const ordered = [...workloads].sort((a, b) => Number(b.gpuEval.offloaded) - Number(a.gpuEval.offloaded));
+  // Show GPU-offloaded workloads first (sorted by speedup), followed by automatic CPU-fallback workloads.
+  const ordered = [...workloads].sort((a, b) => {
+    const offDiff = Number(b.gpuEval.offloaded) - Number(a.gpuEval.offloaded);
+    if (offDiff !== 0) return offDiff;
+    return b.gpuEval.cpuMs / b.gpuEval.gpuMs - a.gpuEval.cpuMs / a.gpuEval.gpuMs;
+  });
   return ordered
     .map((w) => {
       const { cpuMs, gpuMs, offloaded } = w.gpuEval;
@@ -118,7 +122,7 @@ ${barRows(b.workloads, '1t')}
     </div>
     <div class="bar-panel" data-mode-panel="gpu" hidden>
 ${gpuBarRows(b.workloads)}
-      <p class="gpu-panel-note"><code>--features gpu</code> (safe <code>wgpu</code> on Metal, Apple M1 Ultra 64 GPU cores, warm <code>DatafoxEnvironment</code>, median of 5 runs, exact parity). Dense binary recursive strata run on GPU; other strata fall back to CPU automatically.</p>
+      <p class="gpu-panel-note"><code>--features gpu</code> (safe <code>wgpu</code> on Metal, Apple M1 Ultra 64 GPU cores, warm <code>DatafoxEnvironment</code>, median of 5 runs, exact parity). 6 of 8 workloads run on GPU (matrix, bilinear, frontier &amp; distinct-count CSR kernels); sequential chains and string/join strata fall back to CPU automatically.</p>
     </div>
   </figure>`;
 }
