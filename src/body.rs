@@ -245,11 +245,12 @@ impl Body {
         columns
     }
 
-    /// The positive atom of relation `number` whose second column, of two, holds `slot`,
-    /// which no other clause reads: the atom a head of `number` whose second term is
-    /// `slot` can take whole rows of. Its first column must be a constant, or a variable
+    /// The positive atom of relation `number` whose `column` (0 or 1), of two, holds `slot`,
+    /// which no other clause reads: the atom a head of `number` whose `column` term is
+    /// `slot` can take whole rows of. Its other column must be a constant, or a variable
     /// another positive atom binds, so it can run last.
-    pub(crate) fn carried(&self, number: usize, slot: usize) -> Option<usize> {
+    pub(crate) fn carried(&self, number: usize, slot: usize, column: usize) -> Option<usize> {
+        debug_assert!(column < 2, "carried column is 0 or 1");
         if self
             .clauses
             .iter()
@@ -263,13 +264,14 @@ impl Body {
             matches!(
                 clause,
                 Clause::Atom { source: Source::Derived(of), args, .. }
-                    if *of == number && matches!(args.as_slice(), [_, Term::Var(held)] if *held == slot)
+                    if *of == number && args.len() == 2 && matches!(args[column], Term::Var(held) if held == slot)
             )
         })?;
         let Clause::Atom { args, .. } = &self.clauses[at] else {
             unreachable!("the clause found is an atom")
         };
-        let keyed = match &args[0] {
+        let key_col = 1 - column;
+        let keyed = match &args[key_col] {
             Term::Const(_) => true,
             Term::Var(key) => self.clauses.iter().enumerate().any(|(other, clause)| {
                 other != at && matches!(clause, Clause::Atom { .. }) && clause.mentions(*key) > 0
@@ -832,16 +834,16 @@ impl Atom {
         }
     }
 
-    /// A step that tests whether its relation has a row whose first column is its own
-    /// first column's: what a body runs before the atom, as soon as that's bound.
-    pub(crate) fn first_exists(&self) -> Step {
+    /// A step that tests whether its relation has a row whose `key_col` column holds its
+    /// own `key_col` column's value: what a body runs before the atom, as soon as that's bound.
+    pub(crate) fn key_exists(&self, key_col: usize) -> Step {
         let mut args = vec![Arg::Any; self.args.len()];
-        args[0] = self.args[0].clone();
+        args[key_col] = self.args[key_col].clone();
         Step::Scan {
             atom: Self {
                 predicate: self.predicate.clone(),
                 source: self.source.clone(),
-                columns: self.columns & 1,
+                columns: self.columns & (1 << key_col),
                 args,
                 prelude: self.prelude,
                 delta: self.delta,
@@ -850,15 +852,15 @@ impl Atom {
         }
     }
 
-    /// A step that reads the first numbers of the rows of its relation, the last round's if
-    /// it reads those, each once, binding the slot its first column holds: what a body runs
-    /// first, when they're fewer than what the step that binds that slot reads.
-    pub(crate) fn first_keys(&self) -> Option<Step> {
-        let Arg::Bound(slot) = self.args[0] else {
+    /// A step that reads the `key_col` numbers of the rows of its relation, the last round's
+    /// if it reads those, each once, binding the slot its `key_col` column holds: what a body
+    /// runs first, when they're fewer than what the step that binds that slot reads.
+    pub(crate) fn key_numbers(&self, key_col: usize) -> Option<Step> {
+        let Arg::Bound(slot) = self.args[key_col] else {
             return None;
         };
         let mut args = vec![Arg::Any; self.args.len()];
-        args[0] = Arg::Bind(slot);
+        args[key_col] = Arg::Bind(slot);
         Some(Step::Scan {
             atom: Self {
                 predicate: self.predicate.clone(),

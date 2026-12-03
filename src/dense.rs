@@ -271,19 +271,28 @@ const SPARSE_ORIGIN_BITS: usize = 1 << 20;
 /// binary bitset.
 const SPARSE_ORIGIN_ROWS: usize = 65_536;
 
-/// The atom of `rule`'s body its head takes whole rows of, as the second term of a head
-/// of two ([`body::Body::carried`]): `None` if there's none.
-fn carried(rule: &CompiledRule) -> Option<usize> {
+/// The atom of `rule`'s body its head takes whole rows of, as column `1` (`transposed =
+/// false`) or column `0` (`transposed = true`) of a head of two ([`body::Body::carried`]):
+/// `None` if there's none.
+fn carried(rule: &CompiledRule, transposed: bool) -> Option<usize> {
     let Made::Projected(terms) = &rule.made else {
         return None;
     };
-    let [first, Projected::Slot(slot)] = terms.as_slice() else {
+    let [first, second] = terms.as_slice() else {
         return None;
     };
-    if matches!(first, Projected::Slot(key) if key == slot) {
+    let (other, carried_term, column) = if transposed {
+        (second, first, 0)
+    } else {
+        (first, second, 1)
+    };
+    let Projected::Slot(slot) = carried_term else {
+        return None;
+    };
+    if matches!(other, Projected::Slot(key) if key == slot) {
         return None;
     }
-    rule.body.carried(rule.head, *slot)
+    rule.body.carried(rule.head, *slot, column)
 }
 
 /// An empty table for each relation `compiled` defines, over `facts`. A relation of at
@@ -323,10 +332,19 @@ fn tables(
                 .filter(|stratum| !is_recursive(stratum))
                 .map(|stratum| (false, stratum)),
         );
-    let mut matrices = vec![false; compiled.arities.len()];
+    // Prefer normal (column-1 carry) orientation if any rule carries column 1; otherwise
+    // use transposed (column-0 carry) if any rule carries column 0. For single-rule
+    // transposed closures whose non-recursive join relation has average degree <= 1 (a
+    // chain or forest), stay on `Bits` so row-ORs do not scan wide rows for 1 bit/round.
+    let mut matrices: Vec<Option<bool>> = vec![None; compiled.arities.len()];
+    let mut carried_rules: Vec<Vec<&CompiledRule>> = vec![Vec::new(); compiled.arities.len()];
     for rule in needed_strata.iter().flat_map(|stratum| &stratum.rules) {
-        if carried(rule).is_some() {
-            matrices[rule.head] = true;
+        if carried(rule, false).is_some() {
+            matrices[rule.head] = Some(false);
+            carried_rules[rule.head].push(rule);
+        } else if matrices[rule.head].is_none() && carried(rule, true).is_some() {
+            matrices[rule.head] = Some(true);
+            carried_rules[rule.head].push(rule);
         }
     }
     let origins = Origins::of(compiled);
@@ -339,20 +357,7 @@ fn tables(
             if arity > 2 {
                 continue;
             }
-            let matrix = matrices[number];
-            let size = |columns: &[Positions]| {
-                if matrix {
-                    Matrix::size(columns)
-                } else {
-                    Bits::size(columns)
-                }
-            };
-            let budget = if !recursive && !matrix && arity == 2 {
-                left.min(NON_RECURSIVE_PAIR_BITS)
-            } else {
-                left
-            };
-            let fits = |columns: &[Positions]| size(columns).is_some_and(|size| size <= budget);
+            let mut matrix = matrices[number];
             let summaries: Vec<ColumnSummary> = (0..arity)
                 .map(|column| origins.summary(number, column, facts, prelude))
                 .collect();
@@ -363,6 +368,37 @@ fn tables(
                 .map(|summary| summary.source_rows)
                 .max()
                 .unwrap_or(0);
+            if matrix == Some(true)
+                && let [only_rule] = carried_rules[number].as_slice()
+                && all_known
+            {
+                let edge_rows: usize = only_rule
+                    .body
+                    .store_atoms()
+                    .filter_map(|(predicate, atom_arity)| {
+                        facts
+                            .relation(predicate, atom_arity)
+                            .map(|s| s.rows().len())
+                    })
+                    .sum();
+                let row_bound = summaries[1].range.bound as usize;
+                if row_bound > 0 && edge_rows > 0 && edge_rows <= row_bound {
+                    // Single-rule transposed closure with avg degree <= 1 (chain/forest):
+                    // `Bits` with fused joins avoids O(rounds * rows * stride) matrix traffic.
+                    matrix = None;
+                    matrices[number] = None;
+                }
+            }
+            let size = |columns: &[Positions]| match matrix {
+                Some(transposed) => Matrix::size(columns, transposed),
+                None => Bits::size(columns),
+            };
+            let budget = if !recursive && matrix.is_none() && arity == 2 {
+                left.min(NON_RECURSIVE_PAIR_BITS)
+            } else {
+                left
+            };
+            let fits = |columns: &[Positions]| size(columns).is_some_and(|size| size <= budget);
             // `Positions::Below` can only hold `< NUMBERED` integers. If any column holds
             // dictionary-numbered values (strings, negative or large integers), skip it.
             let below = (!any_numbered).then(|| {
@@ -393,7 +429,7 @@ fn tables(
                     .map(|column| origins.positions(number, column, facts, numbering))
                     .collect::<Option<Vec<_>>>()
             };
-            let columns = if matrix {
+            let columns = if matrix.is_some() {
                 // A row of a matrix is ORed whole: as few bits as its column can hold.
                 of_origins().or_else(|| below.filter(|columns| fits(columns)))
             } else if arity == 2 && !recursive && max_source_rows > SPARSE_ORIGIN_ROWS {
@@ -440,16 +476,18 @@ fn tables(
         .iter()
         .zip(bits)
         .zip(matrices)
-        .map(|((&arity, bits), matrix)| match bits {
-            Some((columns, true)) if matrix => {
-                Table::lazy_matrix(<[Positions; 2]>::try_from(columns).expect("a matrix's two"))
-            }
-            Some((columns, false)) if matrix => {
-                Table::matrix(<[Positions; 2]>::try_from(columns).expect("a matrix's two"))
-            }
-            Some((columns, true)) => Table::lazy_bits(arity, columns),
-            Some((columns, false)) => Table::new(arity, Some(columns)),
-            None => Table::new(arity, None),
+        .map(|((&arity, bits), matrix)| match (bits, matrix) {
+            (Some((columns, true)), Some(transposed)) => Table::lazy_matrix(
+                <[Positions; 2]>::try_from(columns).expect("a matrix's two"),
+                transposed,
+            ),
+            (Some((columns, false)), Some(transposed)) => Table::matrix(
+                <[Positions; 2]>::try_from(columns).expect("a matrix's two"),
+                transposed,
+            ),
+            (Some((columns, true)), None) => Table::lazy_bits(arity, columns),
+            (Some((columns, false)), None) => Table::new(arity, Some(columns)),
+            (None, _) => Table::new(arity, None),
         })
         .collect()
 }
@@ -1495,8 +1533,8 @@ impl Relations for Resolver<'_, '_> {
         self.tables[number].chained(columns, self.bound)
     }
 
-    fn matrix(&self, number: usize) -> bool {
-        self.tables[number].as_matrix().is_some()
+    fn matrix(&self, number: usize) -> Option<bool> {
+        self.tables[number].as_matrix().map(Matrix::transposed)
     }
 }
 
@@ -1657,7 +1695,7 @@ impl Evaluation<'_> {
         // An atom the head takes whole rows of runs last, as the sink.
         let last = self.tables[rule.head]
             .as_matrix()
-            .and_then(|_| carried(rule));
+            .and_then(|matrix| carried(rule, matrix.transposed()));
         let plan = rule.body.plan(
             delta.as_ref().map(|(at, _)| *at),
             last,
@@ -2004,14 +2042,18 @@ impl Evaluation<'_> {
     /// The pipeline of `plan`'s steps but the last, and a sink that takes whole rows of
     /// what that one reads: if it's the atom `rule`'s head takes them of ([`carried`]).
     fn build_row(&mut self, rule: &CompiledRule, plan: &body::Plan) -> Option<(Pipeline, Sink)> {
-        self.tables[rule.head].as_matrix()?;
+        let transposed = self.tables[rule.head].as_matrix()?.transposed();
         // Only the atom the plan was made to run last: another that happens to may hold a
         // number the head reads otherwise, as `r(X, X) :- r(1, X)` does.
-        carried(rule)?;
+        carried(rule, transposed)?;
         let Made::Projected(terms) = &rule.made else {
             return None;
         };
-        let [first, Projected::Slot(slot)] = terms.as_slice() else {
+        let [t0, t1] = terms.as_slice() else {
+            return None;
+        };
+        let (target_term, carried_term) = if transposed { (t1, t0) } else { (t0, t1) };
+        let Projected::Slot(slot) = carried_term else {
             return None;
         };
         let (
@@ -2024,14 +2066,18 @@ impl Evaluation<'_> {
         else {
             return None;
         };
-        let [key, body::Arg::Bind(carried)] = atom.args.as_slice() else {
+        let [a0, a1] = atom.args.as_slice() else {
             return None;
         };
-        if atom.source != Source::Derived(rule.head) || carried != slot {
+        let (key, carried_arg) = if transposed { (a1, a0) } else { (a0, a1) };
+        let body::Arg::Bind(carried_slot) = carried_arg else {
+            return None;
+        };
+        if atom.source != Source::Derived(rule.head) || carried_slot != slot {
             return None;
         }
         let mut sink = Vec::new();
-        if let Projected::Slot(target) = first {
+        if let Projected::Slot(target) = target_term {
             sink.push(*target);
         }
         match key {
@@ -2039,10 +2085,11 @@ impl Evaluation<'_> {
             body::Arg::Const(_) => {}
             _ => return None,
         }
+        let key_col = usize::from(transposed);
         // Of the rows the last round added, most keys have none: a key is tested as soon as
         // it's bound, or, if the last step binds it from a row's bits, those bits are only
         // the keys that have some.
-        let exists = atom.delta.then(|| atom.first_exists());
+        let exists = atom.delta.then(|| atom.key_exists(key_col));
         let mut ordered: Vec<&body::Step> = steps.iter().collect();
         let mut masked = None;
         let binding = match key {
@@ -2068,11 +2115,11 @@ impl Evaluation<'_> {
         // first, may be fewer than what it reads, and it reads by the key then.
         let keys_first = match (atom.delta, key, binding) {
             (true, body::Arg::Bound(slot), Some(0)) => {
-                atom.first_keys().zip(steps[0].with_bound(*slot))
+                atom.key_numbers(key_col).zip(steps[0].with_bound(*slot))
             }
             _ => None,
         };
-        let target_slot = match first {
+        let target_slot = match target_term {
             Projected::Slot(slot) => Some(*slot),
             Projected::Const(_) => None,
         };
@@ -2098,17 +2145,30 @@ impl Evaluation<'_> {
                     },
                     before,
                 )) if !before.is_empty() && read.source == Source::Derived(rule.head) => {
-                    match read.args.as_slice() {
-                        [
-                            row @ (body::Arg::Bound(_) | body::Arg::Const(_)),
-                            body::Arg::Bind(bits),
-                        ] => match (Some(*bits) == key_slot, Some(*bits) == target_slot) {
+                    let matched = match (transposed, read.args.as_slice()) {
+                        (
+                            false,
+                            [
+                                row @ (body::Arg::Bound(_) | body::Arg::Const(_)),
+                                body::Arg::Bind(bits),
+                            ],
+                        )
+                        | (
+                            true,
+                            [
+                                body::Arg::Bind(bits),
+                                row @ (body::Arg::Bound(_) | body::Arg::Const(_)),
+                            ],
+                        ) => Some((row, bits)),
+                        _ => None,
+                    };
+                    matched.and_then(|(row, bits)| {
+                        match (Some(*bits) == key_slot, Some(*bits) == target_slot) {
                             (true, false) => Some((true, row.clone(), read.delta)),
                             (false, true) => Some((false, row.clone(), read.delta)),
                             _ => None,
-                        },
-                        _ => None,
-                    }
+                        }
+                    })
                 }
                 _ => None,
             };
@@ -2125,7 +2185,7 @@ impl Evaluation<'_> {
             }
             let mut pipeline = Pipeline::of_steps(ordered, plan.slots(), &sink, &mut resolver);
             if let Some(key) = masked {
-                pipeline.only_changed(rule.head, key);
+                pipeline.only_changed(rule.head, key, transposed);
             }
             (pipeline, None)
         };
@@ -2142,7 +2202,7 @@ impl Evaluation<'_> {
                 body::Arg::Const(value) => Number::Constant(numbering.number(value)),
                 _ => unreachable!("a number bound before, or a constant"),
             };
-            let target = match first {
+            let target = match target_term {
                 Projected::Slot(slot) => body::Arg::Bound(*slot),
                 Projected::Const(value) => body::Arg::Const(value.clone()),
             };

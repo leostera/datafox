@@ -1091,19 +1091,27 @@ pub(crate) fn ones(words: &[u64]) -> impl Iterator<Item = usize> + '_ {
 /// as they are, not as atomics. A round stages what it finds in a [`StagedMatrix`].
 #[derive(Debug)]
 pub(crate) struct Matrix {
-    /// The first column's numbers: a row each.
+    /// Whether rows index column 1 and bits index column 0 (for column-0 pass-through rules).
+    transposed: bool,
+    /// The row-key column's numbers: a row each (column 0 normally, column 1 when transposed).
     rows: Positions,
-    /// The second column's numbers: a bit each.
+    /// The carried column's numbers: a bit each (column 1 normally, column 0 when transposed).
     columns: Positions,
-    /// The words of a row: enough for the second column's bits, a whole number of lines
+    /// The words of a row: enough for the carried column's bits, a whole number of lines
     /// when that's at most an eighth more.
     stride: usize,
+    /// Number of 64-word (4,096-bit) summary chunks per row when `stride > 64`; `0` for
+    /// narrow matrices (`stride <= 64`) where unconditional NEON word-ORs beat summary
+    /// mask branching.
+    summary_stride: usize,
     full: Lines,
     delta: Lines,
+    full_summary: Vec<u64>,
+    delta_summary: Vec<u64>,
     /// A bit for each row: whether the last round committed bits to it.
     changed: Vec<u64>,
-    /// For each bit of a row, the row of its number, or [`NO_POSITION`]: the second column
-    /// holds numbers the first does when a rule follows a row's bits to rows.
+    /// For each bit of a row, the row of its number, or [`NO_POSITION`]: the carried column
+    /// holds numbers the row column does when a rule follows a row's bits to rows.
     column_rows: Vec<u32>,
     /// A bit for each bit of a row: whether the last round committed bits to its number's
     /// row.
@@ -1127,36 +1135,58 @@ impl Matrix {
     /// How many bits a matrix of rows whose columns hold `columns`' numbers takes, of each
     /// of its three copies (the rows committed, the last round's, and those a round stages):
     /// `None` if they aren't of two columns, or its rows would be too long to OR whole.
-    pub(crate) fn size(columns: &[Positions]) -> Option<usize> {
-        let [rows, columns] = columns else {
+    pub(crate) fn size(columns: &[Positions], transposed: bool) -> Option<usize> {
+        let [first, second] = columns else {
             return None;
         };
-        let stride = Self::stride(columns.len());
+        let (rows, cols) = if transposed {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let stride = Self::stride(cols.len());
         if stride > MOST_STRIDE {
             return None;
         }
         rows.len().checked_mul(stride * 64)
     }
 
-    fn new(rows: Positions, columns: Positions) -> Self {
-        let stride = Self::stride(columns.len());
+    fn new(columns: [Positions; 2], transposed: bool) -> Self {
+        let [first, second] = columns;
+        let (rows, cols) = if transposed {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let stride = Self::stride(cols.len());
+        let summary_stride = if stride > 64 { stride.div_ceil(64) } else { 0 };
         let words = rows.len() * stride;
-        let column_rows = (0..columns.len())
+        let summaries = rows.len() * summary_stride;
+        let column_rows = (0..cols.len())
             .map(|bit| {
-                let number = columns.number(u32::try_from(bit).expect("fewer than 2^32 columns"));
+                let number = cols.number(u32::try_from(bit).expect("fewer than 2^32 columns"));
                 rows.position(number).unwrap_or(NO_POSITION)
             })
             .collect();
         Self {
+            transposed,
             stride,
+            summary_stride,
             full: Lines::new(words),
             delta: Lines::new(words),
+            full_summary: vec![0; summaries],
+            delta_summary: vec![0; summaries],
             changed: vec![0; rows.len().div_ceil(64)],
             column_rows,
             changed_columns: vec![0; stride],
             rows,
-            columns,
+            columns: cols,
         }
+    }
+
+    #[inline]
+    pub(crate) fn transposed(&self) -> bool {
+        self.transposed
     }
 
     /// A bit for each bit of a row: whether the last round committed bits to the row of its
@@ -1202,13 +1232,33 @@ impl Matrix {
         let [a, b] = *row else {
             return None;
         };
-        Some((self.rows.position(a)?, self.columns.position(b)? as usize))
+        let (row_num, col_num) = if self.transposed { (b, a) } else { (a, b) };
+        Some((
+            self.rows.position(row_num)?,
+            self.columns.position(col_num)? as usize,
+        ))
     }
 
     #[inline]
     fn words(&self, row: u32) -> Range<usize> {
         let start = row as usize * self.stride;
         start..start + self.stride
+    }
+
+    #[inline]
+    fn summary_range(&self, row: u32) -> Range<usize> {
+        let start = row as usize * self.summary_stride;
+        start..start + self.summary_stride
+    }
+
+    #[inline]
+    fn full_summary(&self, row: u32) -> &[u64] {
+        &self.full_summary[self.summary_range(row)]
+    }
+
+    #[inline]
+    fn delta_summary(&self, row: u32) -> &[u64] {
+        &self.delta_summary[self.summary_range(row)]
     }
 
     /// The bits of `row`, committed before the round.
@@ -1246,10 +1296,15 @@ impl Matrix {
     fn insert(&mut self, row: &[u32]) -> Option<bool> {
         let (row, bit) = self.place(row)?;
         let range = self.words(row);
-        let word = &mut self.full.get_mut(range)[bit / 64];
+        let word_idx = bit / 64;
+        let word = &mut self.full.get_mut(range)[word_idx];
         let mask = 1 << (bit % 64);
         let new = *word & mask == 0;
         *word |= mask;
+        if new && self.summary_stride > 0 {
+            let sum_start = row as usize * self.summary_stride;
+            self.full_summary[sum_start + word_idx / 64] |= 1 << (word_idx % 64);
+        }
         Some(new)
     }
 
@@ -1257,9 +1312,16 @@ impl Matrix {
     fn insert_delta(&mut self, row: &[u32]) {
         let (row, bit) = self.place(row).expect("checked before promotion");
         let range = self.words(row);
+        let word_idx = bit / 64;
         let mask = 1 << (bit % 64);
-        self.full.get_mut(range.clone())[bit / 64] |= mask;
-        self.delta.get_mut(range)[bit / 64] |= mask;
+        self.full.get_mut(range.clone())[word_idx] |= mask;
+        self.delta.get_mut(range)[word_idx] |= mask;
+        if self.summary_stride > 0 {
+            let sum_at = row as usize * self.summary_stride + word_idx / 64;
+            let sum_mask = 1 << (word_idx % 64);
+            self.full_summary[sum_at] |= sum_mask;
+            self.delta_summary[sum_at] |= sum_mask;
+        }
         let at = row as usize;
         self.changed[at / 64] |= 1 << (at % 64);
     }
@@ -1295,77 +1357,202 @@ impl Matrix {
             taken.iter_mut().for_each(|taken| taken.group(&parts));
         }
         let len = self.rows.len() * stride;
-        let (per, bitmap) = (parts.rows * stride, parts.rows / 64);
+        let summary_stride = self.summary_stride;
+        let (per, per_sum, bitmap) = (
+            parts.rows * stride,
+            parts.rows * summary_stride,
+            parts.rows / 64,
+        );
         let matrix = &*self;
-        let or_part = |part: usize, words: &mut [u64], marked: &mut [u64]| {
-            let first = part * parts.rows;
-            let mut row = |into: u32| {
-                let at = into as usize - first;
-                marked[at / 64] |= 1 << (at % 64);
-                at * stride..(at + 1) * stride
+        let or_part =
+            |part: usize, words: &mut [u64], summaries: &mut [u64], marked: &mut [u64]| {
+                let first = part * parts.rows;
+                if summary_stride == 0 {
+                    let mut row = |into: u32| {
+                        let at = into as usize - first;
+                        marked[at / 64] |= 1 << (at % 64);
+                        at * stride..(at + 1) * stride
+                    };
+                    for taken in &taken {
+                        for &(into, from) in taken.full.of(part) {
+                            or(&mut words[row(into)], matrix.row(from));
+                        }
+                        for &(into, from) in taken.delta.of(part) {
+                            or(&mut words[row(into)], matrix.delta.get(matrix.words(from)));
+                        }
+                        for &(into, bit) in taken.bits.of(part) {
+                            words[row(into).start + bit as usize / 64] |= 1 << (bit % 64);
+                        }
+                    }
+                    return;
+                }
+                for taken in &taken {
+                    for &(into, from) in taken.full.of(part) {
+                        let at = into as usize - first;
+                        marked[at / 64] |= 1 << (at % 64);
+                        or_with_summary(
+                            &mut words[at * stride..(at + 1) * stride],
+                            &mut summaries[at * summary_stride..(at + 1) * summary_stride],
+                            matrix.row(from),
+                            matrix.full_summary(from),
+                        );
+                    }
+                    for &(into, from) in taken.delta.of(part) {
+                        let at = into as usize - first;
+                        marked[at / 64] |= 1 << (at % 64);
+                        or_with_summary(
+                            &mut words[at * stride..(at + 1) * stride],
+                            &mut summaries[at * summary_stride..(at + 1) * summary_stride],
+                            matrix.delta.get(matrix.words(from)),
+                            matrix.delta_summary(from),
+                        );
+                    }
+                    for &(into, bit) in taken.bits.of(part) {
+                        let at = into as usize - first;
+                        marked[at / 64] |= 1 << (at % 64);
+                        let word_idx = bit as usize / 64;
+                        words[at * stride + word_idx] |= 1 << (bit % 64);
+                        summaries[at * summary_stride + word_idx / 64] |= 1 << (word_idx % 64);
+                    }
+                }
             };
-            for taken in &taken {
-                for &(into, from) in taken.full.of(part) {
-                    or(&mut words[row(into)], matrix.row(from));
-                }
-                for &(into, from) in taken.delta.of(part) {
-                    or(&mut words[row(into)], matrix.delta.get(matrix.words(from)));
-                }
-                for &(into, bit) in taken.bits.of(part) {
-                    words[row(into).start + bit as usize / 64] |= 1 << (bit % 64);
-                }
-            }
-        };
         if parallel {
-            staged
-                .words
-                .all_mut(len)
-                .par_chunks_mut(per)
-                .zip(staged.marked.par_chunks_mut(bitmap))
-                .enumerate()
-                .for_each(|(part, (words, marked))| or_part(part, words, marked));
+            if summary_stride == 0 {
+                staged
+                    .words
+                    .all_mut(len)
+                    .par_chunks_mut(per)
+                    .zip(staged.marked.par_chunks_mut(bitmap))
+                    .enumerate()
+                    .for_each(|(part, (words, marked))| or_part(part, words, &mut [], marked));
+            } else {
+                staged
+                    .words
+                    .all_mut(len)
+                    .par_chunks_mut(per)
+                    .zip(staged.summary.par_chunks_mut(per_sum))
+                    .zip(staged.marked.par_chunks_mut(bitmap))
+                    .enumerate()
+                    .for_each(|(part, ((words, summaries), marked))| {
+                        or_part(part, words, summaries, marked);
+                    });
+            }
         } else {
-            or_part(0, staged.words.all_mut(len), &mut staged.marked);
+            or_part(
+                0,
+                staged.words.all_mut(len),
+                &mut staged.summary,
+                &mut staged.marked,
+            );
         }
         drop(taken);
         let Self {
+            transposed,
             rows: numbers,
             columns,
             full,
             delta,
+            full_summary,
+            delta_summary,
             changed,
             column_rows,
             changed_columns,
             ..
         } = self;
+        let transposed = *transposed;
         let positions = [&*numbers, &*columns];
         if parallel {
             if staged.found.len() < parts.count {
                 staged.found.resize_with(parts.count, Vec::new);
             }
             let found = &mut staged.found[..parts.count];
-            full.all_mut(len)
-                .par_chunks_mut(per)
-                .zip(delta.all_mut(len).par_chunks_mut(per))
-                .zip(staged.words.all_mut(len).par_chunks_mut(per))
-                .zip(changed.par_chunks_mut(bitmap))
-                .zip(staged.marked.par_chunks_mut(bitmap))
-                .zip(found.par_iter_mut())
-                .enumerate()
-                .for_each(
-                    |(at, (((((full, delta), staged), changed), marked), found))| {
-                        let words = CommitWords {
-                            full,
-                            delta,
-                            staged,
-                            changed,
-                            marked,
-                        };
-                        found.clear();
-                        let mut push = |row: [u32; 2]| found.extend(row);
-                        commit_rows(at * parts.rows, stride, words, positions, &mut push);
-                    },
-                );
+            if summary_stride == 0 {
+                full.all_mut(len)
+                    .par_chunks_mut(per)
+                    .zip(delta.all_mut(len).par_chunks_mut(per))
+                    .zip(staged.words.all_mut(len).par_chunks_mut(per))
+                    .zip(changed.par_chunks_mut(bitmap))
+                    .zip(staged.marked.par_chunks_mut(bitmap))
+                    .zip(found.par_iter_mut())
+                    .enumerate()
+                    .for_each(
+                        |(at, (((((full, delta), staged), changed), marked), found))| {
+                            let words = CommitWords {
+                                full,
+                                delta,
+                                staged,
+                                full_sum: &mut [],
+                                delta_sum: &mut [],
+                                staged_sum: &mut [],
+                                changed,
+                                marked,
+                            };
+                            found.clear();
+                            let mut push = |row: [u32; 2]| found.extend(row);
+                            commit_rows(
+                                at * parts.rows,
+                                stride,
+                                0,
+                                transposed,
+                                words,
+                                positions,
+                                &mut push,
+                            );
+                        },
+                    );
+            } else {
+                full.all_mut(len)
+                    .par_chunks_mut(per)
+                    .zip(delta.all_mut(len).par_chunks_mut(per))
+                    .zip(staged.words.all_mut(len).par_chunks_mut(per))
+                    .zip(full_summary.par_chunks_mut(per_sum))
+                    .zip(delta_summary.par_chunks_mut(per_sum))
+                    .zip(staged.summary.par_chunks_mut(per_sum))
+                    .zip(changed.par_chunks_mut(bitmap))
+                    .zip(staged.marked.par_chunks_mut(bitmap))
+                    .zip(found.par_iter_mut())
+                    .enumerate()
+                    .for_each(
+                        |(
+                            at,
+                            (
+                                (
+                                    (
+                                        (
+                                            ((((full, delta), staged), full_sum), delta_sum),
+                                            staged_sum,
+                                        ),
+                                        changed,
+                                    ),
+                                    marked,
+                                ),
+                                found,
+                            ),
+                        )| {
+                            let words = CommitWords {
+                                full,
+                                delta,
+                                staged,
+                                full_sum,
+                                delta_sum,
+                                staged_sum,
+                                changed,
+                                marked,
+                            };
+                            found.clear();
+                            let mut push = |row: [u32; 2]| found.extend(row);
+                            commit_rows(
+                                at * parts.rows,
+                                stride,
+                                summary_stride,
+                                transposed,
+                                words,
+                                positions,
+                                &mut push,
+                            );
+                        },
+                    );
+            }
             // Each part's rows, after the part's before it.
             let added: usize = found.iter().map(Vec::len).sum();
             let mut rest = rows.grow(added / 2);
@@ -1383,10 +1570,21 @@ impl Matrix {
                 full: full.all_mut(len),
                 delta: delta.all_mut(len),
                 staged: staged.words.all_mut(len),
+                full_sum: full_summary,
+                delta_sum: delta_summary,
+                staged_sum: &mut staged.summary,
                 changed,
                 marked: &mut staged.marked,
             };
-            commit_rows(0, stride, words, positions, &mut |row| rows.push(&row));
+            commit_rows(
+                0,
+                stride,
+                summary_stride,
+                transposed,
+                words,
+                positions,
+                &mut |row| rows.push(&row),
+            );
         }
         changed_columns.fill(0);
         for (bit, &row) in column_rows.iter().enumerate() {
@@ -1409,12 +1607,57 @@ fn or(into: &mut [u64], from: &[u64]) {
     }
 }
 
-/// The words of some rows of a matrix, from the first of a part: of its three copies, and
-/// a bit for each row of whether the last round changed it and whether the round staged it.
+/// ORs `from` into `into` using per-row word-summary masks so sparse rows touch only
+/// non-zero words while dense rows run a plain auto-vectorizable loop.
+#[inline]
+fn or_with_summary(into: &mut [u64], into_sum: &mut [u64], from: &[u64], from_sum: &[u64]) {
+    if let ([dst_m], [src_m]) = (&mut *into_sum, from_sum) {
+        let mut mask = *src_m;
+        if mask == 0 {
+            return;
+        }
+        *dst_m |= mask;
+        if (mask.count_ones() as usize) * 4 >= into.len() {
+            or(into, from);
+        } else {
+            while mask != 0 {
+                let w = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                into[w] |= from[w];
+            }
+        }
+        return;
+    }
+    for (chunk, (dst_m, &src_m)) in into_sum.iter_mut().zip(from_sum).enumerate() {
+        let mut mask = src_m;
+        if mask == 0 {
+            continue;
+        }
+        *dst_m |= mask;
+        let base = chunk * 64;
+        let end = (base + 64).min(into.len());
+        if (mask.count_ones() as usize) * 4 >= end - base {
+            or(&mut into[base..end], &from[base..end]);
+        } else {
+            while mask != 0 {
+                let w = base + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                into[w] |= from[w];
+            }
+        }
+    }
+}
+
+/// The words of some rows of a matrix, from the first of a part: of its three copies, their
+/// word-summary masks, and a bit for each row of whether the last round changed it and
+/// whether the round staged it.
 struct CommitWords<'w> {
     full: &'w mut [u64],
     delta: &'w mut [u64],
     staged: &'w mut [u64],
+    full_sum: &'w mut [u64],
+    delta_sum: &'w mut [u64],
+    staged_sum: &'w mut [u64],
     changed: &'w mut [u64],
     marked: &'w mut [u64],
 }
@@ -1425,6 +1668,8 @@ struct CommitWords<'w> {
 fn commit_rows(
     first: usize,
     stride: usize,
+    summary_stride: usize,
+    transposed: bool,
     words: CommitWords<'_>,
     positions: [&Positions; 2],
     push: &mut impl FnMut([u32; 2]),
@@ -1433,37 +1678,148 @@ fn commit_rows(
         full,
         delta,
         staged,
+        full_sum,
+        delta_sum,
+        staged_sum,
         changed,
         marked,
     } = words;
     let [numbers, columns] = positions;
-    // The last round's delta goes.
+    if summary_stride == 0 {
+        // Narrow matrix (stride <= 64): plain auto-vectorizable branchless NEON loops.
+        for row in ones(changed) {
+            delta[row * stride..(row + 1) * stride].fill(0);
+        }
+        changed.fill(0);
+        for row in ones(marked) {
+            let range = row * stride..(row + 1) * stride;
+            let mut any = 0;
+            for ((staged, full), delta) in staged[range.clone()]
+                .iter_mut()
+                .zip(&mut full[range.clone()])
+                .zip(&mut delta[range.clone()])
+            {
+                let new = *staged & !*full;
+                *full |= new;
+                *delta = new;
+                *staged = 0;
+                any |= new;
+            }
+            if any == 0 {
+                continue;
+            }
+            changed[row / 64] |= 1 << (row % 64);
+            let number = numbers.number(u32::try_from(first + row).expect("fewer than 2^32 rows"));
+            for bit in ones(&delta[range]) {
+                let column = u32::try_from(bit).expect("fewer than 2^32 columns");
+                let col_num = columns.number(column);
+                if transposed {
+                    push([col_num, number]);
+                } else {
+                    push([number, col_num]);
+                }
+            }
+        }
+        marked.fill(0);
+        return;
+    }
+    // Wide matrix (stride > 64): touch only non-zero 64-word blocks via summary masks.
     for row in ones(changed) {
-        delta[row * stride..(row + 1) * stride].fill(0);
+        let off = row * stride;
+        let sum_range = row * summary_stride..(row + 1) * summary_stride;
+        for (chunk, mask_slot) in delta_sum[sum_range].iter_mut().enumerate() {
+            let mut mask = *mask_slot;
+            if mask == 0 {
+                continue;
+            }
+            *mask_slot = 0;
+            let base = chunk * 64;
+            let end = (base + 64).min(stride);
+            if (mask.count_ones() as usize) * 4 >= end - base {
+                delta[off + base..off + end].fill(0);
+            } else {
+                while mask != 0 {
+                    let w = base + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    delta[off + w] = 0;
+                }
+            }
+        }
     }
     changed.fill(0);
     for row in ones(marked) {
-        let range = row * stride..(row + 1) * stride;
-        let mut any = 0;
-        for ((staged, full), delta) in staged[range.clone()]
-            .iter_mut()
-            .zip(&mut full[range.clone()])
-            .zip(&mut delta[range.clone()])
-        {
-            let new = *staged & !*full;
-            *full |= new;
-            *delta = new;
-            *staged = 0;
-            any |= new;
+        let off = row * stride;
+        let sum_off = row * summary_stride;
+        let mut any = 0_u64;
+        for chunk in 0..summary_stride {
+            let mut mask = staged_sum[sum_off + chunk];
+            if mask == 0 {
+                continue;
+            }
+            staged_sum[sum_off + chunk] = 0;
+            let base = chunk * 64;
+            let end = (base + 64).min(stride);
+            let mut new_mask = 0_u64;
+            if (mask.count_ones() as usize) * 4 >= end - base {
+                for local in 0..(end - base) {
+                    let w = off + base + local;
+                    let st = staged[w];
+                    staged[w] = 0;
+                    let fl = full[w];
+                    let new = st & !fl;
+                    if new != 0 {
+                        full[w] = fl | new;
+                        delta[w] = new;
+                        new_mask |= 1 << local;
+                    }
+                }
+            } else {
+                while mask != 0 {
+                    let local = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let w = off + base + local;
+                    let st = staged[w];
+                    staged[w] = 0;
+                    let fl = full[w];
+                    let new = st & !fl;
+                    if new != 0 {
+                        full[w] = fl | new;
+                        delta[w] = new;
+                        new_mask |= 1 << local;
+                    }
+                }
+            }
+            if new_mask != 0 {
+                full_sum[sum_off + chunk] |= new_mask;
+                delta_sum[sum_off + chunk] = new_mask;
+                any |= new_mask;
+            }
         }
         if any == 0 {
             continue;
         }
         changed[row / 64] |= 1 << (row % 64);
         let number = numbers.number(u32::try_from(first + row).expect("fewer than 2^32 rows"));
-        for bit in ones(&delta[range]) {
-            let column = u32::try_from(bit).expect("fewer than 2^32 columns");
-            push([number, columns.number(column)]);
+        for chunk in 0..summary_stride {
+            let mut mask = delta_sum[sum_off + chunk];
+            let base = chunk * 64;
+            while mask != 0 {
+                let local = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let w = base + local;
+                let mut word = delta[off + w];
+                while word != 0 {
+                    let bit = w * 64 + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    let column = u32::try_from(bit).expect("fewer than 2^32 columns");
+                    let col_num = columns.number(column);
+                    if transposed {
+                        push([col_num, number]);
+                    } else {
+                        push([number, col_num]);
+                    }
+                }
+            }
         }
     }
     marked.fill(0);
@@ -1678,6 +2034,8 @@ impl Taken {
 #[derive(Debug)]
 pub(crate) struct StagedMatrix {
     words: Lines,
+    /// Per-row word-summary mask of non-zero staged words.
+    summary: Vec<u64>,
     /// A bit for each row: whether it has bits staged.
     marked: Vec<u64>,
     /// What cores took, as they found it.
@@ -1694,6 +2052,7 @@ impl StagedMatrix {
         let rows = matrix.rows.len();
         Self {
             words: Lines::new(rows * matrix.stride),
+            summary: vec![0; rows * matrix.summary_stride],
             marked: vec![0; rows.div_ceil(64)],
             taken: Vec::new(),
             own: Taken::default(),
@@ -1811,7 +2170,10 @@ enum PlannedBits {
         columns: Vec<Positions>,
         promote_at: usize,
     },
-    Matrix([Positions; 2]),
+    Matrix {
+        columns: [Positions; 2],
+        transposed: bool,
+    },
 }
 
 /// A derived relation: each row once, with what its lookups read.
@@ -1867,19 +2229,21 @@ impl Table {
 
     /// An empty relation of two columns, kept as a matrix of bits while each of its rows'
     /// numbers has a position of its column's `columns`.
-    pub(crate) fn matrix(columns: [Positions; 2]) -> Self {
-        let [rows, columns] = columns;
+    pub(crate) fn matrix(columns: [Positions; 2], transposed: bool) -> Self {
         Self {
-            matrix: Some(Matrix::new(rows, columns)),
+            matrix: Some(Matrix::new(columns, transposed)),
             ..Self::new(2, None)
         }
     }
 
     /// An empty relation of two columns that starts as a hash table and promotes to a
     /// [`Matrix`] once enough rows are committed.
-    pub(crate) fn lazy_matrix(columns: [Positions; 2]) -> Self {
+    pub(crate) fn lazy_matrix(columns: [Positions; 2], transposed: bool) -> Self {
         Self {
-            planned: Some(PlannedBits::Matrix(columns)),
+            planned: Some(PlannedBits::Matrix {
+                columns,
+                transposed,
+            }),
             ..Self::new(2, None)
         }
     }
@@ -1894,7 +2258,7 @@ impl Table {
         };
         let threshold = match planned {
             PlannedBits::Bits { promote_at, .. } => *promote_at,
-            PlannedBits::Matrix(_) => MATRIX_PROMOTE_ROWS,
+            PlannedBits::Matrix { .. } => MATRIX_PROMOTE_ROWS,
         };
         if self.rows.len() < threshold {
             return;
@@ -1921,15 +2285,18 @@ impl Table {
                 self.bits = Some(bits);
                 self.hashed = Hashed::new(self.rows.arity(), 0);
             }
-            PlannedBits::Matrix([row_positions, col_positions]) => {
-                let fits = self.rows.each(0..self.rows.len()).all(|row| {
-                    row_positions.position(row[0]).is_some()
-                        && col_positions.position(row[1]).is_some()
-                });
+            PlannedBits::Matrix {
+                columns: [col0, col1],
+                transposed,
+            } => {
+                let fits = self
+                    .rows
+                    .each(0..self.rows.len())
+                    .all(|row| col0.position(row[0]).is_some() && col1.position(row[1]).is_some());
                 if !fits {
                     return;
                 }
-                let mut matrix = Matrix::new(row_positions, col_positions);
+                let mut matrix = Matrix::new([col0, col1], transposed);
                 for row in self.rows.each(0..delta.start) {
                     matrix.insert(row);
                 }
@@ -2126,18 +2493,24 @@ impl Table {
         self.planned = None;
     }
 
-    /// Per-column position codecs for this table, if known (whether materialized as a
-    /// `Matrix`, `Bits`, or deferred in `PlannedBits`).
+    /// Per-column position codecs for this table in tuple column order, if known (whether
+    /// materialized as a `Matrix`, `Bits`, or deferred in `PlannedBits`).
     #[cfg(feature = "gpu")]
     pub(crate) fn column_positions(&self) -> Option<Vec<&Positions>> {
         if let Some(matrix) = &self.matrix {
-            return Some(vec![&matrix.rows, &matrix.columns]);
+            return if matrix.transposed {
+                Some(vec![&matrix.columns, &matrix.rows])
+            } else {
+                Some(vec![&matrix.rows, &matrix.columns])
+            };
         }
         if let Some(bits) = &self.bits {
             return Some(bits.columns.iter().collect());
         }
         match &self.planned {
-            Some(PlannedBits::Matrix([rows, cols])) => Some(vec![rows, cols]),
+            Some(PlannedBits::Matrix {
+                columns: [c0, c1], ..
+            }) => Some(vec![c0, c1]),
             Some(PlannedBits::Bits { columns, .. }) => Some(columns.iter().collect()),
             None => None,
         }
@@ -2872,7 +3245,7 @@ mod tests {
     #[test]
     fn a_matrix_commits_the_rows_taken_into_it_once_a_row_at_a_time() {
         let firsts = Positions::of([5, 9, 2].into_iter(), 100).unwrap();
-        let mut table = Table::matrix([firsts, Positions::Below(130)]);
+        let mut table = Table::matrix([firsts, Positions::Below(130)], false);
         assert!(table.insert(&[5, 1]));
         assert!(table.insert(&[5, 129]));
         assert!(!table.insert(&[5, 1]));
@@ -2931,7 +3304,7 @@ mod tests {
     #[test]
     fn rows_taken_on_every_core_commit_as_on_one() {
         use std::collections::BTreeSet;
-        let mut table = Table::matrix([Positions::Below(1000), Positions::Below(256)]);
+        let mut table = Table::matrix([Positions::Below(1000), Positions::Below(256)], false);
         let mut expected: BTreeSet<[u32; 2]> = BTreeSet::new();
         for row in 0..1000 {
             table.insert(&[row, row * 7 % 256]);
@@ -2975,7 +3348,7 @@ mod tests {
 
     #[test]
     fn a_matrix_of_whole_lines_starts_each_row_on_a_line() {
-        let table = Table::matrix([Positions::Below(10), Positions::Below(3804)]);
+        let table = Table::matrix([Positions::Below(10), Positions::Below(3804)], false);
         let matrix = table.as_matrix().unwrap();
         for row in 0..10 {
             let words = matrix.row(row);

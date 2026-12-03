@@ -43,8 +43,9 @@ pub(crate) trait Relations {
     fn grouped(&mut self, relation: Relation, columns: &[usize]) -> Arc<Grouped>;
     /// The index of the chains by `columns` of the growing relation `number`.
     fn chained(&mut self, number: usize, columns: &[usize]) -> usize;
-    /// Whether the growing relation `number` keeps its rows as a matrix of bits.
-    fn matrix(&self, number: usize) -> bool;
+    /// Whether the growing relation `number` keeps its rows as a matrix of bits, and if
+    /// so, whether it is transposed (row = column 1, bit = column 0).
+    fn matrix(&self, number: usize) -> Option<bool>;
 }
 
 /// What a pipeline runs over: the relations it reads, which don't change while it runs.
@@ -352,13 +353,15 @@ impl Read {
                 } else {
                     matrix.row(row)
                 };
-                let mut read = [key[0], 0];
+                let transposed = matrix.transposed();
+                let mut read = if transposed { [0, key[0]] } else { [key[0], 0] };
+                let bit_col = usize::from(!transposed);
                 if *changed {
                     let masked = words.iter().zip(matrix.changed_columns());
                     for (at, (&word, &mask)) in masked.enumerate() {
                         let mut word = word & mask;
                         while word != 0 {
-                            read[1] =
+                            read[bit_col] =
                                 matrix.column_number(at * 64 + word.trailing_zeros() as usize);
                             word &= word - 1;
                             if each(&read)? {
@@ -369,7 +372,7 @@ impl Read {
                     return Ok(());
                 }
                 for bit in ones(words) {
-                    read[1] = matrix.column_number(bit);
+                    read[bit_col] = matrix.column_number(bit);
                     if each(&read)? {
                         break;
                     }
@@ -387,9 +390,11 @@ impl Read {
                 let matrix = context.tables[*number]
                     .as_matrix()
                     .expect("a relation read by its rows' bits keeps them");
+                let transposed = matrix.transposed();
                 for number in matrix.changed_numbers() {
-                    // Its second number, which nothing reads, is any.
-                    if each(&[number, 0])? {
+                    // The carried column, which nothing reads, is any.
+                    let row = if transposed { [0, number] } else { [number, 0] };
+                    if each(&row)? {
                         break;
                     }
                 }
@@ -993,8 +998,11 @@ impl Builder<'_> {
             }
             Relation::Growing(number)
                 if atom.delta
-                    && self.relations.matrix(number)
-                    && matches!(atom.args.as_slice(), [Arg::Bind(_), Arg::Any]) =>
+                    && let Some(transposed) = self.relations.matrix(number)
+                    && matches!(
+                        (transposed, atom.args.as_slice()),
+                        (false, [Arg::Bind(_), Arg::Any]) | (true, [Arg::Any, Arg::Bind(_)])
+                    ) =>
             {
                 Read::Keys { number }
             }
@@ -1002,14 +1010,19 @@ impl Builder<'_> {
                 number,
                 delta: atom.delta,
             },
-            Relation::Growing(number) if self.relations.matrix(number) && columns == [0] => {
+            Relation::Growing(number)
+                if let Some(transposed) = self.relations.matrix(number)
+                    && columns == [usize::from(transposed)] =>
+            {
                 Read::Row {
                     number,
                     delta: atom.delta,
                     changed: false,
                 }
             }
-            Relation::Growing(number) if self.relations.matrix(number) && columns == [0, 1] => {
+            Relation::Growing(number)
+                if self.relations.matrix(number).is_some() && columns == [0, 1] =>
+            {
                 Read::Bit {
                     number,
                     delta: atom.delta,
@@ -1192,23 +1205,24 @@ impl Pipeline {
     /// Makes its last operation, which reads the rows of relation `number`, kept as a
     /// matrix, by their first number, read only those whose second number's row the last
     /// round added to, if that's `slot`'s, which the sink reads: whether it does.
-    pub(crate) fn only_changed(&mut self, number: usize, slot: usize) -> bool {
+    pub(crate) fn only_changed(&mut self, number: usize, slot: usize, transposed: bool) -> bool {
         let Some(position) = self.positions.get(slot).copied().flatten() else {
             return false;
         };
         let Some(Op::Join(join)) = self.ops.last_mut() else {
             return false;
         };
-        let second = position
+        let carried_col = usize::from(!transposed);
+        let carried = position
             .checked_sub(join.carry.len())
             .and_then(|at| join.take.get(at))
-            == Some(&1);
+            == Some(&carried_col);
         match &mut join.read {
             Read::Row {
                 number: read,
                 delta: false,
                 changed,
-            } if *read == number && second && join.same.is_empty() => {
+            } if *read == number && carried && join.same.is_empty() => {
                 *changed = true;
                 true
             }
