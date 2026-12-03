@@ -127,7 +127,6 @@ ${capabilityTable(BENCHMARK)}
 </main>
 <footer>
   <p>made with &lt;3 by <a href="https://github.com/leostera">@leostera</a> at <a href="https://cloudflare.com">@cloudflare</a></p>
-  <p class="links"><a href="${REPO}">GitHub</a> · <a href="https://crates.io/crates/datafox">crates.io</a> · <a href="https://docs.rs/datafox">docs.rs</a> · <a href="/paper.pdf">Paper</a> · <a href="/add-datalog.pdf">Theory</a> · <a href="/llms.txt">llms.txt</a></p>
 </footer>
 </div>
 </body>
