@@ -2185,6 +2185,12 @@ impl Hashed {
 /// Minimum rows committed before a deferred [`Matrix`] is allocated and populated.
 const MATRIX_PROMOTE_ROWS: usize = 1_000;
 
+/// About what a row of two numbers takes hashed: the row, its hash's slot and its chains.
+const HASHED_ROW_BYTES: usize = 16;
+
+/// The bit matrices a [`Matrix`] keeps: its rows and the last round's delta.
+const MATRIX_COPIES: usize = 2;
+
 /// Minimum rows committed before a deferred [`Bits`] is allocated and populated: scales
 /// with bitset size (1 row per 256 bytes of bitset), clamped to `2_048..=8_192`.
 fn bits_promote_rows(planned_bytes: usize) -> usize {
@@ -2202,6 +2208,7 @@ enum PlannedBits {
     Matrix {
         columns: [Positions; 2],
         transposed: bool,
+        promote_at: usize,
     },
 }
 
@@ -2272,9 +2279,38 @@ impl Table {
             planned: Some(PlannedBits::Matrix {
                 columns,
                 transposed,
+                promote_at: MATRIX_PROMOTE_ROWS,
             }),
             ..Self::new(2, None)
         }
+    }
+
+    /// Defers its planned [`Bits`] or [`Matrix`] until its rows would take a hash table
+    /// at least as much memory as the bits will: for bits planned past what an evaluation
+    /// allocates up front, which a sparse relation never reaches.
+    pub(crate) fn when_dense(mut self) -> Self {
+        match &mut self.planned {
+            Some(PlannedBits::Bits {
+                columns,
+                promote_at,
+            }) => {
+                let bytes = Bits::size(columns).unwrap_or(usize::MAX).div_ceil(8);
+                *promote_at = (*promote_at).max(bytes / HASHED_ROW_BYTES);
+            }
+            Some(PlannedBits::Matrix {
+                columns,
+                transposed,
+                promote_at,
+            }) => {
+                let bytes = Matrix::size(columns, *transposed)
+                    .unwrap_or(usize::MAX)
+                    .div_ceil(8)
+                    .saturating_mul(MATRIX_COPIES);
+                *promote_at = (*promote_at).max(bytes / HASHED_ROW_BYTES);
+            }
+            None => {}
+        }
+        self
     }
 
     /// Promotes a deferred [`Bits`] or [`Matrix`] once enough rows exist, populating it
@@ -2287,7 +2323,7 @@ impl Table {
         };
         let threshold = match planned {
             PlannedBits::Bits { promote_at, .. } => *promote_at,
-            PlannedBits::Matrix { .. } => MATRIX_PROMOTE_ROWS,
+            PlannedBits::Matrix { promote_at, .. } => *promote_at,
         };
         if self.rows.len() < threshold {
             return;
@@ -2317,6 +2353,7 @@ impl Table {
             PlannedBits::Matrix {
                 columns: [col0, col1],
                 transposed,
+                ..
             } => {
                 let fits = self
                     .rows
@@ -3218,6 +3255,30 @@ mod tests {
             assert_eq!(staged.commit(&mut table), 2..3);
             assert!(has(&table, &[3, 3]));
         }
+    }
+
+    #[test]
+    fn bits_past_the_budget_wait_until_hashing_would_take_as_much_memory() {
+        let columns = [Positions::Below(4096), Positions::Below(4096)];
+        let bytes = Matrix::size(&columns, false).unwrap() / 8 * MATRIX_COPIES;
+        let dense_at = bytes / HASHED_ROW_BYTES;
+        assert!(dense_at > MATRIX_PROMOTE_ROWS);
+        let mut table = Table::lazy_matrix(columns, false).when_dense();
+        let mut row = 0_u32;
+        let mut grow = |table: &mut Table, to: usize| {
+            let start = table.len();
+            while table.len() < to {
+                table.insert(&[row / 4096, row % 4096]);
+                row += 1;
+            }
+            table.maybe_promote(start..table.len());
+        };
+        grow(&mut table, dense_at - 1);
+        assert!(table.as_matrix().is_none(), "still sparse: hashed");
+        grow(&mut table, dense_at);
+        assert!(table.as_matrix().is_some(), "dense: a matrix");
+        assert_eq!(table.len(), dense_at);
+        assert!(has(&table, &[0, 0]) && !table.insert(&[0, 0]));
     }
 
     #[test]

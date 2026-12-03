@@ -252,6 +252,11 @@ fn bound(
     bound
 }
 
+/// The most bits recursive relations planned past [`BITS`] may take, 8 GiB: each is
+/// allocated only once its rows would take a hash table as much memory
+/// ([`Table::when_dense`]), so a sparse relation never allocates them.
+const MOST_DEFERRED_BITS: usize = 1 << 36;
+
 /// The most numbers a column's positions span: what indexing them takes, four bytes each.
 const MOST_SPANNED: usize = 1 << 24;
 
@@ -351,6 +356,7 @@ fn tables(
     let prelude = compiled.prelude.facts();
     let mut bits = vec![None; compiled.arities.len()];
     let mut left = BITS;
+    let mut deferred_left = MOST_DEFERRED_BITS;
     for (recursive, stratum) in by_need {
         for &(_, number) in &stratum.relations {
             let arity = compiled.arities[number];
@@ -395,6 +401,8 @@ fn tables(
             };
             let budget = if !recursive && matrix.is_none() && arity == 2 {
                 left.min(NON_RECURSIVE_PAIR_BITS)
+            } else if recursive {
+                left.max(deferred_left)
             } else {
                 left
             };
@@ -465,9 +473,15 @@ fn tables(
                 && let Some(used) = size(&columns)
                 && used <= budget
             {
-                left -= used;
-                let defer = recursive && used > LAZY_PROMOTE_BITS;
-                bits[number] = Some((columns, defer));
+                if used <= left {
+                    left -= used;
+                    let defer = recursive && used > LAZY_PROMOTE_BITS;
+                    bits[number] = Some((columns, defer, false));
+                } else {
+                    // Past what's allocated up front: only once the relation is dense.
+                    deferred_left -= used;
+                    bits[number] = Some((columns, true, true));
+                }
             }
         }
     }
@@ -476,18 +490,27 @@ fn tables(
         .iter()
         .zip(bits)
         .zip(matrices)
-        .map(|((&arity, bits), matrix)| match (bits, matrix) {
-            (Some((columns, true)), Some(transposed)) => Table::lazy_matrix(
-                <[Positions; 2]>::try_from(columns).expect("a matrix's two"),
-                transposed,
-            ),
-            (Some((columns, false)), Some(transposed)) => Table::matrix(
-                <[Positions; 2]>::try_from(columns).expect("a matrix's two"),
-                transposed,
-            ),
-            (Some((columns, true)), None) => Table::lazy_bits(arity, columns),
-            (Some((columns, false)), None) => Table::new(arity, Some(columns)),
-            (None, _) => Table::new(arity, None),
+        .map(|((&arity, bits), matrix)| {
+            let (table, dense) = match (bits, matrix) {
+                (Some((columns, true, dense)), Some(transposed)) => (
+                    Table::lazy_matrix(
+                        <[Positions; 2]>::try_from(columns).expect("a matrix's two"),
+                        transposed,
+                    ),
+                    dense,
+                ),
+                (Some((columns, false, _)), Some(transposed)) => (
+                    Table::matrix(
+                        <[Positions; 2]>::try_from(columns).expect("a matrix's two"),
+                        transposed,
+                    ),
+                    false,
+                ),
+                (Some((columns, true, dense)), None) => (Table::lazy_bits(arity, columns), dense),
+                (Some((columns, false, _)), None) => (Table::new(arity, Some(columns)), false),
+                (None, _) => (Table::new(arity, None), false),
+            };
+            if dense { table.when_dense() } else { table }
         })
         .collect()
 }
