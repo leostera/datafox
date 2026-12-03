@@ -1,0 +1,41 @@
+{
+  "name": "@leostera/datafox",
+  "version": "0.5.0",
+  "description": "Fast, streaming, embeddable Datalog for Node.js: datafox's native engine, on every core and optionally the GPU.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leostera/datafox.git",
+    "directory": "bindings/node"
+  },
+  "homepage": "https://datafox.leostera.dev",
+  "keywords": ["datalog", "query", "rules", "logic", "napi-rs"],
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "index.d.ts", "README.md", "LICENSE"],
+  "engines": {
+    "node": ">= 18"
+  },
+  "napi": {
+    "binaryName": "datafox",
+    "targets": [
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-musl",
+      "x86_64-pc-windows-msvc"
+    ]
+  },
+  "scripts": {
+    "build": "napi build --platform --release --features gpu",
+    "build:debug": "napi build --platform --features gpu",
+    "artifacts": "napi artifacts",
+    "prepublishOnly": "napi prepublish -t npm",
+    "test": "node --test test/"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.11.1"
+  }
+}

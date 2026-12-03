@@ -266,6 +266,23 @@ fn main() -> datafox::Result<()> {
 }
 ```
 
+## Using datafox from JavaScript
+
+[`@leostera/datafox`](bindings/node), from 0.6.0, is the same engine as a native addon for Node.js and
+Bun, prebuilt for macOS, Linux and Windows:
+
+```js
+import { Datafox, parse } from '@leostera/datafox';
+
+const program = parse(`
+  path(X, Y) :- edge(X, Y).
+  path(X, Z) :- path(X, Y), edge(Y, Z).
+  path(1, To)
+`);
+const derived = await new Datafox().evaluate(program, { edge: [[1, 2], [2, 3], [3, 4]] });
+derived.answers(0); // [{ To: 2 }, { To: 3 }, { To: 4 }]
+```
+
 ## Performance
 
 Time to answer at the largest size of each benchmark, in ms: from starting the process to

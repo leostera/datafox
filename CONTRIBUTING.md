@@ -97,5 +97,7 @@ you know:
 ## Releases
 
 Every release is a new minor version, such as 0.2.0 after 0.1.0. There are no patch
-releases. A release sets the version in `Cargo.toml` and the README's install line,
-publishes the crate, and tags the commit it was published from.
+releases. A release sets the version in `Cargo.toml` and the README's install line, and the
+same version in `bindings/node/Cargo.toml` and `bindings/node/package.json`, publishes the
+crate, and tags the commit it was published from. Pushing the `vX.Y.0` tag builds the Node
+addon for every platform and publishes `@leostera/datafox` to npm (the `Node` workflow).
