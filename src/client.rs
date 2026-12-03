@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::body::Body;
 use crate::compiled::{Compiled, CompiledProgram, compile_query};
 use crate::evaluator::{Answer, Evaluator, eval_plan_streaming, stream_plan};
+#[cfg(feature = "gpu")]
+use crate::gpu::GpuAccelerator;
 use crate::{
     Error, Evaluation, EvaluationStrategy, FactStore, InMemoryStorage,
     PREPARED_QUERY_FORMAT_VERSION, Plan, Planner, Prelude, PreparedQuery, Program, Query, Result,
@@ -18,6 +20,9 @@ pub struct DatafoxEnvironment {
     prepared_query_storage: Option<Arc<dyn PreparedQueryStorage>>,
     /// The programs it compiled, with a planning cache: each is compiled once.
     compiled: Option<Arc<Compiled>>,
+    /// Optional GPU compute accelerator shared across evaluations in this environment.
+    #[cfg(feature = "gpu")]
+    gpu: Option<Arc<GpuAccelerator>>,
 }
 
 impl DatafoxEnvironment {
@@ -55,6 +60,12 @@ impl DatafoxEnvironment {
 
     pub fn prelude(&self) -> &Prelude {
         &self.prelude
+    }
+
+    /// Returns the attached GPU accelerator, if configured.
+    #[cfg(feature = "gpu")]
+    pub fn gpu(&self) -> Option<&GpuAccelerator> {
+        self.gpu.as_deref()
     }
 
     /// `program`, compiled: once, with a planning cache.
@@ -105,6 +116,24 @@ impl DatafoxEnvironmentBuilder {
 
     pub fn with_planning_cache(self, planning_cache: PlanningCache) -> Self {
         self.with_prepared_query_storage(planning_cache)
+    }
+
+    /// Attaches a pre-initialized [`GpuAccelerator`] to accelerate eligible dense recursive
+    /// strata on the GPU.
+    #[cfg(feature = "gpu")]
+    pub fn with_gpu(mut self, gpu: Arc<GpuAccelerator>) -> Self {
+        self.environment.gpu = Some(gpu);
+        self
+    }
+
+    /// Initializes the default [`GpuAccelerator`] and attaches it to the environment.
+    ///
+    /// # Errors
+    /// Returns [`Error::Gpu`] if no compatible GPU adapter is found or shader compilation fails.
+    #[cfg(feature = "gpu")]
+    pub fn try_with_gpu(self) -> Result<Self> {
+        let gpu = Arc::new(GpuAccelerator::new()?);
+        Ok(self.with_gpu(gpu))
     }
 
     pub fn build(self) -> DatafoxEnvironment {

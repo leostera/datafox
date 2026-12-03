@@ -105,10 +105,20 @@ pub(crate) fn evaluate(
     program: &Program,
     facts: &NumberedFacts,
     wanted: Option<&[&str]>,
+    #[cfg(feature = "gpu")] gpu: Option<&crate::gpu::GpuAccelerator>,
 ) -> Result<Derived> {
     // On a thread of the pool that cores share its rounds out on: a thread outside it
     // would hand each part to the pool and wait to be woken, many times a round.
-    rayon::scope(|_| evaluate_on_pool(compiled, program, facts, wanted))
+    rayon::scope(|_| {
+        evaluate_on_pool(
+            compiled,
+            program,
+            facts,
+            wanted,
+            #[cfg(feature = "gpu")]
+            gpu,
+        )
+    })
 }
 
 fn evaluate_on_pool(
@@ -116,6 +126,7 @@ fn evaluate_on_pool(
     program: &Program,
     facts: &NumberedFacts,
     wanted: Option<&[&str]>,
+    #[cfg(feature = "gpu")] gpu: Option<&crate::gpu::GpuAccelerator>,
 ) -> Result<Derived> {
     let needed = wanted.map(|wanted| program.needed(wanted.iter().copied()));
     let bound = bound(compiled, facts, needed.as_ref());
@@ -146,6 +157,8 @@ fn evaluate_on_pool(
         growing: vec![false; compiled.predicates.len()],
         fresh: vec![false; compiled.predicates.len()],
         pipelines: FxHashMap::default(),
+        #[cfg(feature = "gpu")]
+        gpu,
     };
     let mut names = Vec::new();
     for stratum in &compiled.strata {
@@ -1454,6 +1467,9 @@ struct Evaluation<'e> {
     /// Each plan's pipeline and what its head does, built the first time it runs: by the
     /// plan's address, which its body keeps for as long as the program is compiled.
     pipelines: FxHashMap<usize, (Pipeline, Sink)>,
+    /// Optional GPU compute accelerator for eligible dense recursive strata.
+    #[cfg(feature = "gpu")]
+    gpu: Option<&'e crate::gpu::GpuAccelerator>,
 }
 
 impl Evaluation<'_> {
@@ -1497,6 +1513,28 @@ impl Evaluation<'_> {
             return Ok(());
         }
         let mut added = self.commit(stratum);
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = self.gpu
+            && added.iter().any(|(_, range)| !range.is_empty())
+        {
+            let Evaluation {
+                tables,
+                store,
+                numbering,
+                ..
+            } = self;
+            let mut store_relation = |predicate: &str, arity: usize| -> Option<Arc<Stored>> {
+                let at = store.position(predicate, arity, numbering)?;
+                Some(Arc::clone(&store.relations[at]))
+            };
+            if gpu.try_run_stratum(stratum, &added, tables, &mut store_relation) {
+                for &(_, number) in &stratum.relations {
+                    self.growing[number] = false;
+                    self.staged[number].clear();
+                }
+                return Ok(());
+            }
+        }
         while added.iter().any(|(_, range)| !range.is_empty()) {
             for rule in &stratum.rules {
                 for &(at, number) in &rule.recursive {

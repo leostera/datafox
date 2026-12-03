@@ -55,6 +55,9 @@ pub enum Error {
     PreparedQueryFormat { expected: u32, found: u32 },
     #[error("invalid prepared query: {message}")]
     InvalidPreparedQuery { message: String },
+    #[cfg(feature = "gpu")]
+    #[error("gpu accelerator failed: {message}")]
+    Gpu { message: String },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

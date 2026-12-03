@@ -45,6 +45,15 @@ pub(crate) enum Source {
     Derived(usize),
 }
 
+/// A positive atom whose arguments are all plain variable slots: used by the GPU stratum
+/// recognizer to inspect simple relational rules.
+#[cfg(feature = "gpu")]
+pub(crate) struct SimpleAtom<'a> {
+    pub(crate) predicate: &'a str,
+    pub(crate) source: &'a Source,
+    pub(crate) args: Vec<usize>,
+}
+
 /// A term over slots.
 #[derive(Clone)]
 enum Term {
@@ -268,6 +277,36 @@ impl Body {
             Term::Wildcard | Term::Call { .. } => false,
         };
         keyed.then_some(at)
+    }
+
+    /// Returns all clauses as positive variable-only atoms, or `None` if the body contains
+    /// any negation, builtin test, constant, wildcard, or operator call.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn simple_atoms(&self) -> Option<Vec<SimpleAtom<'_>>> {
+        let mut atoms = Vec::with_capacity(self.clauses.len());
+        for clause in &self.clauses {
+            let Clause::Atom {
+                predicate,
+                source,
+                args,
+            } = clause
+            else {
+                return None;
+            };
+            let mut slots = Vec::with_capacity(args.len());
+            for arg in args {
+                let Term::Var(slot) = arg else {
+                    return None;
+                };
+                slots.push(*slot);
+            }
+            atoms.push(SimpleAtom {
+                predicate: predicate.as_str(),
+                source,
+                args: slots,
+            });
+        }
+        Some(atoms)
     }
 
     /// `plan`'s clauses, in its order, each atom reading where `source` says its predicate

@@ -2,7 +2,11 @@
 //! with `load_facts`, then evaluates the program over it with `evaluate_in`.
 
 use std::path::{Path, PathBuf};
+#[cfg(feature = "gpu")]
+use std::sync::Arc;
 
+#[cfg(feature = "gpu")]
+use datafox::GpuAccelerator;
 use datafox::{DatafoxEnvironment, FactColumn, InMemoryStorage, Value, evaluate_in, parse_program};
 use datafox_bench::data;
 use datafox_bench::runner::{self, Report, timed};
@@ -27,9 +31,11 @@ fn run() -> Result<std::convert::Infallible, Box<dyn std::error::Error>> {
     let storage = storage?;
     report.load_ms = load_ms;
 
+    let env = build_environment()?;
+
     let (derived, eval_ms) = timed(|| {
         let program = parse_program(&source)?;
-        evaluate_in(&DatafoxEnvironment::new(), &program, &storage, None)
+        evaluate_in(&env, &program, &storage, None)
     });
     let derived = derived?;
     report.eval_ms = eval_ms;
@@ -51,6 +57,23 @@ fn run() -> Result<std::convert::Infallible, Box<dyn std::error::Error>> {
         report.write_ms = write_ms;
     }
     runner::finish(&report)
+}
+
+fn build_environment() -> Result<DatafoxEnvironment, Box<dyn std::error::Error>> {
+    #[cfg(feature = "gpu")]
+    if let Ok(mode) = std::env::var("DATAFOX_GPU")
+        && !mode.is_empty()
+        && mode != "0"
+    {
+        let mut gpu = GpuAccelerator::new()?;
+        if mode == "force" {
+            gpu = gpu.with_min_work(0, 0);
+        }
+        return Ok(DatafoxEnvironment::builder()
+            .with_gpu(Arc::new(gpu))
+            .build());
+    }
+    Ok(DatafoxEnvironment::new())
 }
 
 fn default_source(program: &Program) -> PathBuf {

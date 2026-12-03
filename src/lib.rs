@@ -48,6 +48,8 @@ mod dense;
 mod diagnostic;
 pub mod error;
 mod evaluator;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod load;
 mod lookups;
 mod numbers;
@@ -74,6 +76,8 @@ pub use client::{
 pub use diagnostic::{Diagnostic, Span};
 pub use error::{Error, Result};
 pub use evaluator::{Answer, Evaluation, EvaluationStrategy};
+#[cfg(feature = "gpu")]
+pub use gpu::GpuAccelerator;
 pub use load::{FactColumn, LoadError};
 pub use parser::{parse_program, parse_queries, parse_query};
 pub use plan::{Estimator, PREPARED_QUERY_FORMAT_VERSION, Plan, Planner, PreparedQuery};

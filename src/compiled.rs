@@ -324,6 +324,7 @@ impl CompiledProgram {
         program: &Program,
         store: &S,
         wanted: Option<&[&str]>,
+        #[cfg(feature = "gpu")] gpu: Option<&crate::gpu::GpuAccelerator>,
     ) -> Result<Derived> {
         // A relation the program derives that the prelude has facts of too is read from
         // both, which only the evaluation over values does.
@@ -333,7 +334,14 @@ impl CompiledProgram {
                 .iter()
                 .any(|predicate| self.prelude.facts().has(predicate))
         {
-            return crate::dense::evaluate(self, program, facts, wanted);
+            return crate::dense::evaluate(
+                self,
+                program,
+                facts,
+                wanted,
+                #[cfg(feature = "gpu")]
+                gpu,
+            );
         }
         let needed = wanted.map(|wanted| program.needed(wanted.iter().copied()));
         let mut derived = Derived::numbered(self.predicates.len());

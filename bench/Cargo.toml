@@ -8,6 +8,10 @@ description = "Benchmarks and differential oracles for datafox, against other Da
 # Its own workspace: the engines it compares against stay out of datafox's build.
 [workspace]
 
+[features]
+default = []
+gpu = ["datafox/gpu"]
+
 [dependencies]
 ascent = "0.8"
 crepe = "0.2"

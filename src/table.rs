@@ -737,7 +737,7 @@ impl Positions {
 
     /// The number at `position`.
     #[inline]
-    fn number(&self, position: u32) -> u32 {
+    pub(crate) fn number(&self, position: u32) -> u32 {
         match self {
             Self::Below(_) => position,
             Self::Some { numbers, .. } => numbers[position as usize],
@@ -745,7 +745,7 @@ impl Positions {
     }
 
     #[inline]
-    fn position(&self, number: u32) -> Option<u32> {
+    pub(crate) fn position(&self, number: u32) -> Option<u32> {
         match self {
             Self::Below(below) => (number < *below).then_some(number),
             Self::Some { first, of, .. } => {
@@ -1936,6 +1936,32 @@ impl Table {
         self.matrix = None;
         self.planned = None;
     }
+
+    /// Per-column position codecs for this table, if known (whether materialized as a
+    /// `Matrix`, `Bits`, or deferred in `PlannedBits`).
+    #[cfg(feature = "gpu")]
+    pub(crate) fn column_positions(&self) -> Option<Vec<&Positions>> {
+        if let Some(matrix) = &self.matrix {
+            return Some(vec![&matrix.rows, &matrix.columns]);
+        }
+        if let Some(bits) = &self.bits {
+            return Some(bits.columns.iter().collect());
+        }
+        match &self.planned {
+            Some(PlannedBits::Matrix([rows, cols])) => Some(vec![rows, cols]),
+            Some(PlannedBits::Bits { columns, .. }) => Some(columns.iter().collect()),
+            None => None,
+        }
+    }
+
+    /// Replaces the table's rows with a complete, deduplicated set computed off-CPU and
+    /// marks the table complete.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn replace_complete_rows(&mut self, rows: Rows) {
+        debug_assert_eq!(rows.arity(), self.rows.arity());
+        self.rows = rows;
+        self.complete();
+    }
 }
 
 /// How a round's rows of a relation are split into parts that cores stage at once, one
@@ -2280,6 +2306,15 @@ impl Staged {
     /// Stages rows that fit `table`'s matrix, if it keeps one, into a matrix of its own.
     pub(crate) fn stage_matrix(&mut self, table: &Table) {
         self.matrix = table.matrix.as_ref().map(StagedMatrix::new);
+    }
+
+    /// Clears any staged rows and matrix scratch after an off-CPU fixpoint completes.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn clear(&mut self) {
+        self.rows = Rows::new(self.rows.arity());
+        self.hashed = Hashed::new(self.rows.arity(), 0);
+        self.overflowed = false;
+        self.matrix = None;
     }
 
     /// What it takes of its relation's matrix, one row at a time.

@@ -837,9 +837,13 @@ pub fn evaluate_in<S: FactStore + ?Sized>(
     store: &S,
     wanted: Option<&[&str]>,
 ) -> Result<Derived> {
-    environment
-        .compiled(program)?
-        .evaluate(program, store, wanted)
+    environment.compiled(program)?.evaluate(
+        program,
+        store,
+        wanted,
+        #[cfg(feature = "gpu")]
+        environment.gpu(),
+    )
 }
 
 /// [`evaluate`], over a [`Storage`]: the store's relations are asked for by what each

@@ -19,7 +19,11 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use datafox::{FactTuple, InMemoryStorage, Value, evaluate, parse_program};
+#[cfg(not(feature = "gpu"))]
+use datafox::evaluate;
+#[cfg(feature = "gpu")]
+use datafox::{DatafoxEnvironment, GpuAccelerator, evaluate_in};
+use datafox::{FactTuple, InMemoryStorage, Value, parse_program};
 use datafox_bench::rng::Rng;
 
 fn main() {
@@ -497,6 +501,26 @@ fn compare(case: &Case, dir: &Path) -> Verdict {
     }
 }
 
+#[cfg(feature = "gpu")]
+fn oracle_environment() -> &'static DatafoxEnvironment {
+    static ENV: std::sync::OnceLock<DatafoxEnvironment> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        if let Ok(mode) = std::env::var("DATAFOX_GPU")
+            && !mode.is_empty()
+            && mode != "0"
+        {
+            let mut gpu = GpuAccelerator::new().expect("GPU adapter available for oracle");
+            if mode == "force" {
+                gpu = gpu.with_min_work(0, 0);
+            }
+            return DatafoxEnvironment::builder()
+                .with_gpu(std::sync::Arc::new(gpu))
+                .build();
+        }
+        DatafoxEnvironment::new()
+    })
+}
+
 fn run_datafox(case: &Case) -> Result<Answers, String> {
     let program = parse_program(&datafox_source(case)).map_err(|e| format!("parse: {e}"))?;
     let facts = (0..case.inputs).map(|relation| {
@@ -507,6 +531,10 @@ fn run_datafox(case: &Case) -> Result<Answers, String> {
         (case.name(relation), tuples)
     });
     let storage = InMemoryStorage::from_facts(facts);
+    #[cfg(feature = "gpu")]
+    let derived = evaluate_in(oracle_environment(), &program, &storage, None)
+        .map_err(|e| format!("evaluate: {e}"))?;
+    #[cfg(not(feature = "gpu"))]
     let derived = evaluate(&program, &storage, None).map_err(|e| format!("evaluate: {e}"))?;
     let mut answers = Answers::new();
     for relation in case.derived() {
