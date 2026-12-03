@@ -1583,6 +1583,29 @@ impl Evaluation<'_> {
             ) && self.tables[number].len() == 0;
         }
         if !recursive {
+            #[cfg(feature = "gpu")]
+            if let Some(gpu) = self.gpu
+                && stratum.facts.is_empty()
+                && stratum.relations.len() == 1
+                && self.fresh[stratum.relations[0].1]
+            {
+                let Evaluation {
+                    tables,
+                    store,
+                    numbering,
+                    ..
+                } = self;
+                let mut store_relation = |predicate: &str, arity: usize| -> Option<Arc<Stored>> {
+                    let at = store.position(predicate, arity, numbering)?;
+                    Some(Arc::clone(&store.relations[at]))
+                };
+                if gpu.try_run_aggregate_stratum(stratum, tables, &mut store_relation) {
+                    let (_, number) = stratum.relations[0];
+                    self.growing[number] = false;
+                    self.staged[number].clear();
+                    return Ok(());
+                }
+            }
             for &(_, number) in &stratum.relations {
                 // An aggregate's rows alone are new already.
                 self.staged[number].collect(!self.fresh[number]);

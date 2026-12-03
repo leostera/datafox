@@ -159,7 +159,10 @@ fn matrix_or_load(
                 workgroupBarrier();
 
                 let mw = mask_base + tid;
-                let m = select(0u, ld_delta[q_off + mw], mw < stride);
+                var m = 0u;
+                if (mw < stride) {
+                    m = ld_delta[q_off + mw];
+                }
                 wg_ld_mask[tid] = m;
                 if (m != 0u) {
                     let pos = atomicAdd(&wg_ld_cnt, 1u);
@@ -196,7 +199,13 @@ fn matrix_or_load(
             workgroupBarrier();
 
             let mw = mask_base + tid;
-            let m = select(0u, ld_full[q_off + mw] & ld_changed_cols[mw], mw < stride);
+            var m = 0u;
+            if (mw < stride) {
+                let cc = ld_changed_cols[mw];
+                if (cc != 0u) {
+                    m = ld_full[q_off + mw] & cc;
+                }
+            }
             wg_ld_mask[tid] = m;
             if (m != 0u) {
                 let pos = atomicAdd(&wg_ld_cnt, 1u);
@@ -694,4 +703,56 @@ fn reach_step(
             r_frontier_out[pos] = v;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Distinct-count per key over dense CSR:
+//    H(X, count(Y)) :- E(X, Y)
+//    Counts distinct `u32` neighbors per key `u in 0..num_nodes` without
+//    atomics for degree <= 64; rare hubs with degree > 64 write sentinel
+//    `NO_ROW` (0xFFFFFFFF) and flag `cd_overflow` for exact CPU fixup.
+// ---------------------------------------------------------------------------
+@group(0) @binding(0) var<storage, read> cd_offsets: array<u32>;
+@group(0) @binding(1) var<storage, read> cd_neighbors: array<u32>;
+@group(0) @binding(2) var<storage, read_write> cd_counts: array<u32>;
+@group(0) @binding(3) var<storage, read_write> cd_overflow: array<atomic<u32>>;
+@group(0) @binding(4) var<uniform> cd_params: ReachParams;
+
+@compute @workgroup_size(128)
+fn count_distinct_csr(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+    @builtin(local_invocation_id) local_id: vec3<u32>,
+) {
+    let u = (wg_id.y * num_wg.x + wg_id.x) * WG_SIZE + local_id.x;
+    if (u >= cd_params.frontier_len) {
+        return;
+    }
+    let start = cd_offsets[u];
+    let end = cd_offsets[u + 1u];
+    let deg = end - start;
+    if (deg <= 1u) {
+        cd_counts[u] = deg;
+        return;
+    }
+    if (deg > 64u) {
+        cd_counts[u] = NO_ROW;
+        atomicStore(&cd_overflow[0], 1u);
+        return;
+    }
+    var distinct = 1u;
+    for (var i = 1u; i < deg; i = i + 1u) {
+        let v = cd_neighbors[start + i];
+        var dup = false;
+        for (var j = 0u; j < i; j = j + 1u) {
+            if (cd_neighbors[start + j] == v) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            distinct = distinct + 1u;
+        }
+    }
+    cd_counts[u] = distinct;
 }

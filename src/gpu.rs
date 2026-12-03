@@ -15,10 +15,13 @@ use std::sync::{Arc, Mutex, Weak};
 
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
+use rustc_hash::FxHashSet;
 use wgpu::util::DeviceExt;
 
 use crate::body::{SimpleAtom, Source};
-use crate::compiled::{CompiledRule, Made, Projected, Stratum};
+use crate::compiled::{Aggregated, CompiledRule, Made, Projected, Stratum};
+use crate::numbers::NUMBERED;
+use crate::program::Aggregate;
 use crate::table::{Positions, Rows, Stored, Table};
 use crate::{Error, Result};
 
@@ -40,7 +43,10 @@ const DEFAULT_MIN_FRONTIER_EDGES: usize = 500_000;
 const MAX_CACHED_FRONTIER_CSRS: usize = 8;
 
 /// Maximum adaptive rounds packed into a single GPU command submission.
-const MAX_BATCH_ROUNDS: usize = 64;
+const MAX_BATCH_ROUNDS: usize = 8;
+
+/// Maximum dense key range for GPU distinct-count aggregates (64 MiB of `u32` counts).
+const MAX_COUNT_NODES: usize = 1 << 24;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -102,6 +108,7 @@ struct Pipelines {
     matrix_commit_dirty: wgpu::ComputePipeline,
     refresh_changed_cols: wgpu::ComputePipeline,
     reach_step: wgpu::ComputePipeline,
+    count_distinct_csr: wgpu::ComputePipeline,
 }
 
 impl std::fmt::Debug for GpuAccelerator {
@@ -168,6 +175,7 @@ impl GpuAccelerator {
             matrix_commit_dirty: make("matrix_commit_dirty"),
             refresh_changed_cols: make("refresh_changed_cols"),
             reach_step: make("reach_step"),
+            count_distinct_csr: make("count_distinct_csr"),
         };
 
         Ok(Self {
@@ -1122,6 +1130,232 @@ impl GpuAccelerator {
         true
     }
 
+    /// Tries to execute a non-recursive single-rule `H(X, count(Y)) :- E(X, Y)` (or swapped)
+    /// stratum on the GPU by reusing the cached dense CSR of `E`. Returns `true` if the
+    /// stratum's complete table was populated, or `false` to fall back to CPU.
+    pub(crate) fn try_run_aggregate_stratum(
+        &self,
+        stratum: &Stratum,
+        tables: &mut [Table],
+        store_relation: &mut dyn FnMut(&str, usize) -> Option<Arc<Stored>>,
+    ) -> bool {
+        let [(_, head)] = stratum.relations.as_slice() else {
+            return false;
+        };
+        let [rule] = stratum.rules.as_slice() else {
+            return false;
+        };
+        if rule.head != *head || !rule.recursive.is_empty() || tables[*head].len() != 0 {
+            return false;
+        }
+        let Made::Aggregated(agg) = &rule.made else {
+            return false;
+        };
+        let (key_slot, val_slot, key_first) = match agg.terms.as_slice() {
+            [
+                Aggregated::Key(Projected::Slot(k)),
+                Aggregated::Of {
+                    aggregate: Aggregate::Count,
+                    slot: v,
+                },
+            ] => (*k, *v, true),
+            [
+                Aggregated::Of {
+                    aggregate: Aggregate::Count,
+                    slot: v,
+                },
+                Aggregated::Key(Projected::Slot(k)),
+            ] => (*k, *v, false),
+            _ => return false,
+        };
+        if key_slot == val_slot {
+            return false;
+        }
+        let Some(atoms) = rule.body.simple_atoms() else {
+            return false;
+        };
+        let [atom] = atoms.as_slice() else {
+            return false;
+        };
+        if atom.args.len() != 2 || !matches!(atom.source, Source::Store) {
+            return false;
+        }
+        let swap = if atom.args[0] == key_slot && atom.args[1] == val_slot {
+            false
+        } else if atom.args[0] == val_slot && atom.args[1] == key_slot {
+            true
+        } else {
+            return false;
+        };
+
+        let Some(stored) = store_relation(atom.predicate, 2) else {
+            return false;
+        };
+        if stored.rows().len() < self.min_frontier_edges {
+            return false;
+        }
+        let src_col = usize::from(swap);
+        let Some(key_range) = stored.column_ranges().get(src_col) else {
+            return false;
+        };
+        if key_range.has_numbered || key_range.bound == 0 {
+            return false;
+        }
+        let num_nodes = key_range.bound as usize;
+        if num_nodes > MAX_COUNT_NODES {
+            return false;
+        }
+        let max_binding = self.device.limits().max_storage_buffer_binding_size as usize;
+        let max_buf = self.device.limits().max_buffer_size as usize;
+        let limit = max_binding.min(max_buf);
+        if (num_nodes + 1).saturating_mul(4) > limit
+            || stored.rows().len().saturating_mul(4) > limit
+        {
+            return false;
+        }
+
+        let (b_offsets, b_neighbors, edge_count) =
+            if let Some(hit) = self.lookup_frontier_csr(&stored, swap, num_nodes) {
+                hit
+            } else {
+                let grouped = stored.grouped(&[src_col]);
+                let Some((offsets, neighbors)) = grouped.dense_csr(num_nodes) else {
+                    return false;
+                };
+                let edge_count = neighbors.len();
+                let b_offsets = Arc::new(self.storage_init(
+                    "r_offsets_cached",
+                    &offsets,
+                    wgpu::BufferUsages::empty(),
+                ));
+                let b_neighbors = Arc::new(self.storage_init(
+                    "r_neighbors_cached",
+                    neighbors,
+                    wgpu::BufferUsages::empty(),
+                ));
+                self.insert_frontier_csr(
+                    &stored,
+                    swap,
+                    num_nodes,
+                    edge_count,
+                    Arc::clone(&b_offsets),
+                    Arc::clone(&b_neighbors),
+                );
+                (b_offsets, b_neighbors, edge_count)
+            };
+        if edge_count == 0 {
+            tables[*head].complete();
+            return true;
+        }
+
+        let Some((mut counts, overflow)) =
+            self.execute_count_distinct(num_nodes, &b_offsets, &b_neighbors)
+        else {
+            return false;
+        };
+
+        // Fix up rare high-degree hubs (`deg > 64`, marked `NO_ROW`) on CPU using the same CSR.
+        if overflow != 0 {
+            let grouped = stored.grouped(&[src_col]);
+            let Some((offsets, neighbors)) = grouped.dense_csr(num_nodes) else {
+                return false;
+            };
+            let mut seen = FxHashSet::default();
+            for (u, count) in counts.iter_mut().enumerate() {
+                if *count == NO_ROW {
+                    let start = offsets[u] as usize;
+                    let end = offsets[u + 1] as usize;
+                    seen.clear();
+                    for &v in &neighbors[start..end] {
+                        seen.insert(v);
+                    }
+                    let Ok(distinct) = u32::try_from(seen.len()) else {
+                        return false;
+                    };
+                    if distinct >= NUMBERED {
+                        return false;
+                    }
+                    *count = distinct;
+                }
+            }
+        }
+
+        let derived_rows = pack_key_count_rows(&counts, key_first);
+        tables[*head].replace_complete_rows(derived_rows);
+        #[cfg(test)]
+        self.dispatched_strata.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn execute_count_distinct(
+        &self,
+        num_nodes: usize,
+        b_offsets: &wgpu::Buffer,
+        b_neighbors: &wgpu::Buffer,
+    ) -> Option<(Vec<u32>, u32)> {
+        let num_nodes_u32 = u32::try_from(num_nodes).ok()?;
+        let counts_bytes = u64::try_from(num_nodes.max(1).checked_mul(4)?).ok()?;
+        let b_counts = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cd_counts"),
+            size: counts_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let b_counts_read = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cd_counts_read"),
+            size: counts_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let b_overflow = self.storage_init("cd_overflow", &[0_u32], wgpu::BufferUsages::COPY_SRC);
+        let b_overflow_read = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cd_overflow_read"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let u_params = self.uniform_init(
+            "cd_params",
+            &ReachParams {
+                frontier_len: num_nodes_u32,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            },
+        );
+        let layout = self.pipelines.count_distinct_csr.get_bind_group_layout(0);
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_count_distinct"),
+            layout: &layout,
+            entries: &[
+                bg_entry(0, b_offsets),
+                bg_entry(1, b_neighbors),
+                bg_entry(2, &b_counts),
+                bg_entry(3, &b_overflow),
+                bg_entry(4, &u_params),
+            ],
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("datafox-count-distinct"),
+            });
+        dispatch_pass(
+            &mut encoder,
+            &self.pipelines.count_distinct_csr,
+            &bg,
+            num_nodes_u32.div_ceil(WG_SIZE),
+        );
+        encoder.copy_buffer_to_buffer(&b_counts, 0, &b_counts_read, 0, counts_bytes);
+        encoder.copy_buffer_to_buffer(&b_overflow, 0, &b_overflow_read, 0, 4);
+        self.queue.submit(Some(encoder.finish()));
+
+        let overflow = self.read_u32(&b_overflow_read)?;
+        let counts = self.read_u32_vec(&b_counts_read, num_nodes)?;
+        Some((counts, overflow))
+    }
+
     fn lookup_frontier_csr(
         &self,
         stored: &Arc<Stored>,
@@ -1873,6 +2107,53 @@ fn unpack_unary_bits(visited: &[u32], num_nodes: usize, pos: &Positions) -> Rows
     Rows::from_numbers(1, numbers, total)
 }
 
+/// Packs non-zero `(u, counts[u])` (or `(counts[u], u)`) pairs in parallel into a dense
+/// width-2 [`Rows`] buffer.
+fn pack_key_count_rows(counts: &[u32], key_first: bool) -> Rows {
+    let chunk = 65_536;
+    let ranges: Vec<Range<usize>> = (0..counts.len())
+        .step_by(chunk)
+        .map(|start| start..(start + chunk).min(counts.len()))
+        .collect();
+    let chunk_totals: Vec<usize> = ranges
+        .par_iter()
+        .map(|range| counts[range.clone()].iter().filter(|&&c| c != 0).count())
+        .collect();
+    let total: usize = chunk_totals.iter().sum();
+    let mut numbers = vec![0_u32; total * 2];
+
+    let mut slices = Vec::with_capacity(ranges.len());
+    let mut rest = numbers.as_mut_slice();
+    for &count in &chunk_totals {
+        let (part, after) = rest.split_at_mut(count * 2);
+        slices.push(part);
+        rest = after;
+    }
+
+    ranges
+        .into_par_iter()
+        .zip(slices.into_par_iter())
+        .for_each(|(range, out)| {
+            let mut next = 0;
+            for u in range {
+                let c = counts[u];
+                if c != 0 {
+                    let key = u32::try_from(u).expect("fewer than 2^32 nodes");
+                    if key_first {
+                        out[next] = key;
+                        out[next + 1] = c;
+                    } else {
+                        out[next] = c;
+                        out[next + 1] = key;
+                    }
+                    next += 2;
+                }
+            }
+        });
+
+    Rows::from_numbers(2, numbers, total)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -2217,6 +2498,47 @@ mod tests {
             &store,
             &["tri"],
             0,
+        );
+    }
+
+    #[test]
+    fn gpu_count_distinct_aggregate_and_high_degree_overflow_parity() {
+        let mut edges = Vec::new();
+        // Low-degree nodes with duplicate edges (tests deduplication on GPU)
+        for u in 0..50_i64 {
+            for k in 0..4_i64 {
+                edges.push(vec![Value::integer(u), Value::integer((u + k) % 20)]);
+                if k % 2 == 0 {
+                    edges.push(vec![Value::integer(u), Value::integer((u + k) % 20)]);
+                }
+            }
+        }
+        // High-degree hub (degree 120 > 64, 70 distinct targets — tests overflow CPU fixup)
+        for k in 0..120_i64 {
+            edges.push(vec![Value::integer(55), Value::integer(k % 70)]);
+        }
+        // Isolated gap nodes (50..55 have degree 0 and must be omitted)
+        let store = InMemoryStorage::from_facts([("edge".to_string(), edges)]);
+        assert_cpu_gpu_parity(
+            "outdeg(X, count(Y)) :- edge(X, Y).\n\
+             maxout(max(N)) :- outdeg(_, N).",
+            &store,
+            &["outdeg", "maxout"],
+            1,
+        );
+        // Reversed head columns + swapped edge columns + string values
+        let str_edges = vec![
+            vec![Value::string("a"), Value::integer(0)],
+            vec![Value::string("b"), Value::integer(0)],
+            vec![Value::string("a"), Value::integer(0)],
+            vec![Value::string("c"), Value::integer(3)],
+        ];
+        let str_store = InMemoryStorage::from_facts([("tagged".to_string(), str_edges)]);
+        assert_cpu_gpu_parity(
+            "indeg(count(Tag), Node) :- tagged(Tag, Node).",
+            &str_store,
+            &["indeg"],
+            1,
         );
     }
 }
