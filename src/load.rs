@@ -79,13 +79,8 @@ pub(crate) fn rows(
                 }
             });
     }
-    if numbered.is_empty() {
-        return Ok((Vec::new(), rows, column_ranges));
-    }
-    let mut iter = numbered.into_iter();
-    let mut all = iter.next().expect("non-empty");
-    all.reserve(total - all.len());
-    for numbers in iter {
+    let mut all = Vec::with_capacity(total);
+    for numbers in numbered {
         all.extend_from_slice(&numbers);
     }
     Ok((all, rows, column_ranges))
