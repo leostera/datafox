@@ -60,25 +60,65 @@ function barRows(workloads: Workload[], mode: 'par' | '1t'): string {
     .join('\n');
 }
 
-/** Interactive twig-style horizontal bar card comparing datafox against the fastest other engine. */
+function gpuBarRows(workloads: Workload[]): string {
+  // Show GPU-offloaded workloads first, followed by automatic CPU-fallback workloads.
+  const ordered = [...workloads].sort((a, b) => Number(b.gpuEval.offloaded) - Number(a.gpuEval.offloaded));
+  return ordered
+    .map((w) => {
+      const { cpuMs, gpuMs, offloaded } = w.gpuEval;
+      const maxMs = Math.max(cpuMs, gpuMs);
+      const cpuPct = Math.max(1.5, (cpuMs / maxMs) * 100);
+      const gpuPct = Math.max(1.5, (gpuMs / maxMs) * 100);
+      const ratio = formatRatio(cpuMs, gpuMs);
+      const badge = offloaded ? ratio.label : 'CPU fallback';
+      const badgeCls = offloaded ? (ratio.slower ? ' slower' : '') : ' fallback';
+      const gpuLabel = offloaded ? 'datafox GPU' : 'datafox GPU (CPU)';
+      return `    <div class="bar-group">
+      <div class="bar-head">
+        <span class="bar-title"><b>${esc(w.name)}</b> <small>${esc(w.scale)}</small></span>
+        <span class="bar-badge${badgeCls}">${esc(badge)}</span>
+      </div>
+      <div class="bar-row">
+        <span class="bar-engine">datafox CPU 20T</span>
+        ${svgBar('other', cpuPct)}
+        <span class="bar-val">${formatTime(cpuMs)}</span>
+      </div>
+      <div class="bar-row">
+        <span class="bar-engine us-label">${esc(gpuLabel)}</span>
+        ${svgBar('us', gpuPct)}
+        <span class="bar-val us-val">${formatTime(gpuMs)}</span>
+      </div>
+    </div>`;
+    })
+    .join('\n');
+}
+
+/** Interactive twig-style horizontal bar card comparing datafox against the fastest other engine and CPU vs GPU. */
 export function barComparisonCard(b: BenchmarkData): string {
   return `  <div class="mode-switch-wrap">
-    <div class="mode-switch" role="group" aria-label="datafox thread count">
+    <div class="mode-switch" role="group" aria-label="datafox execution mode">
       <button type="button" class="mode-btn" data-mode="par" aria-pressed="true">16–20 threads</button>
       <button type="button" class="mode-btn" data-mode="1t" aria-pressed="false">1 thread</button>
+      <button type="button" class="mode-btn" data-mode="gpu" aria-pressed="false">GPU vs CPU</button>
     </div>
   </div>
   <figure class="bench-card">
     <figcaption class="bench-card-head">
-      <span class="bench-card-title">Time to answer</span>
-      <a class="bench-card-sub" href="#speed">Fastest other = 100%</a>
+      <span class="bench-card-title" data-mode-title="cpu">Time to answer</span>
+      <span class="bench-card-title" data-mode-title="gpu" hidden>GPU vs CPU evaluation</span>
+      <a class="bench-card-sub" data-mode-sub="cpu" href="#speed">Fastest other = 100%</a>
+      <span class="bench-card-sub" data-mode-sub="gpu" hidden>Warm eval · datafox CPU 20T = 100%</span>
     </figcaption>
-    <p class="sr">Each benchmark compares datafox’s wall-clock time to answer against the fastest of Soufflé, Ascent, Crepe, datafrog and Nemo at its best thread count.</p>
+    <p class="sr">Each benchmark compares datafox’s wall-clock time to answer against the fastest of Soufflé, Ascent, Crepe, datafrog and Nemo at its best thread count, or warm GPU evaluation via wgpu against 20-core CPU evaluation.</p>
     <div class="bar-panel" data-mode-panel="par">
 ${barRows(b.workloads, 'par')}
     </div>
     <div class="bar-panel" data-mode-panel="1t" hidden>
 ${barRows(b.workloads, '1t')}
+    </div>
+    <div class="bar-panel" data-mode-panel="gpu" hidden>
+${gpuBarRows(b.workloads)}
+      <p class="gpu-panel-note"><code>--features gpu</code> (safe <code>wgpu</code> on Metal, Apple M1 Ultra 64 GPU cores, warm <code>DatafoxEnvironment</code>, median of 5 runs, exact parity). Dense binary recursive strata run on GPU; other strata fall back to CPU automatically.</p>
     </div>
   </figure>`;
 }

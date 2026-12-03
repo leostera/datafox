@@ -65,13 +65,18 @@ for (const tab of tabs) {
   });
 }
 
-// Benchmark bar chart thread-mode toggle (16–20 threads / 1 thread).
+// Benchmark bar chart mode toggle (16–20 threads / 1 thread / GPU vs CPU).
 const modeButtons = [...document.querySelectorAll('.mode-btn')];
 const modePanels = [...document.querySelectorAll('[data-mode-panel]')];
+const modeTitles = [...document.querySelectorAll('[data-mode-title]')];
+const modeSubs = [...document.querySelectorAll('[data-mode-sub]')];
 for (const btn of modeButtons) {
   btn.addEventListener('click', () => {
     const mode = btn.dataset.mode;
+    const group = mode === 'gpu' ? 'gpu' : 'cpu';
     for (const b of modeButtons) b.setAttribute('aria-pressed', String(b === btn));
     for (const panel of modePanels) panel.hidden = panel.dataset.modePanel !== mode;
+    for (const title of modeTitles) title.hidden = title.dataset.modeTitle !== group;
+    for (const sub of modeSubs) sub.hidden = sub.dataset.modeSub !== group;
   });
 }
