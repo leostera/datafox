@@ -71,10 +71,11 @@ test('bar comparison card renders both thread panels with SVG bars and ratios', 
   const card = barComparisonCard(BENCHMARK);
   expect(card).toContain('data-mode-panel="par"');
   expect(card).toContain('data-mode-panel="1t" hidden');
-  expect(card).toContain('23.4× faster');
-  expect(card).toContain('14.7× faster');
-  expect(card).toContain('9.3× faster');
-  expect(card).toContain('1.0× slower');
+  expect(card).toContain('20.0× faster');
+  expect(card).toContain('14.0× faster');
+  expect(card).toContain('13.9× faster');
+  expect(card).toContain('8.7× faster');
+  expect(card).not.toContain('slower');
   expect(card).not.toContain('style="');
 });
 

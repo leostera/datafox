@@ -7,13 +7,16 @@ edges of a graph, the symbols of a codebase or the variables of a program, and r
 that say what follows from them. Then you ask questions: what reaches what, what points
 to what, what's never used. datafox finds every answer, fast.
 
-- **Fast.** At the largest size of each of our benchmarks, datafox on one thread is up
-  to 7.4× faster than the fastest of Soufflé, Ascent, Crepe, datafrog and Nemo on any
-  number of threads, and at worst level with it. On 16 or 20 threads, it's 3.7× to
-  23.4× faster ([numbers](#performance)). It reads your program when it runs, so
-  there's no code to generate and no build step.
+- **Fast.** At the largest size of each of our benchmarks, datafox on one thread is
+  **1.3× to 13.9× faster** than the fastest of Soufflé, Ascent, Crepe, datafrog and Nemo
+  on any number of threads. On 16 or 20 threads, it's **4.6× to 20.0× faster**
+  ([numbers](#performance)), and enabling the optional `gpu` feature accelerates dense
+  recursive fixpoints further on Metal, Vulkan or DX12 via `wgpu`. It reads your program
+  when it runs, so there's no code to generate and no build step.
 - **Correct.** Before timing anything, every benchmark run checks datafox's answers
-  against Soufflé's. An oracle also compares the two on thousands of random programs.
+  against Soufflé's. An oracle compares the two on tens of thousands of random programs,
+  and the adaptive dense representation proofs are mechanized in Lean 4
+  ([`formal/`](formal)).
 - **Works on your data.** Load facts from tab-separated text on every core, 16 million
   edges (278 MB) in 68 ms, or answer from your own store by implementing a trait.
 - **Expressive.** Recursion, stratified negation, aggregates (`count`, `sum`, `min`,
@@ -26,7 +29,15 @@ to what, what's never used. datafox finds every answer, fast.
 
 ```toml
 [dependencies]
-datafox = "0.3"
+datafox = "0.4"
+```
+
+To enable optional GPU compute acceleration (zero extra dependencies when disabled, still
+zero `unsafe`):
+
+```toml
+[dependencies]
+datafox = { version = "0.4", features = ["gpu"] }
 ```
 
 datafox needs Rust 1.88 or later.
@@ -137,6 +148,7 @@ The rules a program must follow:
 | Answer from your own store | implement `FactStore`, or `Storage` to stream facts asynchronously |
 | Prepare a query once and run it many times | `DatafoxClient::prepare`, then `eval_prepared`. A `PreparedQuery` can be serialized. |
 | Compile a program once for many stores | one `DatafoxEnvironment` with a `PlanningCache`, then `evaluate_in` |
+| Accelerate dense recursive strata on GPU (`gpu` feature) | `DatafoxEnvironment::builder().try_with_gpu()`, or `GpuAccelerator::new` + `.with_gpu(...)` |
 | Add facts, relations and operators of your own | `Prelude` |
 | Answer a query on several threads | `DatafoxConfig::parallel()` and `.threads(n)` |
 | Get each answer as it's found | `DatafoxClient::stream` |
@@ -265,14 +277,20 @@ datafox at the faster of 16 and 20 in the last column.
 
 | Benchmark, largest size | Fastest other engine | datafox, 1 thread | datafox, 16 or 20 threads |
 | --- | --- | --- | --- |
-| Transitive closure of a 2,000-node chain | 172.5, Ascent on 1 thread | 42.3, 4.1× faster | 43.7, 3.9× faster |
-| Transitive closure of a random graph, 2,000 nodes | 231.2, Ascent on 1 thread | 91.0, 2.5× faster | 62.3, 3.7× faster |
-| Reachability in a random graph, 4M nodes and 16M edges | 1,702.4, datafrog on 1 thread | 1,379.5, 1.2× faster | 183.8, 9.3× faster |
-| Same generation in a binary tree of depth 11 | 306.6, compiled Soufflé on 20 threads | 131.5, 2.3× faster | 67.6, 4.5× faster |
-| Andersen's points-to analysis, 40,000 variables | 1,322.7, compiled Soufflé on 20 threads | 178.2, 7.4× faster | 90.2, 14.7× faster |
-| Unreachable nodes, 4M nodes and 8M edges | 990.0, datafrog on 1 thread | 1,013.6, 1.0× slower | 138.3, 7.2× faster |
-| Out-degrees, a count and a max, 4M nodes | 3,134.4, parallel Ascent on 20 threads | 604.7, 5.2× faster | 134.1, 23.4× faster |
-| Unused and cross-file symbols in code, 2M symbols | 3,794.6, Ascent on 1 thread | 2,917.5, 1.3× faster | 419.0, 9.1× faster |
+| Transitive closure of a 2,000-node chain | 172.5, Ascent on 1 thread | 25.3, 6.8× faster | 25.8, 6.7× faster |
+| Transitive closure of a random graph, 2,000 nodes | 231.2, Ascent on 1 thread | 16.6, 13.9× faster | 17.0, 13.6× faster |
+| Reachability in a random graph, 4M nodes and 16M edges | 1,702.4, datafrog on 1 thread | 1,193.8, 1.4× faster | 194.6, 8.7× faster |
+| Same generation in a binary tree of depth 11 | 306.6, compiled Soufflé on 20 threads | 109.4, 2.8× faster | 66.4, 4.6× faster |
+| Andersen's points-to analysis, 40,000 variables | 1,322.7, compiled Soufflé on 20 threads | 175.3, 7.5× faster | 94.4, 14.0× faster |
+| Unreachable nodes, 4M nodes and 8M edges | 990.0, datafrog on 1 thread | 683.2, 1.4× faster | 156.2, 6.3× faster |
+| Out-degrees, a count and a max, 4M nodes | 3,134.4, parallel Ascent on 20 threads | 514.5, 6.1× faster | 157.1, 20.0× faster |
+| Unused and cross-file symbols in code, 2M symbols | 3,794.6, Ascent on 1 thread | 2,816.2, 1.3× faster | 402.6, 9.4× faster |
+
+With `--features gpu` and a warm `DatafoxEnvironment` on the same Mac Studio (M1 Ultra GPU,
+`wgpu` on Metal, exact parity with CPU and Soufflé), Andersen's evaluation drops to
+**51.1 ms** (1.84× faster than 20-core CPU, 25.9× faster than compiled Soufflé), and
+random-graph transitive closure runs in **8.0–12.1 ms**; non-matching or small strata fall
+back to CPU automatically.
 
 Ascent, Crepe and datafrog compile each program into their binary, and compiled Soufflé
 into C++, while datafox and Soufflé's interpreter read it when they run. On 16 and 20
@@ -297,6 +315,12 @@ the program to a small failing case. Both are described in
 
 ## Learn more
 
+- **Papers:** [Systems paper (PDF)](https://datafox.leostera.dev/paper.pdf) and
+  [Adaptive Dense Datalog theory (PDF)](https://datafox.leostera.dev/add-datalog.pdf)
+  (sources in [paper/](paper)).
+- **Lean 4 proofs:** [formal/](formal) — zero-`sorry` Lean 4 mechanization of origin
+  soundness, codec coverage, pass-through word-OR lifting, `changed_columns` pruning,
+  word-summary masks, and lazy promotion.
 - **API reference:** `cargo doc -p datafox --open`, or [docs.rs](https://docs.rs/datafox)
   for the released version.
 - **[ARCHITECTURE.md](ARCHITECTURE.md):** how datafox works inside, and where each part

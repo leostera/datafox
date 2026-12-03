@@ -6,8 +6,8 @@
 
 export const ORIGIN = 'https://datafox.leostera.dev';
 export const REPO = 'https://github.com/leostera/datafox';
-export const CRATE_VERSION = '0.3.0';
-export const CRATE_SPEC = '0.3';
+export const CRATE_VERSION = '0.4.0';
+export const CRATE_SPEC = '0.4';
 
 export const onboardPrompt = `Fetch and follow the instructions at ${ORIGIN}/llms.txt to use datafox in this project.`;
 
@@ -133,6 +133,10 @@ for row in client.eval(&program.queries[0])? {
 - **Custom operators and facts:** pass a \`Prelude\` to \`DatafoxConfig::new(&store).with_prelude(prelude)\`.
 - **Thread control:** \`evaluate\` and \`load_facts\` use rayon's pool (all cores by default);
   use \`RAYON_NUM_THREADS\` or \`rayon::ThreadPool::install\` to bound threads.
+- **Optional GPU acceleration (\`gpu\` feature):** add \`datafox = { version = "${CRATE_SPEC}", features = ["gpu"] }\`
+  and build your environment with \`DatafoxEnvironment::builder().try_with_gpu().build()\` to
+  offload dense binary recursive strata to Metal/Vulkan/DX12 via safe \`wgpu\` (zero \`unsafe\`,
+  automatic CPU fallback for small or non-matching strata).
 - **Streaming:** use \`client.stream(&query)\` to consume answers as they are produced, or
   \`DatafoxClient::prepare\` + \`eval_prepared\` to cache or serialize a \`PreparedQuery\`.
 `;

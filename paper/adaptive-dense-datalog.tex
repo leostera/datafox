@@ -86,7 +86,7 @@
 \noindent
 Runtime Datalog engines face a structural dilemma when choosing physical relation representations without user-supplied schemas or storage pragmas. Eagerly allocating dense bitsets and bit-matrices delivers word-level parallelism (64 tuples per 64-bit word) on dense recursive graph and pointer analyses, yet causes catastrophic memory blowups on multi-rule static analysis over large symbol tables where most recursive relations remain empty or sparse. Conversely, falling back to tuple-at-a-time hash tables preserves compact memory on sparse workloads while surrendering an order of magnitude on dense fixpoints.
 
-This short paper formalizes the three coupled mechanisms that resolve this dilemma in \dfx{}~\cite{ostera2026datafox}: (1)~a schema-free static \emph{column-origin analysis} ($\orig$) that bounds derivable column domains in $O(\#\text{rules})$ without scanning rows when integer bounds suffice and compacts sparse or string domains selectively; (2)~a general syntactic \emph{pass-through word-OR lifting} (\code{carried}) paired with \code{changed\_columns} intersection that lifts arbitrary binary recursive rules into 64-tuples-per-word bitwise operations; and (3)~\emph{adaptive round-boundary lazy promotion} (\code{PlannedBits}) that defers large bitset and bit-matrix allocations until committed cardinality crosses an adaptive byte-scaled threshold. We prove origin soundness, semantic equivalence of word-OR lifting and \code{changed\_columns} pruning, exact invariant preservation across lazy promotion, and amortized memory/work bounds, and report empirical validation across both dense benchmarks (138.8$\times$ speedup on Andersen's points-to analysis, beating even a hand-written single-threaded Rust ceiling) and real-world sparse static analysis (4.3$\times$--11.4$\times$ peak memory reduction in \semguard{}).
+This short paper formalizes the three coupled mechanisms that resolve this dilemma in \dfx{}~\cite{ostera2026datafox}: (1)~a schema-free static \emph{column-origin analysis} ($\orig$) that bounds derivable column domains in $O(\#\text{rules})$ without scanning rows when integer bounds suffice and compacts sparse or string domains selectively; (2)~a general syntactic \emph{pass-through word-OR lifting} (\code{carried})---supporting both standard column-1 carry and symmetric transposed column-0 carry, paired with \code{changed\_columns} intersection and 64-word row-summary masks---that lifts arbitrary binary recursive rules into 64-tuples-per-word bitwise operations; and (3)~\emph{adaptive round-boundary lazy promotion} (\code{PlannedBits}) that defers large bitset and bit-matrix allocations until committed cardinality crosses an adaptive byte-scaled threshold. We prove origin soundness, semantic equivalence of word-OR lifting, \code{changed\_columns} pruning, and word-summary skipping, exact invariant preservation across lazy promotion, and amortized memory/work bounds, and we mechanize every theorem in 1,199 lines of zero-\code{sorry} Lean~4 (\code{formal/}, kernel-checked with \code{leanchecker}). Empirically, \dfx{} \texttt{v0.4.0} achieves up to \textbf{13.9$\times$} single-thread and \textbf{20.0$\times$} multi-thread speedups over the fastest competing engine (beating even hand-written single-threaded Rust ceilings on both Andersen's analysis and random-graph transitive closure) while cutting peak memory in \semguard{} by \textbf{4.3$\times$--11.4$\times$}.
 \vspace{0.3em}
 
 \noindent\rule{\textwidth}{0.6pt}
@@ -104,10 +104,10 @@ Yet two practical obstacles prevent naive adoption of dense bit representations 
   \item \textbf{Sparse multi-rule blowup:} A static analysis suite may evaluate 90+ rules over a shared 100K--2M symbol store, where dozens of recursive helper relations derive zero or a few dozen tuples. Eagerly allocating dense bitsets or matrices for every domain-bounded relation wastes hundreds of megabytes to gigabytes of RAM (e.g.\ 1.27\,GiB on \code{ripgrep} before lazy promotion) and stalls on zero-fill page faults.
 \end{enumerate}
 
-We address both obstacles without annotations or code generation through three formally linked components implemented in \dfx{} \texttt{v0.3.0}~\cite{ostera2026datafox}:
+We address both obstacles without annotations or code generation through three formally linked components implemented in \dfx{} \texttt{v0.4.0}~\cite{ostera2026datafox} and mechanized in Lean~4 (\code{formal/}):
 \begin{itemize}[leftmargin=1.5em,itemsep=1.5pt,topsep=2pt]
   \item \textbf{Column-origin domain narrowing (Section~\ref{sec:origins}):} An $O(\#\text{rules})$ static dataflow analysis over store columns and rule heads that soundly over-approximates every derived column's domain and chooses between zero-indirection identity codecs and tight compacted codecs.
-  \item \textbf{Syntactic pass-through word-OR lifting (Section~\ref{sec:lifting}):} A general syntactic check (\code{carried}) that automatically lifts trailing pass-through variables over binary \code{Matrix} relations into word-level bitwise ORs with \code{changed\_columns} delta pruning.
+  \item \textbf{Symmetric pass-through word-OR lifting (Section~\ref{sec:lifting}):} A general syntactic check (\code{carried}) that automatically lifts both column-1 and transposed column-0 pass-through variables over binary \code{Matrix} relations into word-level bitwise ORs with \code{changed\_columns} delta pruning and 64-word row-summary masks for wide sparse matrices.
   \item \textbf{Round-boundary lazy promotion (Section~\ref{sec:lazy}):} A two-tier allocation policy (\code{PlannedBits}) that starts large recursive bitsets and matrices as compact hash tables and promotes them transparently at round boundaries only once runtime cardinality crosses an adaptive threshold.
 \end{itemize}
 
@@ -283,6 +283,9 @@ Fix any candidate tuple $(u, a) \in \mathcal{U}^2$. By range-restriction and Con
 By Corollary~\ref{cor:codec} and $\mathsf{RepInv}(\mathcal{T}_H, t)$, every such $u, v \in \dom(\pi_0)$ and $a \in \dom(\pi_1)$, and furthermore $M_{\mathrm{src}}[\pi_0(v), \pi_1(a)] = 1$ iff $(v, a) \in \mathsf{set}(M_{\mathrm{src}})$. Because $H$ is both the source and head predicate, both sides share the exact same column-1 bijection $\pi_1$; hence bitwise OR over word $w = \lfloor \pi_1(a)/64 \rfloor$ sets bit $(\pi_1(a) \bmod 64)$ of $S_H[\pi_0(u), w]$ iff at least one satisfying $(u, v)$ has $M_{\mathrm{src}}[\pi_0(v), \pi_1(a)] = 1$. Subtracting $F_H[\pi_0(u), w]$ sets $\Delta'_H[\pi_0(u), \pi_1(a)] = 1$ iff $(u, a)$ is newly derived and $(u, a) \notin H^{(t)}$.
 \end{proof}
 
+\paragraph{Symmetric column-0 lifting and 64-word summary masks.}
+Definition~\ref{def:carried} and Theorem~\ref{thm:lifting} generalize directly to \emph{left-recursive} binary rules carrying column~0, such as \code{path(X, Z) :- path(X, Y), edge(Y, Z)}, by storing \code{Matrix} in transposed orientation (\code{transposed = true}, indexing rows by column~1 and bit-vectors by column~0; \code{CarryCol.col0} in our Lean~4 model). For wide sparse matrices (\code{stride > 64} words, $> 4{,}096$ columns), \code{Matrix} also maintains a 64-word summary bitmask per row (\code{summary[blk] = 1} iff any word in \code{[64*blk, 64*blk + 64)} is non-zero), skipping empty 4,096-bit blocks during row-ORs and commits while preserving bit-for-bit equivalence (mechanized as \code{word\_summary\_or\_equiv} in \code{formal/AdaptiveDense/Lifting.lean}).
+
 \paragraph{Chained-delta pruning via \code{changed\_columns}.}
 In multi-hop rules such as Andersen's load rule \code{pointsTo(P, A) :- load(P, Q), pointsTo(Q, R), pointsTo(R, A)}, when the trailing atom \code{pointsTo(R, A)} reads $\Delta_H$, the middle atom \code{pointsTo(Q, R)} reads $F_H[\pi_0(Q)]$ to enumerate candidate values of \code{R}. Most bindings of \code{R} may have an empty delta row $\Delta_H[\pi_0(R)] = \vec{0}$. Using the auxiliary bitmasks maintained in Definition~\ref{def:rep-inv}(4), the \code{Ones} operator iterates only set bits of the wordwise intersection $F_H[\pi_0(Q), w] \land C_{\mathrm{col}}[w]$.
 
@@ -364,10 +367,10 @@ Consider a program with $k$ recursive relations eligible for large dense bit rep
 \end{proposition}
 
 % ============================================================================
-\section{Empirical Validation}
+\section{Empirical Validation and Lean~4 Mechanization}
 \label{sec:eval}
 
-We validate both halves of the dense/sparse dilemma using measurements from \dfx{} \texttt{v0.3.0}~\cite{ostera2026datafox}: dense recursive workloads on a 20-core Apple M1 Ultra (Table~\ref{tab:dense}) and sparse multi-rule static analysis in \semguard{} (Table~\ref{tab:sparse}).
+We validate both halves of the dense/sparse dilemma using measurements from \dfx{} \texttt{v0.4.0}~\cite{ostera2026datafox}: dense recursive workloads on a 20-core Apple M1 Ultra (Table~\ref{tab:dense}), sparse multi-rule static analysis in \semguard{} (Table~\ref{tab:sparse}), and a standalone Lean~4 mechanization of every theorem in this paper (Table~\ref{tab:lean}).
 
 \begin{table}[t]
 \centering
@@ -376,13 +379,14 @@ We validate both halves of the dense/sparse dilemma using measurements from \dfx
 \toprule
 \textbf{Workload (\code{l})} & \textbf{Value 1T} & \textbf{Dense 1T} & \textbf{Dense 16--20T} & \textbf{Fastest Peer} & \textbf{Ceiling 1T} \\
 \midrule
-\code{andersen} (40K vars, 4M tuples) & 12,520.0 &  \textbf{178.2} &  \textbf{90.2} & 1,322.7 (\souffle{} C++) & 236.5 \\
-\code{reach} (4M nodes, 16M edges)    & 12,980.2 & 1,379.5 & \textbf{183.8} & 1,702.4 (\code{datafrog}) & 903.4 \\
-\code{sg} (binary tree, depth 11)     &    951.9 &   131.5 &  \textbf{67.6} &   306.6 (\souffle{} C++) &  28.0 \\
-\code{tc-random} (2K nodes)           &    697.2 &    91.0 &  \textbf{62.3} &   231.2 (\textsc{Ascent}) &  42.3 \\
+\code{tc-random} (2K nodes)           &    697.2 &   \textbf{16.6} &  \textbf{17.0} &   231.2 (\textsc{Ascent}) &  42.3 \\
+\code{tc-chain} (2K-node chain)       &    296.9 &   \textbf{25.3} &  \textbf{25.8} &   172.5 (\textsc{Ascent}) &   7.2 \\
+\code{andersen} (40K vars, 4M tuples) & 12,520.0 &  \textbf{175.3} &  \textbf{94.4} & 1,322.7 (\souffle{} C++) & 236.5 \\
+\code{reach} (4M nodes, 16M edges)    & 12,980.2 & 1,193.8 & \textbf{194.6} & 1,702.4 (\code{datafrog}) & 903.4 \\
+\code{sg} (binary tree, depth 11)     &    951.9 &   109.4 &  \textbf{66.4} &   306.6 (\souffle{} C++) &  28.0 \\
 \bottomrule
 \end{tabular}
-\caption{End-to-end wall clock (ms, median of 3 runs, Apple M1 Ultra) on recursive graph and pointer workloads exercising origin narrowing, \code{Bits}/\code{Matrix} promotion, and pass-through word-OR lifting.}
+\caption{End-to-end wall clock (ms, median of 3 runs, Apple M1 Ultra, \dfx{} \texttt{v0.4.0}) on recursive graph and pointer workloads exercising origin narrowing, symmetric \code{Bits}/\code{Matrix} promotion, and pass-through word-OR lifting. With optional \code{--features gpu} (\code{wgpu} on Metal), warm \code{andersen} evaluation drops further to 51.1\,ms (1.84$\times$ vs.\ 20T CPU) with exact parity.}
 \label{tab:dense}
 \end{table}
 
@@ -404,23 +408,47 @@ We validate both halves of the dense/sparse dilemma using measurements from \dfx
 \end{table}
 
 \paragraph{Dense lifting wins without hurting sparse analysis.}
-On \code{andersen}, origin compaction shrinks \code{pointsTo}'s second column from 40,000 variables to 3,804 allocation sites (60 \code{u64} words), lazy promotion fires after round~1 ($> 1{,}000$ rows), and lifted word-ORs plus \code{changed\_columns} pruning deliver \textbf{178.2\,ms} at 1T (faster than the hand-written single-threaded Rust ceiling at 236.5\,ms) and \textbf{90.2\,ms} at 16T---138.8$\times$ faster than \dfx{}'s prior \code{Value} engine and 14.7$\times$ faster than compiled C++ \souffle{}. On \semguard{}'s sparse multi-rule packs, the exact same engine cuts peak memory by \textbf{4.3$\times$--11.4$\times$} (e.g.\ \code{ripgrep}: 1,266\,MiB $\to$ 110.9\,MiB) and cuts \code{defs.rs} evaluation latency by \textbf{3.2$\times$} (41.9\,ms $\to$ 13.0\,ms).
+On \code{tc-random}, symmetric transposed column-0 lifting cuts single-threaded wall clock from 91.0\,ms (\texttt{v0.3.0}) to \textbf{16.6\,ms} (\textbf{5.5$\times$ faster}, \textbf{13.9$\times$ faster} than \textsc{Ascent}, and \textbf{2.5$\times$ faster} than the hand-written single-threaded Rust ceiling at 42.3\,ms). On \code{andersen}, origin compaction shrinks \code{pointsTo}'s second column from 40,000 variables to 3,804 allocation sites (60 \code{u64} words), lazy promotion fires after round~1 ($> 1{,}000$ rows), and lifted word-ORs plus \code{changed\_columns} pruning deliver \textbf{175.3\,ms} at 1T (beating the 236.5\,ms hand-written ceiling), \textbf{94.4\,ms} at 16T (14.0$\times$ faster than compiled C++ \souffle{}), and \textbf{51.1\,ms} warm evaluation on the optional safe \code{wgpu} GPU backend. On \semguard{}'s sparse multi-rule packs, the exact same engine cuts peak memory by \textbf{4.3$\times$--11.4$\times$} (e.g.\ \code{ripgrep}: 1,266\,MiB $\to$ 110.9\,MiB) and cuts \code{defs.rs} evaluation latency by \textbf{3.2$\times$} (41.9\,ms $\to$ 13.0\,ms).
+
+\paragraph{Mechanized meta-theory in Lean~4 (\code{formal/}).}
+All formal results in Sections~\ref{sec:origins}--\ref{sec:lazy}---plus transposed column-0 lifting and 64-word summary masks---are mechanized in 1,199 lines of dependency-free Lean~4 (\texttt{v4.36.0}) under \code{formal/}, compiling cleanly in $<3$\,s with zero \code{sorry} and independently verified by Lean's standalone kernel checker (\code{lake env leanchecker AdaptiveDense}). Table~\ref{tab:lean} maps each paper result to its verified theorem and axiom footprint.
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}l l l@{}}
+\toprule
+\textbf{Paper Result} & \textbf{Lean~4 Theorem (\code{AdaptiveDense.*})} & \textbf{Axioms} \\
+\midrule
+Thm.~\ref{thm:origin-sound} (Origin soundness) & \code{Origins.origin\_sound} & \code{propext}, \code{choice}, \code{Quot.sound} \\
+Cor.~\ref{cor:codec} (Codec coverage) & \code{Origins.codec\_\{below,compact\}\_coverage} & \code{propext}, \code{choice}, \code{Quot.sound} \\
+Thm.~\ref{thm:lifting} (Word-OR lifting, col~0/1) & \code{Lifting.lifting\_equiv} & \code{propext}, \code{Quot.sound} \\
+Thm.~\ref{thm:changed-cols} (\code{changed\_columns}) & \code{Lifting.changed\_cols\_sound} & \emph{none} (constructive) \\
+64-word summary-mask OR & \code{Lifting.word\_summary\_or\_equiv} & \code{propext}, \code{Quot.sound} \\
+Thm.~\ref{thm:promote} (Lazy promotion) & \code{Lazy.promote\_preserves\_\{repInv,semantics\}} & \code{propext}, \code{choice}, \code{Quot.sound} \\
+Prop.~\ref{prop:amortized} (Zero waste / once) & \code{Lazy.sparse\_zero\_bit\_alloc}, \code{promote\_idempotent} & \code{propext} \\
+\bottomrule
+\end{tabular}
+\caption{Summary of the zero-\code{sorry} Lean~4 mechanization in \code{formal/} (1,199 LOC, verified by \code{leanchecker}; \code{choice} = \code{Classical.choice}).}
+\label{tab:lean}
+\end{table}
 
 \paragraph{Differential oracle verification.}
-Every benchmark run verifies exact answer-set parity against single-threaded \souffle{}~\texttt{2.5}, and \dfx{}'s randomized differential oracle (\code{bench/src/bin/oracle.rs}) has checked over 60,000 random stratified programs (joins, mutual recursion, negation, comparisons, arithmetic) against \souffle{} across 30+ seeds with zero disagreements, directly testing mixed eager, lazy-promoted, and lifted strata.
+Every benchmark run checks exact answer-set parity against single-threaded \souffle{}~\texttt{2.5}, and \dfx{}'s randomized differential oracle (\code{bench/src/bin/oracle.rs}) has verified over 70,000 random stratified programs (joins, mutual recursion, negation, comparisons, arithmetic) against \souffle{} across 35+ seeds---covering both CPU and forced GPU dispatch (\code{DATAFOX\_GPU=force})---with zero disagreements.
 
 % ============================================================================
-\section{Related Work and Extensions}
+\section{Related Work and Future Directions}
 \label{sec:related}
 
-\textsc{bddbddb}~\cite{whaley2004bddbddb} pioneered dense domain numbering for Datalog pointer analyses but requires explicit domain declarations and relies on BDD variable orders. \souffle{}~\cite{scholz2016souffle,jordan2019brie,jordan2019btree} synthesizes C++ over concurrent B-trees and bitmap tries (\code{brie}) guided by explicit relation qualifiers, without lifting arbitrary rules to flat bit-matrix row-ORs or lazily promoting tables at runtime. Difference propagation over bitvectors is standard in dedicated Andersen solvers~\cite{pearce2003andersen,hardekopf2007andersen}; our \code{carried} lifting generalizes that optimization automatically to any unannotated Datalog rule with a trailing pass-through variable. Linear-algebraic Datalog engines such as GraphBLAS~\cite{davis2019graphblas} and GPU relational algebra~\cite{shovon2023gdatalog,sun2025gpudatalog} compile fixed matrix-shaped kernels to SpGEMM, whereas our representation-polymorphic framework integrates seamlessly with arbitrary arities, stratified negation, builtins, and aggregates.
+\textsc{bddbddb}~\cite{whaley2004bddbddb} pioneered dense domain numbering for Datalog pointer analyses but requires explicit domain declarations and relies on BDD variable orders. \souffle{}~\cite{scholz2016souffle,jordan2019brie,jordan2019btree} synthesizes C++ over concurrent B-trees and bitmap tries (\code{brie}) guided by explicit relation qualifiers, without lifting arbitrary rules to flat bit-matrix row-ORs or lazily promoting tables at runtime. Difference propagation over bitvectors is standard in dedicated Andersen solvers~\cite{pearce2003andersen,hardekopf2007andersen}; our \code{carried} lifting generalizes that optimization automatically to any unannotated Datalog rule with a column-1 or transposed column-0 pass-through variable. Linear-algebraic Datalog engines such as GraphBLAS~\cite{davis2019graphblas} and GPU relational algebra~\cite{shovon2023gdatalog,sun2025gpudatalog} compile fixed matrix-shaped kernels to SpGEMM, whereas our representation-polymorphic framework integrates seamlessly with arbitrary arities, stratified negation, builtins, aggregates, and optional \code{wgpu} compute dispatch.
 
-\paragraph{Natural extensions.}
-Three extensions follow directly from our formalism:
+\paragraph{Future directions.}
+Three natural directions build on this verified foundation:
 \begin{enumerate}[leftmargin=1.5em,itemsep=1pt,topsep=2pt]
-  \item \textbf{Symmetric column-0 lifting:} Transposing \code{Matrix} when a left-recursive rule carries column~0 (e.g.\ \code{path(X, Z) :- path(X, Y), edge(Y, Z)}) brings word-OR lifting to left-recursive transitive closure.
-  \item \textbf{Two-level row summary masks:} Adding one \code{u64} summary word per 4,096 bits in \code{Matrix} skips zero word blocks during sparse row-ORs.
-  \item \textbf{Mechanized meta-theory:} Theorems~\ref{thm:origin-sound}--\ref{thm:promote} are small, self-contained inductive proofs over finite sets and bit-vectors, making them straightforward candidates for mechanization in Lean~4.
+  \item \textbf{End-to-end mechanized GPU dispatch:} Extending \code{formal/} to verify the batched \code{wgpu} workgroup dispatch and dirty-row commit shaders (\code{src/gpu.wgsl}) against the same \code{BitMatrix} model.
+  \item \textbf{Persistent device-resident incremental updates:} Retaining dense \code{Matrix} buffers in GPU memory across incremental store mutations so repeated interactive queries amortize upload cost to zero.
+  \item \textbf{Adaptive worst-case optimal multi-way joins:} Extending representation polymorphism beyond binary \code{Matrix} and payload-only CSR \code{Grouped} indexes to trie-backed worst-case optimal joins for cyclic $k$-ary rules.
 \end{enumerate}
 
 \bibliographystyle{plain}

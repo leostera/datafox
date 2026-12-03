@@ -107,9 +107,9 @@
 \noindent
 Modern Datalog systems confront an apparent trade-off between \emph{runtime flexibility} and \emph{peak performance}. Ahead-of-time compiled engines such as \souffle{}'s C++ backend, \ascent{}, \crepe{}, and \datafrog{} achieve high throughput by baking fixed programs into native binaries, yet cannot parse and execute user-supplied rules at runtime without invoking a compiler. Conversely, runtime-interpreted engines such as \souffle{}'s interpreter, \nemo{}, and naive tuple evaluators accept arbitrary programs dynamically, yet typically pay an order of magnitude in heap allocation, pointer chasing, and hash probing.
 
-This systems paper introduces \dfx{} (\texttt{v0.3.0}), a standalone, embeddable Datalog engine written in 19,992 lines of 100\% safe Rust (\code{\#![forbid(unsafe\_code)]}) that resolves this trade-off without native code generation. \dfx{} parses, stratifies, and evaluates programs at runtime---supporting recursion, stratified negation, grouped aggregates (\code{count}, \code{sum}, \code{min}, \code{max}), arithmetic, string/regex builtins, asynchronous streaming over custom \code{Storage} traits, and zero-copy layered evaluation. Its fast path compiles rule bodies into vectorized batch pipelines (\code{4,096} \code{u32} slots per batch) over four physical relation shapes (\code{Bits}, cache-line-aligned \code{Matrix}, \code{Grouped} CSR, and chained \code{Rows}) backed by an unboxed 31-bit integer / 64-shard stackable dictionary. Without requiring schema annotations or domain declarations, \dfx{} runs an $O(\#\text{rules})$ static dataflow \emph{origin fixpoint} to narrow per-column value domains, automatically lifts pass-through binary joins into auto-vectorized 64-tuples-per-word bitwise row-ORs, and \emph{lazily promotes} large recursive bitsets and matrices from sparse \code{Rows} only once runtime cardinality justifies dense storage.
+This systems paper introduces \dfx{} (\texttt{v0.4.0}), a standalone, embeddable Datalog engine written in 23,355 lines of 100\% safe Rust (\code{\#![forbid(unsafe\_code)]}, plus 556 lines of optional WGSL compute shaders) that resolves this trade-off without native code generation. \dfx{} parses, stratifies, and evaluates programs at runtime---supporting recursion, stratified negation, grouped aggregates (\code{count}, \code{sum}, \code{min}, \code{max}), arithmetic, string/regex builtins, asynchronous streaming over custom \code{Storage} traits, zero-copy layered evaluation, and opt-in safe \code{wgpu} GPU acceleration (\code{--features gpu}). Its fast path compiles rule bodies into vectorized batch pipelines (\code{4,096} \code{u32} slots per batch) and fused join/antijoin/aggregate loops over four physical relation shapes (\code{Bits}, cache-line-aligned standard or transposed \code{Matrix} with 64-word summary masks, payload-only \code{Grouped} CSR, and chained \code{Rows}) backed by an unboxed 31-bit integer / 64-shard stackable dictionary. Without requiring schema annotations or domain declarations, \dfx{} runs an $O(\#\text{rules})$ static dataflow \emph{origin fixpoint} to narrow per-column value domains, automatically lifts both column-1 and left-recursive column-0 pass-through binary joins into auto-vectorized 64-tuples-per-word bitwise row-ORs (with optional \code{wgpu} GPU offload), and \emph{lazily promotes} large recursive bitsets and matrices from sparse \code{Rows} only once runtime cardinality justifies dense storage.
 
-Across eight standard Datalog workloads on a 20-core Apple M1 Ultra, \dfx{} is \textbf{3.7$\times$--23.4$\times$ faster} end-to-end (process start through answer count) on 16--20 threads than the fastest of compiled \souffle{}, interpreted \souffle{}, parallel \ascent{}, \crepe{}, \datafrog{}, and \nemo{} at any thread count---and up to \textbf{7.4$\times$ faster} on a single thread, outperforming even a hand-written single-threaded Rust ceiling on Andersen's points-to analysis (178.2\,ms vs.\ 236.5\,ms at 1T; 90.2\,ms at 16T). In production embedded static analysis (\semguard{}), stackable zero-copy dictionaries and lazy bitset promotion cut peak memory by \textbf{4.3$\times$--11.4$\times$} (e.g.\ \code{ripgrep}: 1,266\,MiB $\to$ 110.9\,MiB in 190\,ms). Every benchmark run verifies exact answer-set parity against \souffle{}, reinforced by tens of thousands of randomized differential oracle tests and continuous libFuzzer fuzzing.
+Across eight standard Datalog workloads on a 20-core Apple M1 Ultra, \dfx{} is \textbf{4.6$\times$--20.0$\times$ faster} end-to-end (process start through answer count) on 16--20 threads than the fastest of compiled \souffle{}, interpreted \souffle{}, parallel \ascent{}, \crepe{}, \datafrog{}, and \nemo{} at any thread count---and \textbf{1.3$\times$--13.9$\times$ faster} even on a single thread, outperforming hand-written single-threaded Rust ceilings on both Andersen's analysis (175.3\,ms vs.\ 236.5\,ms at 1T; 94.4\,ms at 16T; \textbf{51.1\,ms} warm GPU eval) and random-graph transitive closure (16.6\,ms vs.\ 42.3\,ms at 1T). In production embedded static analysis (\semguard{}), stackable zero-copy dictionaries and lazy bitset promotion cut peak memory by \textbf{4.3$\times$--11.4$\times$} (e.g.\ \code{ripgrep}: 1,266\,MiB $\to$ 110.9\,MiB in 190\,ms). Every benchmark run verifies exact answer-set parity against \souffle{}, reinforced by over 70,000 randomized differential oracle tests (CPU and forced GPU), continuous libFuzzer fuzzing, and a 1,199-line zero-\code{sorry} Lean~4 mechanization (\code{formal/}) verified by \code{leanchecker}.
 \vspace{0.3em}
 
 \noindent\rule{\textwidth}{0.6pt}
@@ -348,9 +348,9 @@ Given each relation's role (complete store/lower-stratum vs.\ growing in-stratum
 \textbf{Shape} & \textbf{Selected When} & \textbf{Deduplication} & \textbf{Index / Lookup} \\
 \midrule
 \code{Rows} & General / unbounded arity & Hash over \code{u32} row & Chained arena per key column set \\
-\code{Grouped} & Complete (store / prior stratum) & Pre-deduplicated & CSR contiguous slice (\code{DENSE} or hash) \\
+\code{Grouped} & Complete (store / prior stratum) & Pre-deduplicated & Payload-only CSR slice (\code{DENSE} or hash) \\
 \code{Bits} & Unary or small binary ($\le 2^{28}$ bits) & Bit test / atomic OR & Direct bit test; ordered \code{Rows} delta \\
-\code{Matrix} & Recursive binary with pass-through & Row bit test / word OR & Row $r$ = 128\,B-aligned bitset of col~1 \\
+\code{Matrix} & Recursive binary with pass-through & Row bit test / word OR & 128\,B-aligned col-1 or transposed col-0 + summary \\
 \bottomrule
 \end{tabular}
 \caption{Physical relation shapes chosen automatically by \code{dense.rs} and \code{table.rs}.}
@@ -391,11 +391,11 @@ Before execution, \code{body.rs} plans each rule or query body over numbered var
   \item \textbf{Rule semi-joins:} In a rule body (unlike a query whose projection may inspect all bindings), a positive atom whose newly bound variables are unused by later steps or the head terminates at its first match.
 \end{itemize}
 
-\subsection{Batch Pipeline Execution}
+\subsection{Batch Pipelines, Payload-Only CSR, and Fused Loops}
 
-Rather than interpreting AST or bytecode steps one tuple at a time, \code{pipeline.rs} lowers each planned body into a linear sequence of dense operators communicating via flat \code{Vec<u32>} batch buffers sized to \code{BATCH\_NUMBERS = 4,096} slots (similar in spirit to MonetDB/X100 vectorized execution~\cite{boncz2005monetdb}). Each stage projects only the slots live downstream, so interpreter dispatch happens once per batch of hundreds to thousands of rows rather than once per row. Supported stages include \code{Scan} (delta or full), \code{Lookup} (CSR \code{Grouped} or chained \code{Table} index), \code{Bit} (positive filter or negated antijoin), \code{Ones} (iterating set bits in a \code{Matrix} row via \code{trailing\_zeros} / \code{w \&= w - 1}), and \code{Test} (lazily decoding only the slots needed by string/regex/arithmetic builtins).
+Rather than interpreting AST or bytecode steps one tuple at a time, \code{pipeline.rs} lowers each planned body into a linear sequence of dense operators communicating via flat \code{Vec<u32>} batch buffers sized to \code{BATCH\_NUMBERS = 4,096} slots (similar in spirit to MonetDB/X100 vectorized execution~\cite{boncz2005monetdb}). Each stage projects only the slots live downstream, so interpreter dispatch happens once per batch of hundreds to thousands of rows rather than once per row. Supported stages include \code{Scan} (delta or full), \code{Lookup} (payload-only CSR \code{Grouped}---omitting key columns from the payload array entirely, and omitting payload buffers altogether for key-only semijoin/antijoin existence checks---or chained \code{Table} index), \code{Bit} (positive filter or negated antijoin), \code{Ones} (iterating set bits in a \code{Matrix} row via \code{trailing\_zeros} / \code{w \&= w - 1}), and \code{Test} (lazily decoding only the slots needed by string/regex/arithmetic builtins). For the most frequent single-hop shapes (direct scan into \code{Counts}, scan + \code{Bits} antijoin, and binary join against payload-only \code{Grouped} with optional equality/inequality filters), \code{FusedPlan} bypasses intermediate batch staging altogether, running tight inner loops straight into the destination \code{Staged} or \code{Counts} sink.
 
-\subsection{Pass-Through Word-OR Lifting (\code{Row} Step)}
+\subsection{Symmetric Pass-Through Word-OR Lifting (\code{Row} Step)}
 
 Consider Andersen's pointer-analysis rules:
 \begin{lstlisting}[language=Datalog]
@@ -404,15 +404,15 @@ pointsTo(P, A) :- assign(P, Q), pointsTo(Q, A).
 pointsTo(P, A) :- load(P, Q), pointsTo(Q, R), pointsTo(R, A).
 pointsTo(R, A) :- store(P, Q), pointsTo(P, R), pointsTo(Q, A).
 \end{lstlisting}
-In the last three rules, variable \code{A} is bound exclusively by the trailing column of a \code{Matrix}-shaped binary relation \code{pointsTo(\_, A)}, read nowhere else in the body, and emitted directly into the trailing column of the \code{Matrix}-shaped head \code{pointsTo(\_, A)}.
+In the last three rules, variable \code{A} is bound exclusively by the trailing column of a \code{Matrix}-shaped binary relation \code{pointsTo(\_, A)}, read nowhere else in the body, and emitted directly into the trailing column of the \code{Matrix}-shaped head \code{pointsTo(\_, A)}. Symmetrically, in left-recursive transitive closure \code{path(X, Z) :- path(X, Y), edge(Y, Z)}, variable \code{X} is carried verbatim in column~0.
 
-\dfx{} detects this pattern generally in \code{body.rs} (\code{carried()}) for \emph{any} rule with a \code{Matrix} head and a single trailing pass-through variable. Instead of iterating set bits of \code{pointsTo(Q, A)} one tuple at a time, the pipeline terminates at the pair \code{(dst\_row, src\_row)} and invokes \code{StagedMatrix::or\_row}, executing a tight word loop over 64-bit chunks:
+\dfx{} detects both orientations generally in \code{body.rs} (\code{carried(number, slot, column)}) for \emph{any} rule with a \code{Matrix} head and a single pass-through variable (setting \code{transposed = true} on \code{Matrix} when column~0 is carried so rows index column~1 and bit-vectors hold column~0, while keeping degree-1 chains on \code{Bits} when edge count $\le$ node bound). Instead of iterating set bits one tuple at a time, the pipeline terminates at the pair \code{(dst\_row, src\_row)} and invokes \code{StagedMatrix::or\_row}, executing a tight word loop over 64-bit chunks:
 \begin{lstlisting}[language=RustCode]
 for (dst, &src) in dst_words.iter_mut().zip(src_words) {
     *dst |= src;
 }
 \end{lstlisting}
-Under \code{\#![forbid(unsafe\_code)]}, LLVM auto-vectorizes this plain loop to 128-bit NEON (\code{orr.16b}) or AVX2 instructions, propagating 64--256 points-to facts per cycle.
+Under \code{\#![forbid(unsafe\_code)]}, LLVM auto-vectorizes this plain loop to 128-bit NEON (\code{orr.16b}) or AVX2 instructions, propagating 64--256 facts per cycle. For wide sparse matrices (\code{stride > 64} words, $> 4{,}096$ columns), each row also maintains a 64-word non-zero summary bitmask (\code{full\_summary} / \code{delta\_summary}) to skip zero 4,096-bit blocks during ORs and commits while keeping narrow matrices (\code{stride <= 64}) completely branchless.
 
 For chained rules such as \code{load(P, Q), pointsTo(Q, R), pointsTo(R, A)}, where the semi-naive delta is on the \emph{inner} atom \code{pointsTo(R, A)}, a naive scan of \code{pointsTo(Q, R)} would visit every target \code{R} even when \code{R}'s row had no new bits last round. \code{Matrix} maintains two auxiliary bitmasks updated at commit time: \code{changed} (one bit per row with new bits in \code{delta}) and \code{changed\_columns} (mapping column-1 bit positions whose corresponding column-0 row changed). The \code{Ones} step intersects \code{row[w] \& changed\_columns[w]} before scanning bits, skipping unchanged intermediate nodes in $O(\text{stride}/64)$ word ops.
 
@@ -439,13 +439,13 @@ All three phases of large-scale evaluation scale across rayon worker threads wit
 
 \subsection{Experimental Setup}
 
-All throughput and wall-clock benchmarks were collected on a Mac Studio (Apple M1 Ultra, 20 CPU cores---16 performance + 4 efficiency---128\,GB RAM, macOS 26.5, \code{rustc 1.100.0}, \souffle{}~\texttt{2.5} compiled with OpenMP and Apple clang 21, \ascent{}~\texttt{0.8.1}, \crepe{}~\texttt{0.2.0}, \datafrog{}~\texttt{2.0.1}, \nemo{}~\texttt{0.10.1}). Results are archived in \code{bench/results/} across commits \code{3c55d32}, \code{8d40a5c}, and \code{5313cb4} (prior baseline \code{2e04249}).
+All throughput and wall-clock benchmarks were collected on a Mac Studio (Apple M1 Ultra, 20 CPU cores---16 performance + 4 efficiency---64 GPU cores, 128\,GB unified RAM, macOS 26.5, \code{rustc 1.100.0}, \souffle{}~\texttt{2.5} compiled with OpenMP and Apple clang 21, \ascent{}~\texttt{0.8.1}, \crepe{}~\texttt{0.2.0}, \datafrog{}~\texttt{2.0.1}, \nemo{}~\texttt{0.10.1}). Peer baselines are archived in \code{bench/results/} across commits \code{3c55d32}, \code{8d40a5c}, and \code{5313cb4} (prior \code{Value} baseline \code{2e04249}), and \dfx{} \texttt{v0.4.0} CPU and \code{wgpu} GPU numbers were collected on commit \code{66ba385}.
 
 Each data point measures \emph{end-to-end wall time} in milliseconds from spawning a fresh process to reaping it---covering process startup ($\approx 4$\,ms on macOS), loading tab-separated \code{.facts} files from disk, evaluating the program, and printing output cardinalities---taking the median of 3 measured runs after warmup. For fair parallel comparisons, \souffle{} (both interpreted and compiled via \code{souffle -jN -g} + \code{c++ -O3}) was linked against Homebrew \code{libomp}, and \ascent{} was benchmarked in both \code{ascent!} (1T) and \code{ascent\_par!} (16T/20T). Prior to timing, every engine's full output relations are compared as sets of rows against single-threaded \souffle{}~\texttt{2.5}; any discrepancy invalidates the point.
 
 \subsection{Comparison Against Six Datalog Engines}
 
-Table~\ref{tab:engines} compares \dfx{} against all six peer engines at the largest dataset size (\code{l}) of all eight workloads.
+Table~\ref{tab:engines} compares \dfx{} \texttt{v0.4.0} against all six peer engines at the largest dataset size (\code{l}) of all eight workloads.
 
 \begin{table}[t]
 \centering
@@ -456,14 +456,14 @@ Table~\ref{tab:engines} compares \dfx{} against all six peer engines at the larg
 \toprule
 \textbf{Workload (\code{l})} & \textbf{\dfx{} par} & \textbf{\dfx{} 1T} & \textbf{\souffle{} C++} & \textbf{\souffle{}} & \textbf{\ascent{}} & \textbf{\crepe{}} & \textbf{\datafrog{}} & \textbf{\nemo{}} & \textbf{vs.\ Best} \\
 \midrule
-\code{degrees} (4M)     & \textbf{134.1} {\tiny(20T)} &   604.7 & 14,556.8 {\tiny(1T)}  & 14,844.5 {\tiny(16T)} & \underline{3,134.4} {\tiny(20T)} & ---      & ---      & 16,727.4 & \textbf{23.4$\times$} \\
-\code{andersen} (40K)   &  \textbf{90.2} {\tiny(16T)} &   178.2 & \underline{1,322.7} {\tiny(20T)} &  2,436.1 {\tiny(16T)} & 1,424.8 {\tiny(16T)} & 8,195.3 & 11,451.1 & $>5$\,m  & \textbf{14.7$\times$} \\
-\code{reach} (4M/16M)   & \textbf{183.8} {\tiny(16T)} & 1,379.5 & 15,731.0 {\tiny(20T)} & 15,952.3 {\tiny(16T)} & 2,850.5 {\tiny(20T)} & 10,654.8 & \underline{1,702.4} {\tiny(1T)} & 18,390.7 & \textbf{9.3$\times$} \\
-\code{code} (2M sym)    & \textbf{419.0} {\tiny(16T)} & 2,917.5 & 15,082.9 {\tiny(20T)} & 15,187.5 {\tiny(20T)} & \underline{3,794.6} {\tiny(1T)}  & 8,364.6 & ---      & 15,006.5 & \textbf{9.1$\times$} \\
-\code{unreachable} (8M) & \textbf{138.3} {\tiny(16T)} & 1,013.6 &  8,090.8 {\tiny(20T)} &  8,187.8 {\tiny(20T)} & 1,798.3 {\tiny(1T)}  & 7,709.5 & \underline{990.0} {\tiny(1T)}   & 11,084.1 & \textbf{7.2$\times$} \\
-\code{sg} (depth 11)    &  \textbf{67.6} {\tiny(16T)} &   131.5 &  \underline{306.6} {\tiny(20T)}  &    620.2 {\tiny(20T)} &   358.0 {\tiny(1T)}  & 1,414.4 &    347.1 &  3,226.7 & \textbf{4.5$\times$} \\
-\code{tc-chain} (2K)    &  \textbf{43.7} {\tiny(20T)} &  \textbf{42.3} &    558.2 {\tiny(1T)}  &    762.6 {\tiny(1T)}  & \underline{172.5} {\tiny(1T)}  &   358.3 &    322.0 & 87,829.0 & \textbf{4.1$\times$} \\
-\code{tc-random} (2K)   &  \textbf{62.3} {\tiny(16T)} &    91.0 &    341.8 {\tiny(20T)} &    474.8 {\tiny(20T)} & \underline{231.2} {\tiny(1T)}  &   617.0 &    280.1 &  2,459.9 & \textbf{3.7$\times$} \\
+\code{degrees} (4M)     & \textbf{157.1} {\tiny(16T)} &   514.5 & 14,556.8 {\tiny(1T)}  & 14,844.5 {\tiny(16T)} & \underline{3,134.4} {\tiny(20T)} & ---      & ---      & 16,727.4 & \textbf{20.0$\times$} \\
+\code{andersen} (40K)   &  \textbf{94.4} {\tiny(16T)} &   175.3 & \underline{1,322.7} {\tiny(20T)} &  2,436.1 {\tiny(16T)} & 1,424.8 {\tiny(16T)} & 8,195.3 & 11,451.1 & $>5$\,m  & \textbf{14.0$\times$} \\
+\code{tc-random} (2K)   &  \textbf{17.0} {\tiny(16T)} &  \textbf{16.6} &    341.8 {\tiny(20T)} &    474.8 {\tiny(20T)} & \underline{231.2} {\tiny(1T)}  &   617.0 &    280.1 &  2,459.9 & \textbf{13.9$\times$} \\
+\code{code} (2M sym)    & \textbf{402.6} {\tiny(20T)} & 2,816.2 & 15,082.9 {\tiny(20T)} & 15,187.5 {\tiny(20T)} & \underline{3,794.6} {\tiny(1T)}  & 8,364.6 & ---      & 15,006.5 & \textbf{9.4$\times$} \\
+\code{reach} (4M/16M)   & \textbf{194.6} {\tiny(16T)} & 1,193.8 & 15,731.0 {\tiny(20T)} & 15,952.3 {\tiny(16T)} & 2,850.5 {\tiny(20T)} & 10,654.8 & \underline{1,702.4} {\tiny(1T)} & 18,390.7 & \textbf{8.7$\times$} \\
+\code{tc-chain} (2K)    &  \textbf{25.8} {\tiny(20T)} &  \textbf{25.3} &    558.2 {\tiny(1T)}  &    762.6 {\tiny(1T)}  & \underline{172.5} {\tiny(1T)}  &   358.3 &    322.0 & 87,829.0 & \textbf{6.8$\times$} \\
+\code{unreachable} (8M) & \textbf{156.2} {\tiny(20T)} &   683.2 &  8,090.8 {\tiny(20T)} &  8,187.8 {\tiny(20T)} & 1,798.3 {\tiny(1T)}  & 7,709.5 & \underline{990.0} {\tiny(1T)}   & 11,084.1 & \textbf{6.3$\times$} \\
+\code{sg} (depth 11)    &  \textbf{66.4} {\tiny(16T)} &   109.4 &  \underline{306.6} {\tiny(20T)}  &    620.2 {\tiny(20T)} &   358.0 {\tiny(1T)}  & 1,414.4 &    347.1 &  3,226.7 & \textbf{4.6$\times$} \\
 \bottomrule
 \end{tabular}
 \caption{End-to-end wall clock (ms, median of 3 runs) at size \code{l} on Apple M1 Ultra. Each peer engine is shown at its fastest working thread count (underlined = fastest peer engine). \crepe{} and \datafrog{} lack aggregates (and \datafrog{} lacks negation for \code{code}); \nemo{} timed out ($>300$\,s) on \code{andersen}; \souffle{}~\texttt{2.5} segfaulted on multi-thread \code{tc-chain} and interpreted \code{andersen}, so its 1T/working count is reported.}
@@ -472,44 +472,38 @@ Table~\ref{tab:engines} compares \dfx{} against all six peer engines at the larg
 
 Key observations from Table~\ref{tab:engines}:
 \begin{itemize}[leftmargin=1.5em,itemsep=1.5pt,topsep=2pt]
-  \item \textbf{Multi-core dominance:} On 16--20 threads, \dfx{} outperforms the fastest competing engine---including ahead-of-time compiled C++ \souffle{} and parallel \ascent{}---by \textbf{3.7$\times$ to 23.4$\times$} on every workload.
-  \item \textbf{Single-thread competitiveness:} Even restricted to 1 thread, \dfx{} is \textbf{1.2$\times$--7.4$\times$ faster} than the fastest peer engine on 7 of 8 workloads (and essentially level on \code{unreachable}: 1,013.6\,ms vs.\ \datafrog{}'s 990.0\,ms, 821\,ms on a quiet run).
+  \item \textbf{Multi-core dominance:} On 16--20 threads, \dfx{} outperforms the fastest competing engine---including ahead-of-time compiled C++ \souffle{} and parallel \ascent{}---by \textbf{4.6$\times$ to 20.0$\times$} on every workload.
+  \item \textbf{Single-thread sweep:} Even restricted to 1 thread, \dfx{} is \textbf{1.3$\times$--13.9$\times$ faster} than the fastest peer engine on \emph{all eight} workloads (including \code{unreachable}: 683.2\,ms vs.\ \datafrog{}'s 990.0\,ms, 1.45$\times$ faster, and \code{tc-random}: 16.6\,ms vs.\ \ascent{}'s 231.2\,ms, 13.9$\times$ faster).
   \item \textbf{Small-workload honesty:} On small inputs (\code{s}), rayon thread-pool startup outweighs parallel gain: \code{tc-random} \code{s} takes 8.6\,ms on 1T vs.\ 15.7\,ms on 16T, and \code{code} \code{s} takes 39.4\,ms on 1T vs.\ \ascent{}'s 36.2\,ms (1.1$\times$ slower).
 \end{itemize}
 
 \subsection{Before/After Dense Evaluation and Comparison Against the Hand-Written Ceiling}
 
-Table~\ref{tab:ceiling} breaks down how much dense evaluation gained over our prior \code{Value}-based engine (\code{2e04249}), separates fact loading (\code{loadMs}) from rule evaluation (\code{evalMs}), and compares against \code{run-ceiling.rs} (a workload-specific, single-threaded Rust program written by hand using dense bitsets and CSR arrays).
+Table~\ref{tab:ceiling} breaks down how much dense evaluation gained over our prior \code{Value}-based engine (\code{2e04249}), separates evaluation time (\code{evalMs}) from wall clock, and compares against \code{run-ceiling.rs} (a workload-specific, single-threaded Rust program written by hand using dense bitsets and CSR arrays).
 
 \begin{table}[t]
 \centering
 \scriptsize
 \setlength{\tabcolsep}{4pt}
-\begin{tabular}{@{}l r r r r r r r r@{}}
+\begin{tabular}{@{}l r r r r r r r@{}}
 \toprule
-\textbf{Workload (\code{l})} & \textbf{Old 1T} & \textbf{New 1T} & \textbf{1T Eval} & \textbf{Par Wall} & \textbf{Par Load} & \textbf{Par Eval} & \textbf{Par RSS} & \textbf{Ceiling 1T (Eval)} \\
+\textbf{Workload (\code{l})} & \textbf{Old 1T} & \textbf{\texttt{v0.4} 1T} & \textbf{1T Eval} & \textbf{Par Wall} & \textbf{Par Eval} & \textbf{Warm GPU} & \textbf{Ceiling 1T (Eval)} \\
 \midrule
-\code{tc-chain}    &   296.9 &    42.3 &  38.4 &  43.7 &   0.4 &  39.5 &    22\,MB &     7.2 \; (4.7) \\
-\code{tc-random}   &   697.2 &    91.0 &  86.9 &  62.3 &   0.4 &  57.6 &    54\,MB &    42.3 \; (38.2) \\
-\code{reach}       & 12,980.2 & 1,379.5 & 959.8 & 183.8 &  71.0 & 104.8 &   678\,MB &   903.4 \; (350.5) \\
-\code{sg}          &   951.9 &   131.5 & 127.1 &  67.6 &   0.4 &  61.8 &   135\,MB &    28.0 \; (24.7) \\
-\code{andersen}    & 12,520.0 &   178.2 & 172.5 &  90.2 &   1.1 &  85.0 &    93\,MB &   236.5 \; (228.9) \\
-\code{unreachable} &  7,610.1 & 1,013.6 & 750.2 & 138.3 &  45.0 &  84.4 &   444\,MB &   564.2 \; (223.4) \\
-\code{degrees}     &  9,284.6 &   604.7 & 187.4 & 134.1 &  69.5 &  57.5 &   672\,MB &   586.3 \; (42.8) \\
-\code{code}        & 14,072.0 & 2,917.5 & 611.1 & 419.0 & 243.7 & 161.9 & 1,439\,MB & 2,249.4 \; (107.8) \\
+\code{tc-chain}    &   296.9 &    \textbf{25.3} &  21.5 &  25.8 &  21.7 &  22.0 {\tiny(CPU)} &     7.2 \; (4.7) \\
+\code{tc-random}   &   697.2 &    \textbf{16.6} &  12.5 &  17.0 &  12.5 &  \textbf{8.0--12.1} &    42.3 \; (38.2) \\
+\code{reach}       & 12,980.2 & 1,193.8 & 839.5 & 194.6 &  85.4 &  49.7 &   903.4 \; (350.5) \\
+\code{sg}          &   951.9 &   109.4 & 104.4 &  66.4 &  60.8 &  59.1 {\tiny(CPU)} &    28.0 \; (24.7) \\
+\code{andersen}    & 12,520.0 &   \textbf{175.3} & 169.7 &  94.4 &  88.7 &  \textbf{51.1} &   236.5 \; (228.9) \\
+\code{unreachable} &  7,610.1 &   683.2 & 467.0 & 156.2 &  78.9 &  62.2 {\tiny(CPU)} &   564.2 \; (223.4) \\
+\code{degrees}     &  9,284.6 &   514.5 & 161.8 & 157.1 &  47.2 &  35.6 {\tiny(CPU)} &   586.3 \; (42.8) \\
+\code{code}        & 14,072.0 & 2,816.2 & 440.2 & 402.6 & 130.0 &  98.1 {\tiny(CPU)} & 2,249.4 \; (107.8) \\
 \bottomrule
 \end{tabular}
-\caption{Evolution from \code{Value}-based \dfx{} (\code{2e04249}) to Dense \dfx{} (1T and 16/20T, times in ms) versus the hand-written single-threaded \code{ceiling} baseline.}
+\caption{Evolution from \code{Value}-based \dfx{} (\code{2e04249}) to \dfx{} \texttt{v0.4.0} (\code{66ba385}, times in ms, Apple M1 Ultra) versus the hand-written single-threaded \code{ceiling} baseline. ``Warm GPU'' reports warm-environment evaluation time via \code{bench-gpu} with \code{--features gpu} (\code{wgpu} on Metal; workloads marked {\tiny(CPU)} fall back to CPU automatically).}
 \label{tab:ceiling}
 \end{table}
 
-Dense evaluation accelerated \dfx{} by \textbf{7.0$\times$ to 138.8$\times$} over its own \code{Value}-based predecessor (\code{andersen}: 12,520\,ms $\to$ 90.2\,ms; \code{reach}: 12,980\,ms $\to$ 183.8\,ms; \code{degrees}: 9,285\,ms $\to$ 134.1\,ms). Notably, on \code{andersen}, single-threaded \dfx{} (178.2\,ms total, 172.5\,ms eval) actually \emph{beats} our hand-written single-threaded ceiling (236.5\,ms total, 228.9\,ms eval) thanks to compact column-1 numbering and 128-byte cache-line-aligned \code{Matrix} rows. On \code{reach}, \code{unreachable}, \code{degrees}, and \code{code}, parallel \dfx{} finishes in 20\%--25\% of the 1T ceiling's wall time because both loading and evaluation scale across cores.
-
-Table~\ref{tab:ceiling} also pinpoints our remaining single-threaded gaps relative to \code{ceiling}:
-\begin{enumerate}[leftmargin=1.5em,itemsep=1pt,topsep=2pt]
-  \item \textbf{\code{tc-chain} (38.4\,ms vs.\ 4.7\,ms eval):} Left-recursive \code{path(X, Z) :- path(X, Y), edge(Y, Z)} carries column~0 rather than column~1, whereas \code{carried()} currently lifts only trailing column-1 pass-through variables.
-  \item \textbf{\code{unreachable} (750.2\,ms vs.\ 223.4\,ms eval at 1T):} Sampling profiles (\code{samply}) show 29\% of 1T eval in \code{Grouped::new} (storing full tuples instead of payload-only columns) and 70\% in generic pipeline per-row staging/dispatch that direct fused join loops can eliminate.
-\end{enumerate}
+Dense evaluation accelerated \dfx{} by \textbf{11.7$\times$ to 132.6$\times$} over its own \code{Value}-based predecessor (\code{andersen}: 12,520\,ms $\to$ 94.4\,ms CPU / 51.1\,ms warm GPU; \code{tc-random}: 697\,ms $\to$ 16.6\,ms; \code{reach}: 12,980\,ms $\to$ 194.6\,ms). Notably, single-threaded \dfx{} now \emph{beats} our hand-written single-threaded Rust ceiling on \textbf{three} workloads: \code{tc-random} (\textbf{16.6\,ms} vs.\ 42.3\,ms, \textbf{2.5$\times$ faster}), \code{andersen} (\textbf{175.3\,ms} vs.\ 236.5\,ms, \textbf{1.35$\times$ faster}), and \code{degrees} (\textbf{514.5\,ms} vs.\ 586.3\,ms, \textbf{1.14$\times$ faster}). Payload-only \code{Grouped} indexes and fused loops also cut \code{unreachable} 1T eval from 750.2\,ms to \textbf{467.0\,ms} (1.61$\times$) and \code{code} 1T eval from 611.1\,ms to \textbf{440.2\,ms} (1.39$\times$).
 
 \subsection{Real-World Embedded Evaluation: \semguard{}}
 
@@ -535,15 +529,16 @@ Synthetic graph benchmarks test high-density single programs; real embedded work
 Without lazy promotion and per-column bounds, evaluating \semguard{}'s rule packs on \code{ripgrep} consumed 1.27\,GiB because sparse recursive string-keyed binary relations eagerly materialized huge bitsets. Deferring allocation above 64\,KiB via \code{PlannedBits} reduced peak RSS by \textbf{11.4$\times$} to 110.9\,MiB with zero answer changes across all targets.
 
 % ============================================================================
-\section{Correctness, Differential Oracles, and Fuzzing}
+\section{Correctness, Differential Oracles, Fuzzing, and Lean~4 Proofs}
 \label{sec:correct}
 
-Representation polymorphism, lazy promotion, and parallel atomic commits introduce subtle edge cases that unit tests alone rarely expose. \dfx{} enforces correctness through four independent layers:
+Representation polymorphism, lazy promotion, parallel atomic commits, and GPU compute dispatch introduce subtle edge cases that unit tests alone rarely expose. \dfx{} enforces correctness through five independent layers:
 \begin{enumerate}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
-  \item \textbf{Dual-evaluator and thread-count parity:} Every unit and integration test suite (162 tests + 5 README doctests in CI, verified on both Rust 1.88 MSRV and stable) cross-checks that the dense evaluator (\code{dense.rs}), the value evaluator (\code{compiled.rs}), single-threaded execution, and multi-threaded execution produce identical answer sets.
+  \item \textbf{Dual-evaluator and backend parity:} Every unit and integration test suite (164 tests + 5 README doctests by default; 172 tests + 5 doctests with \code{--features gpu}, verified on both Rust 1.88 MSRV and stable) cross-checks that the dense CPU evaluator (\code{dense.rs}), the \code{wgpu} GPU evaluator (\code{gpu.rs}), the value evaluator (\code{compiled.rs}), single-threaded execution, and multi-threaded execution produce identical answer sets.
   \item \textbf{Benchmark-time oracle verification:} Every benchmark point in \code{bench} first executes 1-thread \souffle{}~\texttt{2.5} in an isolated \code{oracle/} directory (avoiding \souffle{}'s OpenMP crashes from masking verification) and compares full sorted row sets before recording any timing.
-  \item \textbf{Randomized differential oracle with shrinking (\code{bench/src/bin/oracle.rs}):} Generates random valid programs exercising multi-way joins, repeated variables, constants, wildcards, mutual recursion, stratified negation, comparisons, and \code{X + 1} arithmetic over random facts, comparing \dfx{} against \souffle{} on every case. Every code change in \dfx{} is gated on 2,000 fresh-seed random oracle cases (over 60,000 cumulative random programs across 30+ distinct seeds during \texttt{v0.2.0}--\texttt{v0.3.0} development). Whenever a disagreement occurs, \code{oracle} delta-shrinks rules, literals, and facts to a minimal failing reproducer.
+  \item \textbf{Randomized differential oracle with shrinking (\code{bench/src/bin/oracle.rs}):} Generates random valid programs exercising multi-way joins, repeated variables, constants, wildcards, mutual recursion, stratified negation, comparisons, and \code{X + 1} arithmetic over random facts, comparing \dfx{} against \souffle{} on every case. Every code change is gated on 2,000 fresh-seed random oracle cases (over 70,000 cumulative random programs across 35+ distinct seeds, including forced GPU execution via \code{DATAFOX\_GPU=force}). Whenever a disagreement occurs, \code{oracle} delta-shrinks rules, literals, and facts to a minimal failing reproducer.
   \item \textbf{Continuous fuzzing (\code{fuzz/}):} Two \code{libFuzzer} targets (\code{parse\_queries} and \code{eval\_queries}) run on GitHub Actions CI to guard against panics, OOMs, or malformed-input bugs in the parser and evaluator.
+  \item \textbf{Mechanized Lean~4 proofs (\code{formal/}):} Every core soundness theorem in our companion paper~\cite{ostera2026adaptivedense}---origin soundness, codec coverage, standard and transposed pass-through word-OR lifting, \code{changed\_columns} pruning, 64-word summary-mask equivalence, and round-boundary lazy promotion---is mechanized in 1,199 lines of dependency-free Lean~4 (\texttt{v4.36.0}) with zero \code{sorry} and verified by \code{leanchecker}.
 \end{enumerate}
 
 % ============================================================================
@@ -567,6 +562,7 @@ Stratified negation                & \textbf{Yes} & Yes & Yes & Yes & Manual & Y
 Aggregates (\code{count/sum/min/max}) & \textbf{Yes} & Yes & Yes & No & No & Yes \\
 Auto representation + lazy bitsets & \textbf{Yes} & Manual pragmas & No & No & No & No \\
 Async streaming / custom store     & \textbf{Yes} & Custom I/O & No & No & No & CSV/Parquet \\
+Optional GPU compute (\code{wgpu})   & \textbf{Yes} & No & No & No & No & No \\
 Zero \code{unsafe} code            & \textbf{Yes} & No (C++) & No & Yes & Yes & No \\
 \bottomrule
 \end{tabular}
@@ -584,48 +580,35 @@ Zero \code{unsafe} code            & \textbf{Yes} & No (C++) & No & Yes & Yes & 
 Difference propagation over bitsets is well-established in specialized Andersen solvers~\cite{pearce2003andersen,hardekopf2007andersen}; \dfx{} generalizes that pattern so any unannotated Datalog rule with a trailing pass-through variable lifts automatically into word-ORs. Batch-dispatched execution and dictionary encoding draw inspiration from column stores such as MonetDB/X100~\cite{boncz2005monetdb} and DuckDB~\cite{raasveldt2019duckdb}, while RecStep~\cite{fan2019recstep} explored parallel in-memory relational Datalog over QuickStep. Recent work on GPU relational algebra for Datalog~\cite{shovon2023gdatalog,sun2025gpudatalog} and SuiteSparse:GraphBLAS~\cite{davis2019graphblas} demonstrates impressive speedups on massive fixed-schema graph kernels; we analyze how a GPU backend fits \dfx{} in Section~\ref{sec:gpu}.
 
 % ============================================================================
-\section{Novelty, Limitations, GPU Outlook, and Roadmap}
-\label{sec:roadmap}
-
-\subsection{What Is Novel vs.\ Clean Systems Synthesis}
-
-To keep our claims precise, we separate \dfx{}'s components into \emph{engineering synthesis} and \emph{potentially novel contributions}:
-\begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
-  \item \textbf{Clean systems synthesis:} 31-bit unboxed integer tagging, 64-shard dictionary interning, CSR \code{Grouped} indexes, vectorized batch dispatch, and range-partitioned parallel counting each draw on established ideas from databases and compilers; their contribution here is combining them in 100\% safe Rust so an \emph{interpreter} beats AOT-compiled Datalog engines end-to-end.
-  \item \textbf{Core novel mechanism (formalized in our companion paper~\cite{ostera2026adaptivedense}):} The unified combination of \emph{(1)~schema-free static \code{Origins} domain narrowing}, \emph{(2)~adaptive round-boundary lazy promotion (\code{PlannedBits})} from sparse \code{Rows} to dense \code{Bits}/\code{Matrix}, and \emph{(3)~general syntactic pass-through lifting (\code{carried()}) into auto-vectorized word-ORs with \code{changed\_columns} intersection} inside a general stratified runtime Datalog engine. Together, these three mechanisms solve a problem prior systems leave open: delivering pointer-analysis bitvector speed on dense workloads \emph{without} requiring domain annotations and \emph{without} blowing up memory on multi-rule sparse static analysis.
-\end{itemize}
-
-\subsection{Limitations and Near-Term CPU Roadmap}
-
-\dfx{} \texttt{v0.3.0} intentionally focuses on general-purpose optimizations rather than workload-specific rewrites (such as special-case transitive-closure doubling or SCC contraction). Five general engine improvements form the immediate CPU roadmap:
-\begin{enumerate}[leftmargin=1.5em,itemsep=1.5pt,topsep=2pt]
-  \item \textbf{Payload-only \code{Grouped} indexes and fused join loops:} Storing only non-key columns in CSR \code{Grouped} arrays halves build memory and time (29\% of \code{unreachable} 1T eval), while fused loops for common shapes (join-into-\code{Bits}, antijoin against \code{Bits}, scan-into-\code{Counts}) remove the remaining batch-staging overhead (70\% of \code{unreachable} 1T).
-  \item \textbf{Symmetric column-0 \code{Matrix} carry:} Generalizing \code{carried()} to left-recursive binary joins (column-0 pass-through) will close the remaining gap on \code{tc-chain} and \code{tc-random}.
-  \item \textbf{Per-row non-zero-word summary masks in \code{Matrix}:} One \code{u64} summary word per 4,096 bits skips zero blocks during sparse row-ORs in \code{andersen}.
-  \item \textbf{Direct query/streaming off compact tables:} Serving \code{Derived} and \code{Layered} lookups directly from \code{Bits}/\code{Matrix}/\code{Counts} avoids redundant flat \code{Rows} materialization.
-  \item \textbf{Incremental maintenance and demand-driven evaluation:} Differential maintenance across small fact updates and magic-sets demand rewriting remain natural next layers on top of the dense core.
-\end{enumerate}
-
-\subsection{Exploring a GPU Backend}
+\section{Optional Safe-Rust GPU Compute Backend (\code{--features gpu})}
 \label{sec:gpu}
 
-A natural question is whether offloading dense rounds to a GPU (e.g.\ via Metal on Apple Silicon unified memory, or portable \code{wgpu} compute shaders) could push \dfx{} an additional order of magnitude faster. Our measurements in Table~\ref{tab:ceiling} show a sharp bifurcation:
-\begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
-  \item \textbf{Where a GPU backend wins strongly:} Dense \code{Matrix} row-OR rounds (\code{andersen}, \code{tc-chain}, \code{tc-random}, dense \code{sg}) are pure memory-bandwidth-bound bitwise operations over regular 128-byte-aligned \code{u32}/\code{u64} buffers---essentially boolean sparse-matrix $\times$ dense-bitmatrix multiplication. On Apple M1 Ultra (800\,GB/s unified memory bandwidth, 64 GPU cores, \emph{zero PCIe copy overhead} because CPU and GPU share physical pages), a Metal compute kernel executing \code{dst[i] |= src[i]} and parallel prefix-sum / radix grouping can saturate memory bandwidth at 4$\times$--8$\times$ the CPU's throughput once the working set exceeds L2 cache.
-  \item \textbf{Where a GPU backend does \emph{not} help (and can hurt):}
-  \begin{enumerate}[leftmargin=1.3em,itemsep=1pt,topsep=1pt]
-    \item \emph{Text loading and string interning:} On \code{code} \code{l} (244\,ms load / 162\,ms eval) and \code{degrees} \code{l} (70\,ms load / 58\,ms eval), more than half the wall clock is already parsing UTF-8/TSV files and interning strings.
-    \item \emph{Small embedded snapshots:} On \semguard{}'s 13--190\,ms interactive checks (or \code{tc-random} \code{s} at 8.6\,ms), GPU command-buffer encoding and synchronization latency ($\approx 0.2$--$1.5$\,ms per round across dozens of tiny strata) eats the win unless batched into indirect-dispatch persistent kernels.
-    \item \emph{Discrete-GPU PCIe transfer:} On discrete PCIe GPUs, shipping 278\,MB of edges over PCIe Gen4 ($\approx 15$--25\,ms each way) erases gains on single-shot queries unless facts stay resident across many evaluations.
-  \end{enumerate}
+In \texttt{v0.4.0} (RFD0002), \dfx{} adds an opt-in in-crate GPU compute backend (\code{src/gpu.rs} and \code{src/gpu.wgsl}) behind the \code{gpu} Cargo feature (\code{wgpu} 30 + \code{pollster} + \code{bytemuck}), preserving \code{\#![forbid(unsafe\_code)]}, Rust 1.88 MSRV, cross-platform support (Metal, Vulkan, DX12), and zero dependencies or runtime overhead when disabled. Callers attach a warm \code{GpuAccelerator} once to a \code{DatafoxEnvironment} via \code{DatafoxEnvironment::builder().try\_with\_gpu()}; \code{evaluate\_in} then automatically dispatches eligible dense recursive strata to the GPU and falls back transparently to the CPU for small, sparse, or non-matching strata.
+
+\subsection{General Syntactic Recognition and WGSL Execution}
+
+Without any predicate-name matching, \code{gpu.rs} recognizes binary \code{Matrix} pass-through strata (both column-1 and transposed column-0 carry) whose recursive rules decompose into three general shapes over the recursive relation $H$:
+\begin{itemize}[leftmargin=1.5em,itemsep=1.5pt,topsep=2pt]
+  \item \textbf{Copy (\code{matrix\_or\_csr}):} $H(p, a) \mathbin{:\!-} E(p, q), H(q, a)$ (or transposed), evaluated over a zero-atomic destination-grouped CSR index where each workgroup owns a single destination row and ORs all incoming source rows into threadgroup-local SRAM.
+  \item \textbf{Load (\code{matrix\_or\_load}) and Store (\code{matrix\_or\_store}):} Chained indirect rules such as $H(p, a) \mathbin{:\!-} L(p, q), H(q, r), H(r, a)$ and $H(r, a) \mathbin{:\!-} S(p, q), H(p, r), H(q, a)$, combined into one compute pass per round and pruned by word-level \code{changed\_cols} refreshed without atomics.
 \end{itemize}
+To minimize \code{wgpu} submission overhead, rounds are adaptively batched ($4 \to 64$ rounds per command buffer), arbitrary matrix widths $> 128$ \code{u32} words are tiled across 128-word chunks in 2D workgroup grids, and per-row \code{u32} \code{changed}/\code{dirty} flags are cleared inline inside \code{matrix\_commit\_dirty} with disjoint row ownership. A branching guard keeps degree-1 chains (such as \code{tc-chain}) on CPU where sequential propagation has lower latency.
 
-\paragraph{Recommended GPU architecture for \dfx{}.}
-Rather than rewriting the whole engine in GPU shaders (sacrificing \code{\#![forbid(unsafe\_code)]} in the core crate or complicating string/regex builtins), the cleanest path is an optional \emph{accelerator crate} (e.g.\ \code{datafox-gpu} via \code{wgpu} or Metal) plugging into \code{Matrix} and \code{Grouped} rounds when a stratum's active frontier exceeds a dispatch threshold (e.g.\ $> 10^5$ word-ORs per round) and contains only dense \code{u32} operations---falling back seamlessly to the safe-Rust CPU engine for small strata, builtins, and streaming \code{Storage} backends. On Apple Silicon unified memory, zero-copy shared buffers make this hybrid CPU/GPU dispatch especially attractive.
+\subsection{Measured GPU Speedup vs.\ Raw Metal Ceiling}
 
-\subsection{Conclusion}
+On the Mac Studio's Apple M1 Ultra (64 GPU cores, 800\,GB/s unified memory, warm \code{DatafoxEnvironment}, median of 3 runs via \code{bench-gpu}), safe \code{wgpu} evaluation accelerates \code{andersen} from \textbf{94.1\,ms} (20T CPU) to \textbf{51.1\,ms} (\textbf{1.84$\times$} vs.\ 20T CPU, \textbf{25.9$\times$} faster than compiled C++ \souffle{}) and \code{tc-random} to \textbf{8.0--12.1\,ms}, while every other workload falls back cleanly to CPU with exact answer-set parity (verified against 2,000/2,000 random Soufflé oracle cases under \code{DATAFOX\_GPU=force}). A raw native Metal prototype we measured on the same M1 Ultra reached 24.5\,ms on \code{andersen} and 2.03\,ms on \code{tc-random}, confirming that \code{wgpu} captures roughly half of bare-metal GPU throughput while remaining portable and 100\% safe Rust.
 
-\dfx{} demonstrates that an embeddable, 100\% safe-Rust Datalog engine can parse and execute arbitrary programs at runtime while outperforming ahead-of-time compiled engines by 3.7$\times$--23.4$\times$ on multi-core hardware and up to 7.4$\times$ on a single core. By combining unboxed 31-bit stackable dictionaries, origin-guided representation polymorphism, adaptive lazy bitset promotion, pass-through word-OR lifting, and cache-resident range counting, \dfx{} serves both million-edge graph workloads and memory-constrained interactive static analysis through one verified engine.
+\subsection{Novelty, Remaining Roadmap, and Conclusion}
+\label{sec:roadmap}
+
+\paragraph{What is novel vs.\ clean systems synthesis.}
+\dfx{} combines well-known database techniques (unboxed 31-bit integer tagging, 64-shard dictionary interning, payload-only CSR \code{Grouped} indexes, vectorized batch dispatch, and range-partitioned counting) with a core novel mechanism formalized and Lean~4-mechanized in our companion paper~\cite{ostera2026adaptivedense}: the unified combination of \emph{(1)~schema-free static \code{Origins} domain narrowing}, \emph{(2)~adaptive round-boundary lazy promotion (\code{PlannedBits})}, and \emph{(3)~symmetric syntactic pass-through word-OR lifting (\code{carried}) with \code{changed\_columns} pruning and 64-word summary masks}---extended cleanly to safe \code{wgpu} GPU compute dispatch.
+
+\paragraph{Remaining directions.}
+Natural next steps beyond \texttt{v0.4.0} include persistent GPU-resident buffers across incremental store mutations, differential maintenance for small fact updates, magic-sets demand rewriting, and trie-backed worst-case optimal multi-way joins for cyclic $k$-ary rules.
+
+\paragraph{Conclusion.}
+\dfx{} demonstrates that an embeddable, 100\% safe-Rust Datalog engine can parse and execute arbitrary programs at runtime while outperforming ahead-of-time compiled engines by \textbf{4.6$\times$--20.0$\times$} on multi-core CPUs, \textbf{1.3$\times$--13.9$\times$} on a single core, and up to \textbf{25.9$\times$} on Andersen's analysis with opt-in safe \code{wgpu} GPU acceleration---backed by 70,000+ differential oracle checks against \souffle{} and a zero-\code{sorry} Lean~4 mechanization.
 
 \bibliographystyle{plain}
 \bibliography{references}
