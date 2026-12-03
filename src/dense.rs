@@ -792,6 +792,11 @@ impl StoreRelations<'_> {
 /// cores could share them out.
 const PARALLEL_ROWS: usize = 4096;
 
+/// The fewest rows a run of a head kept by hash or as bits reads first, or the last round
+/// added, for cores to share it: their rows are found in the relation's parts and staged
+/// part by part after, which costs more than finding a few thousand rows on one core.
+const PARALLEL_FOUND_ROWS: usize = 1 << 15;
+
 /// The fewest rows a core reads at once, of a run that more than one shares.
 const BLOCK_ROWS: usize = 8;
 
@@ -1777,7 +1782,11 @@ impl Evaluation<'_> {
                 let mut row = Vec::with_capacity(head.len());
                 let delta = context.delta.len();
                 let parts = pipeline.first_scan(&context);
-                let Some(blocks) = parts.clone().and_then(|first| blocks(first, delta)) else {
+                let Some(blocks) = parts
+                    .clone()
+                    .filter(|first| first.len().max(delta) >= PARALLEL_FOUND_ROWS)
+                    .and_then(|first| blocks(first, delta))
+                else {
                     if let (Some(fused), Some(first)) = (fused, parts) {
                         pipeline.run_fused_part(fused, &context, first, &mut |row| {
                             staged.stage(table, row);
