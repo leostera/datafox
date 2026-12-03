@@ -20,16 +20,26 @@ struct Edge {
     v: u32,
 }
 
+// The most words of chunk bits a row has: rows of up to 8 * 32 chunks of `WG_SIZE` words.
+const MAX_CHUNK_WORDS: u32 = 8u;
+
+// A row's sparse delta length when it has none: it's read whole.
+const SPARSE_DENSE: u32 = 0xffffffffu;
+// A row's delta is kept sparse while at most this fraction of its words are nonzero.
+const SPARSE_FRACTION: u32 = 8u;
+
 struct MatrixParams {
     num_rows: u32,
     num_cols: u32,
     stride: u32,
     num_items: u32,
-    // A row's chunks of `WG_SIZE` words: `delta_chunks` has a flag for each, nonzero
-    // when that chunk of the row's delta has a bit, so kernels skip reading empty ones.
+    // A row's chunks of `WG_SIZE` words, and the words of `delta_chunks` a row has: a bit
+    // for each chunk, set when that chunk of the row's delta has a bit, so kernels skip
+    // reading empty ones.
     num_chunks: u32,
-    _pad0: u32,
-    _pad1: u32,
+    chunk_words: u32,
+    // The (word, bits) pairs `sparse` holds a round.
+    sparse_capacity: u32,
     _pad2: u32,
 }
 
@@ -88,7 +98,8 @@ fn matrix_or_csr(
         var acc = 0u;
         for (var e = start; e < end; e = e + 1u) {
             let v = csr_sources[e];
-            if (csr_delta_chunks[v * csr_params.num_chunks + chunk] != 0u) {
+            let flags = csr_delta_chunks[v * csr_params.chunk_words + (chunk >> 5u)];
+            if ((flags & (1u << (chunk & 31u))) != 0u) {
                 acc = acc | csr_delta[v * csr_params.stride + w];
             }
         }
@@ -126,6 +137,22 @@ fn matrix_or_csr(
 @group(0) @binding(7) var<storage, read_write> ld_dirty: array<atomic<u32>>;
 @group(0) @binding(8) var<uniform> ld_params: MatrixParams;
 @group(0) @binding(9) var<storage, read> ld_delta_chunks: array<u32>;
+@group(0) @binding(10) var<storage, read> ld_sparse: array<u32>;
+@group(0) @binding(11) var<storage, read> ld_sparse_at: array<u32>;
+@group(0) @binding(12) var<storage, read> ld_sparse_len: array<u32>;
+
+fn ld_delta_chunk(row: u32, chunk: u32) -> bool {
+    let flags = ld_delta_chunks[row * ld_params.chunk_words + (chunk >> 5u)];
+    return (flags & (1u << (chunk & 31u))) != 0u;
+}
+
+// Rows of more than one chunk and up to this many words accumulate a load's output in
+// workgroup memory, so each source row is found once rather than once a chunk: full rows
+// into `wg_ld_own`, each thread its words `tid, tid + WG_SIZE, ...`, and sparse deltas,
+// scattered, into `wg_ld_acc`.
+const LD_ACC_WORDS: u32 = 2048u;
+var<workgroup> wg_ld_own: array<u32, 2048>;
+var<workgroup> wg_ld_acc: array<atomic<u32>, 2048>;
 
 var<workgroup> wg_ld_mask: array<u32, 128>;
 var<workgroup> wg_ld_nz: array<u32, 128>;
@@ -155,6 +182,129 @@ fn matrix_or_load(
     }
     let q_changed = workgroupUniformLoad(&wg_ld_q_changed) != 0u;
 
+    if (stride > WG_SIZE && stride <= LD_ACC_WORDS) {
+        for (var w = tid; w < stride; w = w + WG_SIZE) {
+            wg_ld_own[w] = 0u;
+            atomicStore(&wg_ld_acc[w], 0u);
+        }
+        workgroupBarrier();
+        // Mode (a): delta(Q, R) -> full(R, *)
+        if (q_changed) {
+            for (var mask_base = 0u; mask_base < stride; mask_base = mask_base + WG_SIZE) {
+                if (!ld_delta_chunk(e.v, mask_base / WG_SIZE)) {
+                    continue;
+                }
+                if (tid == 0u) {
+                    atomicStore(&wg_ld_cnt, 0u);
+                }
+                workgroupBarrier();
+                let mw = mask_base + tid;
+                var m = 0u;
+                if (mw < stride) {
+                    m = ld_delta[q_off + mw];
+                }
+                wg_ld_mask[tid] = m;
+                if (m != 0u) {
+                    let pos = atomicAdd(&wg_ld_cnt, 1u);
+                    wg_ld_nz[pos] = tid;
+                }
+                workgroupBarrier();
+                let nz = atomicLoad(&wg_ld_cnt);
+                for (var i = 0u; i < nz; i = i + 1u) {
+                    let local_rw = wg_ld_nz[i];
+                    var bits = wg_ld_mask[local_rw];
+                    let rw = mask_base + local_rw;
+                    while (bits != 0u) {
+                        let b = countTrailingZeros(bits);
+                        bits = bits & (bits - 1u);
+                        let col = (rw << 5u) | b;
+                        if (col < ld_params.num_cols) {
+                            let r = ld_col_to_row[col];
+                            if (r != NO_ROW) {
+                                for (var w = tid; w < stride; w = w + WG_SIZE) {
+                                    wg_ld_own[w] = wg_ld_own[w] | ld_full[r * stride + w];
+                                }
+                            }
+                        }
+                    }
+                }
+                workgroupBarrier();
+            }
+        }
+        // Mode (b): (full(Q, R) & changed_cols(R)) -> delta(R, *), its nonempty chunks only
+        for (var mask_base = 0u; mask_base < stride; mask_base = mask_base + WG_SIZE) {
+            if (tid == 0u) {
+                atomicStore(&wg_ld_cnt, 0u);
+            }
+            workgroupBarrier();
+            let mw = mask_base + tid;
+            var m = 0u;
+            if (mw < stride) {
+                let cc = ld_changed_cols[mw];
+                if (cc != 0u) {
+                    m = ld_full[q_off + mw] & cc;
+                }
+            }
+            wg_ld_mask[tid] = m;
+            if (m != 0u) {
+                let pos = atomicAdd(&wg_ld_cnt, 1u);
+                wg_ld_nz[pos] = tid;
+            }
+            workgroupBarrier();
+            let nz = atomicLoad(&wg_ld_cnt);
+            for (var i = 0u; i < nz; i = i + 1u) {
+                let local_rw = wg_ld_nz[i];
+                var bits = wg_ld_mask[local_rw];
+                let rw = mask_base + local_rw;
+                while (bits != 0u) {
+                    let b = countTrailingZeros(bits);
+                    bits = bits & (bits - 1u);
+                    let col = (rw << 5u) | b;
+                    if (col < ld_params.num_cols) {
+                        let r = ld_col_to_row[col];
+                        let len = select(0u, ld_sparse_len[r], r != NO_ROW);
+                        if (r != NO_ROW && len != SPARSE_DENSE) {
+                            let at = ld_sparse_at[r];
+                            for (var i = tid; i < len; i = i + WG_SIZE) {
+                                let pair = 2u * (at + i);
+                                atomicOr(&wg_ld_acc[ld_sparse[pair]], ld_sparse[pair + 1u]);
+                            }
+                        } else if (r != NO_ROW) {
+                            for (var cw = 0u; cw < ld_params.chunk_words; cw = cw + 1u) {
+                                var flags = ld_delta_chunks[r * ld_params.chunk_words + cw];
+                                while (flags != 0u) {
+                                    let k = countTrailingZeros(flags) + (cw << 5u);
+                                    flags = flags & (flags - 1u);
+                                    let w = k * WG_SIZE + tid;
+                                    if (w < stride) {
+                                        wg_ld_own[w] = wg_ld_own[w] | ld_delta[r * stride + w];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            workgroupBarrier();
+        }
+        var wrote = false;
+        for (var w = tid; w < stride; w = w + WG_SIZE) {
+            let acc = wg_ld_own[w] | atomicLoad(&wg_ld_acc[w]);
+            if (acc != 0u) {
+                atomicOr(&ld_staged[p_off + w], acc);
+                wrote = true;
+            }
+        }
+        if (wrote) {
+            atomicStore(&wg_ld_wrote, 1u);
+        }
+        workgroupBarrier();
+        if (tid == 0u && atomicLoad(&wg_ld_wrote) != 0u) {
+            atomicStore(&ld_dirty[e.u], 1u);
+        }
+        return;
+    }
+
     for (var out_base = 0u; out_base < stride; out_base = out_base + WG_SIZE) {
         let w = out_base + tid;
         let active_w = w < stride;
@@ -163,7 +313,7 @@ fn matrix_or_load(
         // Mode (a): delta(Q, R) -> full(R, w)
         if (q_changed) {
             for (var mask_base = 0u; mask_base < stride; mask_base = mask_base + WG_SIZE) {
-                if (ld_delta_chunks[e.v * ld_params.num_chunks + mask_base / WG_SIZE] == 0u) {
+                if (!ld_delta_chunk(e.v, mask_base / WG_SIZE)) {
                     continue;
                 }
                 if (tid == 0u) {
@@ -238,7 +388,7 @@ fn matrix_or_load(
                     if (col < ld_params.num_cols) {
                         let r = ld_col_to_row[col];
                         if (r != NO_ROW && active_w
-                            && ld_delta_chunks[r * ld_params.num_chunks + out_base / WG_SIZE] != 0u) {
+                            && ld_delta_chunk(r, out_base / WG_SIZE)) {
                             acc = acc | ld_delta[r * stride + w];
                         }
                     }
@@ -500,7 +650,8 @@ fn matrix_bilinear_csr(
             let chunk = w / WG_SIZE;
             for (var e = l_start; e < l_end; e = e + 1u) {
                 let src = bl_left_sources[e];
-                if (bl_delta_chunks[src * bl_params.num_chunks + chunk] != 0u) {
+                let flags = bl_delta_chunks[src * bl_params.chunk_words + (chunk >> 5u)];
+                if ((flags & (1u << (chunk & 31u))) != 0u) {
                     acc = acc | bl_delta[src * stride + w];
                 }
             }
@@ -585,8 +736,16 @@ fn matrix_bilinear_csr(
 @group(0) @binding(6) var<storage, read_write> cm_round_new: array<atomic<u32>>;
 @group(0) @binding(7) var<uniform> cm_params: MatrixParams;
 @group(0) @binding(8) var<storage, read_write> cm_delta_chunks: array<u32>;
+@group(0) @binding(9) var<storage, read_write> cm_sparse: array<u32>;
+@group(0) @binding(10) var<storage, read_write> cm_sparse_at: array<u32>;
+@group(0) @binding(11) var<storage, read_write> cm_sparse_len: array<u32>;
+@group(0) @binding(12) var<storage, read_write> cm_sparse_cursor: array<atomic<u32>>;
 
 var<workgroup> wg_cm_mode: u32;
+var<workgroup> wg_cm_chunks: array<atomic<u32>, 8>;
+var<workgroup> wg_cm_nonzero: atomic<u32>;
+var<workgroup> wg_cm_written: atomic<u32>;
+var<workgroup> wg_cm_base: u32;
 var<workgroup> wg_cm_sums: array<u32, 128>;
 
 @compute @workgroup_size(128)
@@ -617,18 +776,29 @@ fn matrix_commit_dirty(
     }
 
     let off = row * cm_params.stride;
-    let chunks_off = row * cm_params.num_chunks;
-    for (var k = tid; k < cm_params.num_chunks; k = k + WG_SIZE) {
-        cm_delta_chunks[chunks_off + k] = 0u;
-    }
+    let chunks_off = row * cm_params.chunk_words;
     if (mode == 1u) {
+        if (tid == 0u) {
+            cm_sparse_len[row] = 0u;
+        }
+        for (var k = tid; k < cm_params.chunk_words; k = k + WG_SIZE) {
+            cm_delta_chunks[chunks_off + k] = 0u;
+        }
         for (var w = tid; w < cm_params.stride; w = w + WG_SIZE) {
             cm_delta[off + w] = 0u;
         }
         return;
     }
-    storageBarrier();
+    for (var k = tid; k < MAX_CHUNK_WORDS; k = k + WG_SIZE) {
+        atomicStore(&wg_cm_chunks[k], 0u);
+    }
+    if (tid == 0u) {
+        atomicStore(&wg_cm_nonzero, 0u);
+        atomicStore(&wg_cm_written, 0u);
+    }
+    workgroupBarrier();
 
+    var local_nonzero = 0u;
     var local_new = 0u;
     var chunk = 0u;
     for (var w = tid; w < cm_params.stride; w = w + WG_SIZE) {
@@ -640,9 +810,44 @@ fn matrix_commit_dirty(
         if (nw != 0u) {
             cm_full[off + w] = fl | nw;
             local_new = local_new + countOneBits(nw);
-            cm_delta_chunks[chunks_off + chunk] = 1u;
+            local_nonzero = local_nonzero + 1u;
+            atomicOr(&wg_cm_chunks[chunk >> 5u], 1u << (chunk & 31u));
         }
         chunk = chunk + 1u;
+    }
+    if (local_nonzero > 0u) {
+        atomicAdd(&wg_cm_nonzero, local_nonzero);
+    }
+    workgroupBarrier();
+    for (var k = tid; k < cm_params.chunk_words; k = k + WG_SIZE) {
+        cm_delta_chunks[chunks_off + k] = atomicLoad(&wg_cm_chunks[k]);
+    }
+
+    // The row's nonzero delta words as (word, bits) pairs, when they're few and fit: a
+    // kernel reading the delta then reads only them. Otherwise `SPARSE_DENSE`.
+    if (tid == 0u) {
+        let nonzero = atomicLoad(&wg_cm_nonzero);
+        var base = SPARSE_DENSE;
+        if (cm_params.sparse_capacity > 0u && nonzero <= cm_params.stride / SPARSE_FRACTION) {
+            let at = atomicAdd(&cm_sparse_cursor[0], nonzero);
+            if (at + nonzero <= cm_params.sparse_capacity) {
+                base = at;
+            }
+        }
+        wg_cm_base = base;
+        cm_sparse_at[row] = base;
+        cm_sparse_len[row] = select(SPARSE_DENSE, nonzero, base != SPARSE_DENSE);
+    }
+    let base = workgroupUniformLoad(&wg_cm_base);
+    if (base != SPARSE_DENSE) {
+        for (var w = tid; w < cm_params.stride; w = w + WG_SIZE) {
+            let nw = cm_delta[off + w];
+            if (nw != 0u) {
+                let at = base + atomicAdd(&wg_cm_written, 1u);
+                cm_sparse[2u * at] = w;
+                cm_sparse[2u * at + 1u] = nw;
+            }
+        }
     }
 
     wg_cm_sums[tid] = local_new;

@@ -43,6 +43,18 @@ const DEFAULT_MIN_FRONTIER_EDGES: usize = 500_000;
 /// Maximum number of cached GPU frontier CSRs retained per [`GpuAccelerator`].
 const MAX_CACHED_FRONTIER_CSRS: usize = 8;
 
+/// The most words of delta chunk bits a matrix row has (`MAX_CHUNK_WORDS` in the WGSL):
+/// rows of up to `8 * 32 * WG_SIZE` words.
+const MAX_CHUNK_WORDS: usize = 8;
+
+/// A row's sparse delta length when it's read whole (`SPARSE_DENSE` in the WGSL).
+const SPARSE_DENSE: u32 = u32::MAX;
+/// Rows keep sparse deltas while at most one word in this many is nonzero
+/// (`SPARSE_FRACTION` in the WGSL): the buffer holds that many of the matrix's words.
+const SPARSE_FRACTION: usize = 8;
+/// The most (word, bits) pairs a round's sparse deltas hold: 512 MiB of them.
+const MAX_SPARSE_PAIRS: usize = 1 << 26;
+
 /// Uploads at least this large (4 MiB) are copied into mapped GPU memory on every core.
 const PARALLEL_UPLOAD_BYTES: usize = 4 << 20;
 const UPLOAD_CHUNK_BYTES: usize = 1 << 20;
@@ -72,8 +84,8 @@ struct MatrixParams {
     stride: u32,
     num_items: u32,
     num_chunks: u32,
-    _pad0: u32,
-    _pad1: u32,
+    chunk_words: u32,
+    sparse_capacity: u32,
     _pad2: u32,
 }
 
@@ -673,14 +685,23 @@ impl Gpu {
                 buf
             }
         };
-        // Which chunks of `WG_SIZE` words of each row's delta have a bit.
+        // Which chunks of `WG_SIZE` words of each row's delta have a bit: a bit each.
         let num_chunks = stride.div_ceil(WG_SIZE as usize);
+        let chunk_words = num_chunks.div_ceil(32);
+        if chunk_words > MAX_CHUNK_WORDS {
+            return None;
+        }
         let delta_chunks_host: Vec<u32> = delta_host
             .unwrap_or(full_host)
             .par_chunks(stride.max(1))
             .flat_map_iter(|row| {
-                row.chunks(WG_SIZE as usize)
-                    .map(|chunk| u32::from(chunk.iter().any(|&word| word != 0)))
+                let mut flags = vec![0_u32; chunk_words];
+                for (k, chunk) in row.chunks(WG_SIZE as usize).enumerate() {
+                    if chunk.iter().any(|&word| word != 0) {
+                        flags[k / 32] |= 1 << (k % 32);
+                    }
+                }
+                flags
             })
             .collect();
         let b_delta_chunks = self.storage_init(
@@ -688,6 +709,23 @@ impl Gpu {
             &delta_chunks_host,
             wgpu::BufferUsages::empty(),
         );
+        // Each round's sparse deltas: rows with few nonzero words list them, as pairs.
+        // Rows start read whole (`SPARSE_DENSE`), as their first delta came from the host.
+        // Only a load reads them, of rows of more than one chunk.
+        let sparse_capacity = if load_edges.is_empty() || num_chunks < 2 {
+            0
+        } else {
+            (full_host.len() / SPARSE_FRACTION).min(MAX_SPARSE_PAIRS)
+        };
+        let b_sparse = self.storage_zero("sparse", u64::try_from(sparse_capacity.max(1) * 8).ok()?);
+        let b_sparse_at = self.storage_zero("sparse_at", row_flags_bytes);
+        let b_sparse_len = self.storage_init(
+            "sparse_len",
+            &vec![SPARSE_DENSE; num_rows],
+            wgpu::BufferUsages::empty(),
+        );
+        let b_sparse_cursor =
+            self.storage_init("sparse_cursor", &[0_u32], wgpu::BufferUsages::COPY_DST);
         let b_staged = self.storage_zero("staged", matrix_bytes);
         let b_ch0 = self.storage_init("ch0", changed_host, wgpu::BufferUsages::empty());
         let b_ch1 = self.storage_zero("ch1", row_flags_bytes);
@@ -720,8 +758,8 @@ impl Gpu {
             stride: stride_u32,
             num_items: num_rows_u32,
             num_chunks: u32::try_from(num_chunks).ok()?,
-            _pad0: 0,
-            _pad1: 0,
+            chunk_words: u32::try_from(chunk_words).ok()?,
+            sparse_capacity: u32::try_from(sparse_capacity).ok()?,
             _pad2: 0,
         };
         let u_common = self.uniform_init("matrix_params", &common_params);
@@ -791,6 +829,9 @@ impl Gpu {
                         bg_entry(7, &b_dirty),
                         bg_entry(8, &u_p),
                         bg_entry(9, &b_delta_chunks),
+                        bg_entry(10, &b_sparse),
+                        bg_entry(11, &b_sparse_at),
+                        bg_entry(12, &b_sparse_len),
                     ],
                 })
             };
@@ -873,6 +914,10 @@ impl Gpu {
                     bg_entry(6, &b_round_new),
                     bg_entry(7, &u_common),
                     bg_entry(8, &b_delta_chunks),
+                    bg_entry(9, &b_sparse),
+                    bg_entry(10, &b_sparse_at),
+                    bg_entry(11, &b_sparse_len),
+                    bg_entry(12, &b_sparse_cursor),
                 ],
             }),
             self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -888,6 +933,10 @@ impl Gpu {
                     bg_entry(6, &b_round_new),
                     bg_entry(7, &u_common),
                     bg_entry(8, &b_delta_chunks),
+                    bg_entry(9, &b_sparse),
+                    bg_entry(10, &b_sparse_at),
+                    bg_entry(11, &b_sparse_len),
+                    bg_entry(12, &b_sparse_cursor),
                 ],
             }),
         ];
@@ -977,6 +1026,7 @@ impl Gpu {
                 if r + 1 == batch_rounds {
                     encoder.clear_buffer(&b_round_new, 0, None);
                 }
+                encoder.clear_buffer(&b_sparse_cursor, 0, None);
                 dispatch_pass(
                     "matrix_commit_dirty",
                     &mut encoder,
@@ -2469,6 +2519,40 @@ mod tests {
         ];
         let store_edges = vec![vec![Value::integer(1), Value::integer(3)]];
 
+        let store = InMemoryStorage::from_facts([
+            ("addressOf".to_string(), addr),
+            ("assign".to_string(), assign),
+            ("load".to_string(), load),
+            ("store".to_string(), store_edges),
+        ]);
+        assert_cpu_gpu_parity(
+            "pointsTo(P, A) :- addressOf(P, A).\n\
+             pointsTo(P, A) :- assign(P, Q), pointsTo(Q, A).\n\
+             pointsTo(P, A) :- load(P, Q), pointsTo(Q, R), pointsTo(R, A).\n\
+             pointsTo(R, A) :- store(P, Q), pointsTo(P, R), pointsTo(Q, A).",
+            &store,
+            &["pointsTo"],
+            1,
+        );
+    }
+
+    #[test]
+    fn gpu_wide_random_points_to_with_sparse_deltas_parity() {
+        // Rows of more than one chunk (4,200 objects), grown over many rounds by a few bits
+        // each: the load kernel's workgroup accumulator and the commit's sparse deltas.
+        let n = 4_200_u64;
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            i64::try_from(seed % bound).expect("small")
+        };
+        let pair = |a: i64, b: i64| vec![Value::integer(a), Value::integer(b)];
+        let addr: Vec<_> = (0..n as i64).map(|i| pair(i, i)).collect();
+        let assign: Vec<_> = (0..2_500).map(|_| pair(next(n), next(n))).collect();
+        let load: Vec<_> = (0..300).map(|_| pair(next(n), next(n))).collect();
+        let store_edges: Vec<_> = (0..300).map(|_| pair(next(n), next(n))).collect();
         let store = InMemoryStorage::from_facts([
             ("addressOf".to_string(), addr),
             ("assign".to_string(), assign),
