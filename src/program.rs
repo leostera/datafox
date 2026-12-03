@@ -464,7 +464,7 @@ impl DerivedNumbers {
                 .each(0..rows.len())
                 .map(|row| {
                     row.iter()
-                        .map(|&number| self.dictionary.decode(number).into_owned())
+                        .map(|&number| self.dictionary.decode(number))
                         .collect()
                 })
                 .collect();

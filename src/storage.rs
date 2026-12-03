@@ -538,7 +538,7 @@ impl NumberedFacts {
             .flat_map(|stored| stored.rows().each(0..stored.rows().len()))
             .map(|row| {
                 row.iter()
-                    .map(|&number| self.dictionary.decode(number).into_owned())
+                    .map(|&number| self.dictionary.decode(number))
                     .collect()
             })
             .collect();

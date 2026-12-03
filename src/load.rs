@@ -289,7 +289,7 @@ mod tests {
                     assert!(number < bound, "below the bound");
                     Value::integer(i64::from(number))
                 } else {
-                    dictionary.value(number).expect("numbered").clone()
+                    dictionary.value(number).expect("numbered")
                 }
             })
             .collect();
@@ -385,11 +385,11 @@ mod tests {
         // New symbols decode back to their exact strings.
         assert_eq!(
             dictionary.value(second_nums[0]),
-            Some(&Value::string("brand_new_0"))
+            Some(Value::string("brand_new_0"))
         );
         assert_eq!(
             dictionary.value(second_nums[20]),
-            Some(&Value::string("brand_new_10"))
+            Some(Value::string("brand_new_10"))
         );
     }
 }

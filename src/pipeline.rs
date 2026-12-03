@@ -790,6 +790,24 @@ impl Not {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StringCheck {
+    StartsWith,
+    EndsWith,
+    Contains,
+}
+
+impl StringCheck {
+    #[inline]
+    fn matches(self, haystack: &str, needle: &str) -> bool {
+        match self {
+            Self::StartsWith => haystack.starts_with(needle),
+            Self::EndsWith => haystack.ends_with(needle),
+            Self::Contains => haystack.contains(needle),
+        }
+    }
+}
+
 /// What a test checks of its two sides.
 enum Check {
     /// That they're the same value: their numbers are the same.
@@ -802,6 +820,9 @@ enum Check {
         regex: Option<regex::Regex>,
         negated: bool,
     },
+    /// Builtin string match (`startsWith`, `endsWith`, `contains`, and negated forms)
+    /// evaluated directly on dictionary string slices with zero heap allocation.
+    StringMatch { kind: StringCheck, negated: bool },
     /// What the relation says.
     Relation(BinaryRelation),
 }
@@ -842,6 +863,47 @@ impl Filter {
             };
             return Ok(same == matches!(self.check, Check::Same));
         }
+        // Zero-allocation fast path for regex and string prefix/suffix/contains checks
+        // directly against dictionary string entries.
+        if let Check::Regex { regex, negated } = &self.check
+            && let Expr::Position(at) = &self.left
+            && !matches!(self.right, Expr::Wildcard | Expr::Op { .. })
+        {
+            return Ok(numbering
+                .with_str(row[*at], |haystack| {
+                    let matches = regex.as_ref().is_some_and(|re| re.is_match(haystack));
+                    matches != *negated
+                })
+                .unwrap_or(false));
+        }
+        if let Check::StringMatch { kind, negated } = self.check {
+            match (&self.left, &self.right) {
+                (Expr::Position(at), Expr::Constant(Value::String(needle))) => {
+                    return Ok(numbering
+                        .with_str(row[*at], |haystack| {
+                            kind.matches(haystack, needle) != negated
+                        })
+                        .unwrap_or(false));
+                }
+                (Expr::Position(left_at), Expr::Position(right_at)) => {
+                    return Ok(numbering
+                        .with_str(row[*left_at], |haystack| {
+                            numbering
+                                .with_str(row[*right_at], |needle| {
+                                    kind.matches(haystack, needle) != negated
+                                })
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false));
+                }
+                (Expr::Constant(Value::String(haystack)), Expr::Position(at)) => {
+                    return Ok(numbering
+                        .with_str(row[*at], |needle| kind.matches(haystack, needle) != negated)
+                        .unwrap_or(false));
+                }
+                _ => {}
+            }
+        }
         let (left, right) = match (
             self.left.eval(row, numbering),
             self.right.eval(row, numbering),
@@ -863,6 +925,12 @@ impl Filter {
                     matches != *negated
                 }
                 Value::Integer(_) => false,
+            },
+            Check::StringMatch { kind, negated } => match (left.as_ref(), right.as_ref()) {
+                (Value::String(haystack), Value::String(needle)) => {
+                    kind.matches(haystack, needle) != *negated
+                }
+                _ => false,
             },
             Check::Relation(relation) => relation.evaluate(&left, &right).is_match(),
         })
@@ -1182,6 +1250,18 @@ impl Builder<'_> {
             body::Test::Relation(relation) => match relation.kind() {
                 Known::Equality => Check::Same,
                 Known::Inequality => Check::Different,
+                Known::StartsWith { negated } => Check::StringMatch {
+                    kind: StringCheck::StartsWith,
+                    negated,
+                },
+                Known::EndsWith { negated } => Check::StringMatch {
+                    kind: StringCheck::EndsWith,
+                    negated,
+                },
+                Known::Contains { negated } => Check::StringMatch {
+                    kind: StringCheck::Contains,
+                    negated,
+                },
                 Known::Opaque | Known::Regex { .. } => Check::Relation(relation.clone()),
             },
         };

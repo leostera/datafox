@@ -65,6 +65,18 @@ pub(crate) enum Known {
     Regex {
         negated: bool,
     },
+    /// `startsWith` (`negated: false`) or `notStartsWith`.
+    StartsWith {
+        negated: bool,
+    },
+    /// `endsWith` (`negated: false`) or `notEndsWith`.
+    EndsWith {
+        negated: bool,
+    },
+    /// `contains` (`negated: false`) or `notContains`.
+    Contains {
+        negated: bool,
+    },
 }
 
 impl BinaryRelation {
@@ -292,22 +304,28 @@ fn default_relations() -> Vec<BinaryRelation> {
         }),
         BinaryRelation::from_bool("startsWith", |left, right| {
             string_args(left, right).is_some_and(|(haystack, needle)| haystack.starts_with(needle))
-        }),
+        })
+        .known(Known::StartsWith { negated: false }),
         BinaryRelation::from_bool("endsWith", |left, right| {
             string_args(left, right).is_some_and(|(haystack, needle)| haystack.ends_with(needle))
-        }),
+        })
+        .known(Known::EndsWith { negated: false }),
         BinaryRelation::from_bool("contains", |left, right| {
             string_args(left, right).is_some_and(|(haystack, needle)| haystack.contains(needle))
-        }),
+        })
+        .known(Known::Contains { negated: false }),
         BinaryRelation::from_bool("notStartsWith", |left, right| {
             string_args(left, right).is_some_and(|(haystack, needle)| !haystack.starts_with(needle))
-        }),
+        })
+        .known(Known::StartsWith { negated: true }),
         BinaryRelation::from_bool("notEndsWith", |left, right| {
             string_args(left, right).is_some_and(|(haystack, needle)| !haystack.ends_with(needle))
-        }),
+        })
+        .known(Known::EndsWith { negated: true }),
         BinaryRelation::from_bool("notContains", |left, right| {
             string_args(left, right).is_some_and(|(haystack, needle)| !haystack.contains(needle))
-        }),
+        })
+        .known(Known::Contains { negated: true }),
         BinaryRelation::from_bool("matchesRegex", |left, right| {
             string_args(left, right)
                 .is_some_and(|(haystack, pattern)| regex_is_match(haystack, pattern))
