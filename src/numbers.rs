@@ -154,9 +154,9 @@ impl<'t> Found<'t> {
     }
 
     /// The number this part gives `value`, whose hash, of its text ([`hash_text`]) or
-    /// integer ([`hash_integer`]), is `hash`: `base` and up, in the order found.
+    /// integer ([`hash_integer`]), is `hash`: [`NUMBERED`] and up, in the order found.
     #[inline]
-    pub(crate) fn number_from(&mut self, base: u32, value: Unnumbered<'t>, hash: u64) -> u32 {
+    pub(crate) fn number(&mut self, value: Unnumbered<'t>, hash: u64) -> u32 {
         let values = &self.values;
         let at = match self
             .positions
@@ -173,15 +173,7 @@ impl<'t> Found<'t> {
                 at
             }
         };
-        base.checked_add(at).expect("fewer than 2^31 values")
-    }
-
-    /// The number this part gives `value`, whose hash, of its text ([`hash_text`]) or
-    /// integer ([`hash_integer`]), is `hash`: [`NUMBERED`] and up, in the order found.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn number(&mut self, value: Unnumbered<'t>, hash: u64) -> u32 {
-        self.number_from(NUMBERED, value, hash)
+        NUMBERED + at
     }
 }
 
@@ -271,15 +263,7 @@ impl Dictionary {
         None
     }
 
-    /// Whether this dictionary (and its parents) hold no values.
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.values.is_empty() && self.parent.as_deref().is_none_or(Self::is_empty)
-    }
-
-    /// Looks up an unnumbered value in this dictionary and its parents by precomputed hash.
-    #[inline]
-    pub(crate) fn find_unnumbered(&self, hash: u64, value: Unnumbered<'_>) -> Option<u32> {
+    fn find_unnumbered(&self, hash: u64, value: Unnumbered<'_>) -> Option<u32> {
         let mut current = Some(self);
         while let Some(dictionary) = current {
             if !dictionary.values.is_empty()
@@ -410,27 +394,10 @@ impl Dictionary {
             .map(|(new, _)| new.iter().map(|(value, _)| value.value()).collect())
             .collect();
         values.reserve(added);
-        for made in made {
+        hashes.reserve(added);
+        for (made, (new, _)) in made.into_iter().zip(&numbered) {
             values.extend(made);
-        }
-        let old_hashes_len = hashes.len();
-        hashes.resize(next, 0);
-        {
-            let mut rest = &mut hashes[old_hashes_len..];
-            let mut hash_slices = Vec::with_capacity(shards);
-            for (new, _) in &numbered {
-                let (part, after) = std::mem::take(&mut rest).split_at_mut(new.len());
-                hash_slices.push(part);
-                rest = after;
-            }
-            hash_slices
-                .into_par_iter()
-                .zip(&numbered)
-                .for_each(|(dst, (new, _))| {
-                    for (slot, &(_, hash)) in dst.iter_mut().zip(new) {
-                        *slot = hash;
-                    }
-                });
+            hashes.extend(new.iter().map(|&(_, hash)| hash));
         }
         let hashes = &*hashes;
         positions
