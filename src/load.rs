@@ -43,49 +43,87 @@ pub(crate) fn rows(
     columns: &[FactColumn],
     text: &[u8],
 ) -> Result<(Vec<u32>, usize, Vec<ColumnRange>), LoadError> {
-    let parts = parts(text);
-    let read: Vec<Part<'_>> = parts
-        .par_iter()
-        .map(|range| read(columns, &text[range.clone()]))
-        .collect::<Result<_, (usize, String)>>()
-        // The first error of the text, not of the part that failed first.
-        .or_else(|_| first_error(columns, text, &parts))?;
+    let has_symbols = columns.contains(&FactColumn::Symbol);
+    let parts = parts(text, has_symbols);
+    let base = dictionary.end();
+    let read: Vec<Part<'_>> = {
+        let dict: &Dictionary = &*dictionary;
+        parts
+            .par_iter()
+            .map(|range| read(columns, &text[range.clone()], dict, base))
+            .collect::<Result<_, (usize, String)>>()
+            // The first error of the text, not of the part that failed first.
+            .or_else(|_| first_error(columns, text, &parts, dict, base))?
+    };
     let mut found = Vec::with_capacity(read.len());
     let mut numbered = Vec::with_capacity(read.len());
     let mut column_ranges = vec![ColumnRange::default(); columns.len()];
     let (mut rows, mut total) = (0, 0);
+    let mut any_new = false;
     for part in read {
         rows += part.rows;
         for (merged, range) in column_ranges.iter_mut().zip(part.column_ranges) {
             merged.merge(range);
         }
         total += part.numbers.len();
+        any_new |= !part.found.is_empty();
         found.push(part.found);
         numbered.push(part.numbers);
     }
-    let numbers = dictionary.number_found(&found);
-    numbered
-        .par_iter_mut()
-        .zip(&numbers)
-        .for_each(|(part, numbers)| {
-            for number in part {
-                if *number >= NUMBERED {
-                    *number = numbers[(*number - NUMBERED) as usize];
+    let map = any_new.then(|| dictionary.number_found(&found));
+
+    // Single-pass parallel copy (+ remap for any newly interned values >= `base`).
+    if numbered.len() == 1 {
+        let mut only = numbered.pop().expect("one part");
+        if let Some(map) = &map {
+            let local_map = &map[0];
+            for number in &mut only {
+                if *number >= base {
+                    *number = local_map[(*number - base) as usize];
                 }
             }
-        });
-    let mut all = Vec::with_capacity(total);
-    for numbers in numbered {
-        all.extend_from_slice(&numbers);
+        }
+        return Ok((only, rows, column_ranges));
+    }
+
+    let mut all = vec![0_u32; total];
+    let mut slices = Vec::with_capacity(numbered.len());
+    let mut rest = all.as_mut_slice();
+    for part in &numbered {
+        let (slice, after) = rest.split_at_mut(part.len());
+        slices.push(slice);
+        rest = after;
+    }
+    if let Some(map) = &map {
+        slices
+            .into_par_iter()
+            .zip(&numbered)
+            .zip(map)
+            .for_each(|((dst, src), local_map)| {
+                for (out, &number) in dst.iter_mut().zip(src) {
+                    *out = if number >= base {
+                        local_map[(number - base) as usize]
+                    } else {
+                        number
+                    };
+                }
+            });
+    } else {
+        slices
+            .into_par_iter()
+            .zip(&numbered)
+            .for_each(|(dst, src)| dst.copy_from_slice(src));
     }
     Ok((all, rows, column_ranges))
 }
 
 /// The ranges of `text` its cores read: whole lines, at least [`PART`] bytes each but the
-/// last, a few for each core.
-fn parts(text: &[u8]) -> Vec<std::ops::Range<usize>> {
+/// last, a few for each core (fewer chunks for symbol files to reduce cross-part duplicate
+/// interning while keeping every core busy).
+fn parts(text: &[u8], has_symbols: bool) -> Vec<std::ops::Range<usize>> {
     let cores = rayon::current_num_threads();
-    let size = (text.len() / (cores * 4)).max(PART);
+    let per_core = if has_symbols { 2 } else { 4 };
+    let size = (text.len() / (cores * per_core)).max(PART);
     let mut parts = Vec::new();
     let mut start = 0;
     while start < text.len() {
@@ -112,9 +150,11 @@ fn first_error<T>(
     columns: &[FactColumn],
     text: &[u8],
     parts: &[std::ops::Range<usize>],
+    dictionary: &Dictionary,
+    base: u32,
 ) -> Result<T, LoadError> {
     for range in parts {
-        if let Err((at, problem)) = read(columns, &text[range.clone()]) {
+        if let Err((at, problem)) = read(columns, &text[range.clone()], dictionary, base) {
             return Err(LoadError {
                 line: line_at(text, range.start + at),
                 problem,
@@ -126,8 +166,9 @@ fn first_error<T>(
 
 /// A part of a text, read.
 struct Part<'t> {
-    /// Its rows: a number below [`NUMBERED`] is the integer it is; one at or above it is
-    /// the value the part found at that position.
+    /// Its rows: a number below [`NUMBERED`] is the integer it is; `NUMBERED..base` is an
+    /// already-interned dictionary entry; `base..` is a value new to the dictionary, stored
+    /// in `found` at `number - base`.
     numbers: Vec<u32>,
     rows: usize,
     found: Found<'t>,
@@ -136,17 +177,29 @@ struct Part<'t> {
 }
 
 /// The rows of `text`, whole lines: or where in it a line goes wrong, and how.
-fn read<'t>(columns: &[FactColumn], text: &'t [u8]) -> Result<Part<'t>, (usize, String)> {
-    // About a value for every dozen bytes of symbols: room for those found once each.
+fn read<'t>(
+    columns: &[FactColumn],
+    text: &'t [u8],
+    dictionary: &Dictionary,
+    base: u32,
+) -> Result<Part<'t>, (usize, String)> {
+    let dict_has_entries = !dictionary.is_empty();
     let symbols = columns
         .iter()
         .filter(|&&column| column == FactColumn::Symbol)
         .count();
-    let found = text.len() / 12 * symbols / columns.len().max(1);
+    // Estimate new symbols conservatively when the dictionary is already populated.
+    let found_cap = if symbols == 0 {
+        0
+    } else if dict_has_entries {
+        (text.len() / 64 * symbols / columns.len().max(1)).min(65_536)
+    } else {
+        text.len() / 16 * symbols / columns.len().max(1)
+    };
     let mut part = Part {
-        numbers: Vec::with_capacity(text.len() / 4),
+        numbers: Vec::with_capacity(text.len() / 6),
         rows: 0,
-        found: Found::with_capacity(found),
+        found: Found::with_capacity(found_cap),
         column_ranges: vec![ColumnRange::default(); columns.len()],
     };
     let mut at = 0;
@@ -156,17 +209,22 @@ fn read<'t>(columns: &[FactColumn], text: &'t [u8]) -> Result<Part<'t>, (usize, 
             let last = column + 1 == columns.len();
             let number = match kind {
                 FactColumn::Integer => {
-                    let number = integer(text, &mut at, &mut part).ok_or_else(|| {
-                        (line, "a column of integers holds something else".to_owned())
-                    })?;
+                    let number =
+                        integer(text, &mut at, &mut part, dictionary, dict_has_entries, base)
+                            .ok_or_else(|| {
+                                (line, "a column of integers holds something else".to_owned())
+                            })?;
                     part.column_ranges[column].record(number);
                     number
                 }
                 FactColumn::Symbol => {
                     let start = at;
-                    while at < text.len() && text[at] != b'\t' && text[at] != b'\n' {
-                        at += 1;
-                    }
+                    let slice = &text[at..];
+                    let rel = slice
+                        .iter()
+                        .position(|&byte| byte == b'\t' || byte == b'\n')
+                        .unwrap_or(slice.len());
+                    at += rel;
                     let mut end = at;
                     if last && end > start && text[end - 1] == b'\r' {
                         end -= 1;
@@ -174,8 +232,15 @@ fn read<'t>(columns: &[FactColumn], text: &'t [u8]) -> Result<Part<'t>, (usize, 
                     let symbol = std::str::from_utf8(&text[start..end])
                         .map_err(|_| (line, "a symbol isn't UTF-8".to_owned()))?;
                     part.column_ranges[column].has_numbered = true;
-                    part.found
-                        .number(Unnumbered::text(symbol), hash_text(symbol))
+                    let unnumbered = Unnumbered::text(symbol);
+                    let hash = hash_text(symbol);
+                    if dict_has_entries
+                        && let Some(existing) = dictionary.find_unnumbered(hash, unnumbered)
+                    {
+                        existing
+                    } else {
+                        part.found.number_from(base, unnumbered, hash)
+                    }
                 }
             };
             part.numbers.push(number);
@@ -209,24 +274,47 @@ fn too_few(expected: usize, found: usize) -> String {
 /// Reads an integer at `at` of `text`: its number, which `part` gives it if it isn't its
 /// own. `None` if there's no integer at `at`, or one too large for 64 bits.
 #[inline]
-fn integer<'t>(text: &'t [u8], at: &mut usize, part: &mut Part<'t>) -> Option<u32> {
-    let negative = text.get(*at) == Some(&b'-');
-    if negative {
-        *at += 1;
-    }
-    let start = *at;
+fn integer<'t>(
+    text: &'t [u8],
+    at: &mut usize,
+    part: &mut Part<'t>,
+    dictionary: &Dictionary,
+    dict_has_entries: bool,
+    base: u32,
+) -> Option<u32> {
+    let bytes = &text[*at..];
+    let first = *bytes.first()?;
+    let (negative, digits) = if first == b'-' {
+        (true, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
     let mut value: u64 = 0;
-    while let Some(&byte) = text.get(*at) {
-        let digit = byte.wrapping_sub(b'0');
+    let mut consumed = 0;
+    // Up to 18 decimal digits cannot overflow u64 (`999_999_999_999_999_999 < u64::MAX / 10`).
+    let fast_limit = digits.len().min(18);
+    while consumed < fast_limit {
+        let digit = digits[consumed].wrapping_sub(b'0');
         if digit > 9 {
             break;
         }
-        value = value.checked_mul(10)?.checked_add(u64::from(digit))?;
-        *at += 1;
+        value = value * 10 + u64::from(digit);
+        consumed += 1;
     }
-    if *at == start {
+    if consumed == 18 {
+        while consumed < digits.len() {
+            let digit = digits[consumed].wrapping_sub(b'0');
+            if digit > 9 {
+                break;
+            }
+            value = value.checked_mul(10)?.checked_add(u64::from(digit))?;
+            consumed += 1;
+        }
+    }
+    if consumed == 0 {
         return None;
     }
+    *at += usize::from(negative) + consumed;
     if !negative && value < u64::from(NUMBERED) {
         // Below 2^31: fits.
         #[allow(clippy::cast_possible_truncation)]
@@ -237,10 +325,12 @@ fn integer<'t>(text: &'t [u8], at: &mut usize, part: &mut Part<'t>) -> Option<u3
     } else {
         i64::try_from(value).ok()?
     };
-    Some(
-        part.found
-            .number(Unnumbered::Integer(integer), hash_integer(integer)),
-    )
+    let unnumbered = Unnumbered::Integer(integer);
+    let hash = hash_integer(integer);
+    if dict_has_entries && let Some(existing) = dictionary.find_unnumbered(hash, unnumbered) {
+        return Some(existing);
+    }
+    Some(part.found.number_from(base, unnumbered, hash))
 }
 
 #[cfg(test)]
@@ -309,7 +399,7 @@ mod tests {
         let text: String = (0..lines)
             .map(|n| format!("{}\tsym{}\t{}\n", n % 977, n % 5003, -(n as i64)))
             .collect();
-        assert!(parts(text.as_bytes()).len() > 1, "read in parts");
+        assert!(parts(text.as_bytes(), true).len() > 1, "read in parts");
         let (values, rows) = load(&[Integer, Symbol, Integer], &text).unwrap();
         assert_eq!(rows, lines);
         for (n, row) in values.chunks(3).enumerate() {
@@ -323,5 +413,43 @@ mod tests {
         let broken = text.replacen("sym4", "sym\t4", 1) + "1\tx\n";
         let error = load(&[Integer, Symbol, Integer], &broken).unwrap_err();
         assert_eq!(error.line, 5, "the first line that's wrong");
+    }
+
+    #[test]
+    fn subsequent_loads_reuse_populated_dictionary_across_existing_and_new_symbols() {
+        use FactColumn::Symbol;
+        let mut dictionary = Dictionary::default();
+        let first_text: String = (0..50_000)
+            .map(|n| format!("sym{}\tfile{}\n", n % 4000, n % 500))
+            .collect();
+        let (first_nums, first_rows, _) =
+            rows(&mut dictionary, &[Symbol, Symbol], first_text.as_bytes()).unwrap();
+        assert_eq!(first_rows, 50_000);
+
+        // Second load mixes already-interned symbols and newly introduced symbols across parts.
+        let second_text: String = (0..80_000)
+            .map(|n| {
+                if n % 10 == 0 {
+                    format!("brand_new_{}\tfile{}\n", n, n % 500)
+                } else {
+                    format!("sym{}\tfile{}\n", n % 4000, n % 500)
+                }
+            })
+            .collect();
+        let (second_nums, second_rows, _) =
+            rows(&mut dictionary, &[Symbol, Symbol], second_text.as_bytes()).unwrap();
+        assert_eq!(second_rows, 80_000);
+        // Existing symbols keep the exact IDs from the first load.
+        assert_eq!(second_nums[2], first_nums[2]);
+        assert_eq!(second_nums[3], first_nums[3]);
+        // New symbols decode back to their exact strings.
+        assert_eq!(
+            dictionary.value(second_nums[0]),
+            Some(&Value::string("brand_new_0"))
+        );
+        assert_eq!(
+            dictionary.value(second_nums[20]),
+            Some(&Value::string("brand_new_10"))
+        );
     }
 }

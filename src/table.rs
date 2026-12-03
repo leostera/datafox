@@ -3528,4 +3528,49 @@ mod tests {
         assert_eq!(keys.position(&[5, 6]), (0, false));
         assert_eq!(keys.position(&[1, 2]), (1, false));
     }
+
+    #[test]
+    fn transposed_and_wide_summary_matrices_commit_exact_rows() {
+        // 1. Transposed matrix (rows = col 1, bits = col 0).
+        let mut table = Table::matrix([Positions::Below(20), Positions::Below(20)], true);
+        let mut staged = Staged::new(2);
+        staged.stage_matrix(&table);
+        staged.stage(&table, &[3, 7]);
+        staged.stage(&table, &[5, 7]);
+        let added = staged.commit(&mut table);
+        assert_eq!(added.len(), 2);
+        assert!(table.as_matrix().expect("matrix").has(&[3, 7], true));
+        assert!(table.as_matrix().expect("matrix").has(&[5, 7], true));
+        let matrix = table.as_matrix().expect("matrix");
+        let taken = staged.taken();
+        // Copy row 7 (which carries column-0 bits {3, 5}) into row 9 -> (3, 9) and (5, 9).
+        assert!(taken.take(matrix, 9, 7, true));
+        let added2 = staged.commit(&mut table);
+        assert_eq!(added2.len(), 2);
+        let mut got: Vec<[u32; 2]> = table
+            .rows()
+            .each(0..table.len())
+            .map(|r| [r[0], r[1]])
+            .collect();
+        got.sort();
+        assert_eq!(got, vec![[3, 7], [3, 9], [5, 7], [5, 9]]);
+
+        // 2. Wide matrix (5,000 columns -> stride > 64 -> exercises word-summary masks).
+        let mut wide = Table::matrix([Positions::Below(8), Positions::Below(5_000)], false);
+        let wide_matrix = wide.as_matrix().expect("wide matrix");
+        assert!(wide_matrix.stride > 64);
+        assert!(wide_matrix.summary_stride >= 2);
+        let mut wstaged = Staged::new(2);
+        wstaged.stage_matrix(&wide);
+        wstaged.stage(&wide, &[0, 12]);
+        wstaged.stage(&wide, &[0, 4_500]);
+        let w1 = wstaged.commit(&mut wide);
+        assert_eq!(w1.len(), 2);
+        let wm = wide.as_matrix().expect("wide matrix");
+        assert!(wstaged.taken().take(wm, 1, 0, true));
+        let w2 = wstaged.commit(&mut wide);
+        assert_eq!(w2.len(), 2);
+        assert!(wide.as_matrix().expect("wide").has(&[1, 12], true));
+        assert!(wide.as_matrix().expect("wide").has(&[1, 4_500], true));
+    }
 }
