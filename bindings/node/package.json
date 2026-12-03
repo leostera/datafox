@@ -33,7 +33,7 @@
     "build:debug": "napi build --platform --features gpu",
     "artifacts": "napi artifacts",
     "prepublishOnly": "napi prepublish -t npm",
-    "test": "node --test test/"
+    "test": "node --test \"test/*.test.mjs\""
   },
   "devDependencies": {
     "@napi-rs/cli": "^3.11.1"
