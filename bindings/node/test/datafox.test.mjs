@@ -23,6 +23,13 @@ test('evaluates rules over facts and answers their queries', async () => {
   assert.deepEqual(derived.query('path(X, 4)').map((a) => a.X).sort(), [1, 2, 3]);
 });
 
+test('a program can bring its own facts', async () => {
+  const program = parse(`edge(1, 2). edge(2, 3). ${TC}`);
+  const datafox = new Datafox();
+  assert.equal((await datafox.evaluate(program)).size('path'), 3);
+  assert.equal(datafox.evaluateSync(program).size('path'), 3);
+});
+
 test('strings, negative integers and bigints round-trip', () => {
   const program = parse('likes(P, T) :- person(P), topic(T), !hates(P, T).');
   const big = 2n ** 60n;

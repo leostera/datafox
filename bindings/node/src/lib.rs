@@ -184,36 +184,36 @@ impl Datafox {
     }
 
     /// Evaluates `program` over `facts`, every relation of each given as an array of rows:
-    /// resolves to what it derives.
+    /// resolves to what it derives. Without `facts`, over the program's own facts alone.
     #[napi(
-        ts_args_type = "program: Program, facts: Record<string, Array<Array<number | bigint | string>>>",
+        ts_args_type = "program: Program, facts?: Record<string, Array<Array<number | bigint | string>>>",
         ts_return_type = "Promise<Derived>"
     )]
     pub fn evaluate(
         &self,
         program: &Program,
-        facts: HashMap<String, Vec<Vec<JsValue>>>,
+        facts: Option<HashMap<String, Vec<Vec<JsValue>>>>,
     ) -> napi::Result<AsyncTask<Evaluate>> {
         Ok(AsyncTask::new(Evaluate {
             environment: Arc::clone(&self.environment),
             program: Arc::clone(&program.inner),
-            storage: Some(to_storage(facts)?),
+            storage: Some(to_storage(facts.unwrap_or_default())?),
         }))
     }
 
     /// `evaluate`, blocking the JavaScript thread until it's done.
     #[napi(
-        ts_args_type = "program: Program, facts: Record<string, Array<Array<number | bigint | string>>>"
+        ts_args_type = "program: Program, facts?: Record<string, Array<Array<number | bigint | string>>>"
     )]
     pub fn evaluate_sync(
         &self,
         program: &Program,
-        facts: HashMap<String, Vec<Vec<JsValue>>>,
+        facts: Option<HashMap<String, Vec<Vec<JsValue>>>>,
     ) -> napi::Result<Derived> {
         run(
             &self.environment,
             &program.inner,
-            Arc::new(to_storage(facts)?),
+            Arc::new(to_storage(facts.unwrap_or_default())?),
         )
     }
 }

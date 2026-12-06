@@ -29,7 +29,7 @@ const derived = await datafox.evaluate(program, {
 derived.size('path');            // 6
 derived.rows('path');            // [[1, 2], [2, 3], ...]
 derived.answers(0);              // [{ To: 2 }, { To: 3 }, { To: 4 }]
-derived.query('path(X, 4)');     // [{ X: 1 }, { X: 2 }, { X: 3 }]
+derived.query('path(X, 4)');     // [{ X: 3 }, { X: 2 }, { X: 1 }]
 ```
 
 ## API
@@ -40,10 +40,12 @@ derived.query('path(X, 4)');     // [{ X: 1 }, { X: 2 }, { X: 3 }]
 - `new Datafox({ gpu })` makes an engine. Keep one around: it keeps what it plans across
   evaluations. With `gpu: true` it opens the GPU in the background and uses it for large
   recursive strata; everything else runs on the CPU, with the same answers.
-- `datafox.evaluate(program, facts)` evaluates off the JavaScript thread and resolves to what the
-  program derives. `evaluateSync` blocks until it's done.
+- `datafox.evaluate(program, facts?)` evaluates off the JavaScript thread and resolves to what the
+  program derives. `evaluateSync` blocks until it's done. Without `facts`, a program runs over the
+  facts it states itself.
 - `derived.size(relation)`, `derived.rows(relation)`, `derived.answers(index)` for the program's
   queries, and `derived.query(text)` for any other query, over the facts and what was derived.
+  Rows and answers come in no particular order: sort them if you need one.
 
 Facts are rows of values. A value is a string, an integer `number` (up to
 `Number.MAX_SAFE_INTEGER`) or a `bigint` (any 64-bit integer); integers come back as numbers when

@@ -16,11 +16,11 @@ export declare class Datafox {
   get gpuSupported(): boolean
   /**
    * Evaluates `program` over `facts`, every relation of each given as an array of rows:
-   * resolves to what it derives.
+   * resolves to what it derives. Without `facts`, over the program's own facts alone.
    */
-  evaluate(program: Program, facts: Record<string, Array<Array<number | bigint | string>>>): Promise<Derived>
+  evaluate(program: Program, facts?: Record<string, Array<Array<number | bigint | string>>>): Promise<Derived>
   /** `evaluate`, blocking the JavaScript thread until it's done. */
-  evaluateSync(program: Program, facts: Record<string, Array<Array<number | bigint | string>>>): Derived
+  evaluateSync(program: Program, facts?: Record<string, Array<Array<number | bigint | string>>>): Derived
 }
 
 /** What a program derived over some facts: its relations, and its queries' answers. */
