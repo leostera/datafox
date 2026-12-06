@@ -10,8 +10,8 @@ authors:
 repository-code: "https://github.com/leostera/datafox"
 url: "https://datafox.leostera.dev"
 license: MIT
-version: "0.5.0"
-date-released: "2026-12-03"
+version: "0.6.0"
+date-released: "2026-12-06"
 keywords:
   - datalog
   - query-engine

@@ -30,7 +30,7 @@ to what, what's never used. datafox finds every answer, fast.
 
 ```toml
 [dependencies]
-datafox = "0.5"
+datafox = "0.6"
 ```
 
 To enable optional GPU compute acceleration (zero extra dependencies when disabled, still
@@ -38,7 +38,7 @@ zero `unsafe`):
 
 ```toml
 [dependencies]
-datafox = { version = "0.5", features = ["gpu"] }
+datafox = { version = "0.6", features = ["gpu"] }
 ```
 
 datafox needs Rust 1.88 or later.
