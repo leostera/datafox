@@ -418,16 +418,24 @@ fn string_args<'a>(left: &'a Value, right: &'a Value) -> Option<(&'a str, &'a st
     }
 }
 
+/// How many compiled patterns each thread keeps. A program uses a few; a process that
+/// evaluates many programs, each with its own patterns, would otherwise keep every one it
+/// ever saw.
+const REGEX_CACHE_CAPACITY: usize = 64;
+
 thread_local! {
     static REGEX_CACHE: RefCell<FxHashMap<String, Option<Regex>>> = RefCell::default();
 }
 
-/// What `read` says of `pattern`, compiled once per thread: `None` if it isn't a regex,
-/// which no string matches.
+/// What `read` says of `pattern`, compiled once per thread while it's among the last
+/// `REGEX_CACHE_CAPACITY` patterns: `None` if it isn't a regex, which no string matches.
 fn with_regex<T>(pattern: &str, read: impl FnOnce(Option<&Regex>) -> T) -> T {
     REGEX_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if !cache.contains_key(pattern) {
+            if cache.len() >= REGEX_CACHE_CAPACITY {
+                cache.clear();
+            }
             cache.insert(pattern.to_owned(), Regex::new(pattern).ok());
         }
         read(cache[pattern].as_ref())
@@ -444,4 +452,23 @@ fn regex_is_match(haystack: &str, pattern: &str) -> bool {
     with_regex(pattern, |regex| {
         regex.is_some_and(|regex| regex.is_match(haystack))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_regex_cache_keeps_a_bounded_number_of_patterns() {
+        for i in 0..REGEX_CACHE_CAPACITY * 4 {
+            let pattern = format!("^a{{{i}}}$");
+            assert!(regex_is_match(&"a".repeat(i), &pattern));
+            assert!(!regex_is_match("b", &pattern));
+            assert!(REGEX_CACHE.with(|cache| cache.borrow().len()) <= REGEX_CACHE_CAPACITY);
+        }
+        assert!(
+            !regex_is_match("a", "("),
+            "an invalid pattern matches nothing"
+        );
+    }
 }

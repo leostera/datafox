@@ -9,7 +9,7 @@
  */
 export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-wasip1'
 
-/** An engine: it keeps what it plans and, with `gpu`, the GPU, across evaluations. */
+/** An engine: with `gpu`, it keeps the GPU open across evaluations. */
 export declare class Datafox {
   constructor(options?: Options | undefined | null)
   /** Whether this build can use a GPU. */

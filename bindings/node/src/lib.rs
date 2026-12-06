@@ -161,7 +161,7 @@ pub struct Options {
     pub gpu: Option<bool>,
 }
 
-/// An engine: it keeps what it plans and, with `gpu`, the GPU, across evaluations.
+/// An engine: with `gpu`, it keeps the GPU open across evaluations.
 #[napi]
 pub struct Datafox {
     environment: Arc<DatafoxEnvironment>,

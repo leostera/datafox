@@ -37,9 +37,9 @@ derived.query('path(X, 4)');     // [{ X: 3 }, { X: 2 }, { X: 1 }]
 - `parse(source)` parses a program's facts, rules and queries, and throws if it doesn't parse or
   can't be stratified. `check(source)` returns the problems instead, each with its message and
   byte span.
-- `new Datafox({ gpu })` makes an engine. Keep one around: it keeps what it plans across
-  evaluations. With `gpu: true` it opens the GPU in the background and uses it for large
-  recursive strata; everything else runs on the CPU, with the same answers.
+- `new Datafox({ gpu })` makes an engine. With `gpu: true` it opens the GPU in the background,
+  once, and uses it for large recursive strata; everything else runs on the CPU, with the same
+  answers. Keep one around rather than opening the GPU again for each evaluation.
 - `datafox.evaluate(program, facts?)` evaluates off the JavaScript thread and resolves to what the
   program derives. `evaluateSync` blocks until it's done. Without `facts`, a program runs over the
   facts it states itself.
