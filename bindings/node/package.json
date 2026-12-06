@@ -32,17 +32,8 @@
     "build": "napi build --platform --release --features gpu",
     "build:debug": "napi build --platform --features gpu",
     "artifacts": "napi artifacts",
-    "prepublishOnly": "napi prepublish -t npm",
+    "prepublishOnly": "napi prepublish -t npm && node scripts/check-package.mjs",
     "test": "node --test \"test/*.test.mjs\""
-  },
-  "optionalDependencies": {
-    "@leostera/datafox-darwin-arm64": "0.8.0",
-    "@leostera/datafox-darwin-x64": "0.8.0",
-    "@leostera/datafox-linux-x64-gnu": "0.8.0",
-    "@leostera/datafox-linux-arm64-gnu": "0.8.0",
-    "@leostera/datafox-linux-x64-musl": "0.8.0",
-    "@leostera/datafox-linux-arm64-musl": "0.8.0",
-    "@leostera/datafox-win32-x64-msvc": "0.8.0"
   },
   "devDependencies": {
     "@napi-rs/cli": "^3.11.1"

@@ -98,9 +98,13 @@ you know:
 
 Every release is a new minor version, such as 0.2.0 after 0.1.0. There are no patch
 releases. A release sets the version in `Cargo.toml` and the README's install line, and the
-same version in `bindings/node/Cargo.toml` and `bindings/node/package.json` (its `version`
-and every one of its `optionalDependencies`), publishes the crate, and tags the commit it was
-published from. Pushing the `vX.Y.0` tag builds the Node addon for every platform and
-publishes `@leostera/datafox` to npm (the `Node` workflow). The `optionalDependencies` are how
-npm installs each platform's binary: `npm test` fails if they don't name every target at the
-package's version, and without them the published package installs but can't load.
+same version in `bindings/node/Cargo.toml` and `bindings/node/package.json`, publishes the
+crate, and tags the commit it was published from. Pushing the `vX.Y.0` tag builds the Node
+addon for every platform and publishes `@leostera/datafox` to npm (the `Node` workflow).
+
+npm installs each platform's binary through the package's `optionalDependencies`, which the
+repository doesn't list: the lockfile can't name binaries of a version not yet published.
+`npm publish` adds them in `prepublishOnly` (`napi prepublish`, which also publishes the
+platform packages), then `scripts/check-package.mjs` stops the publish if any target is
+missing. Never publish with `--ignore-scripts` without running both by hand: the package would
+install, then fail to load.
