@@ -10,7 +10,7 @@ authors:
 repository-code: "https://github.com/leostera/datafox"
 url: "https://datafox.leostera.dev"
 license: MIT
-version: "0.6.0"
+version: "0.7.0"
 date-released: "2026-12-06"
 keywords:
   - datalog
