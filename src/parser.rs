@@ -1,7 +1,7 @@
 use crate::ast::{Atom, Clause, Query};
 use crate::diagnostic::{Diagnostic, Span};
 use crate::error::{Error, Result};
-use crate::program::{Aggregate, Head, HeadTerm, Program, Rule};
+use crate::{Aggregate, Head, HeadTerm, Program, Rule};
 use crate::{Term, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -593,7 +593,7 @@ impl<'a> Parser<'a> {
                 "expected an infix operator, found end of input",
             )],
         })?;
-        let name = match operator.kind {
+        let name = match &operator.kind {
             TokenKind::GreaterThan => ">",
             TokenKind::GreaterThanOrEqual => ">=",
             TokenKind::LessThan => "<",
@@ -687,12 +687,12 @@ impl<'a> Parser<'a> {
                 "expected an operator in parenthesized term, found end of input",
             )],
         })?;
-        let name = match operator.kind {
+        let name = match &operator.kind {
             TokenKind::Plus => "+",
             TokenKind::Minus => "-",
             TokenKind::Star => "*",
             TokenKind::Slash => "/",
-            TokenKind::Identifier(ref value) | TokenKind::Quoted(ref value) => value.as_str(),
+            TokenKind::Identifier(value) | TokenKind::Quoted(value) => value.as_str(),
             _ => {
                 return Err(Error::Parse {
                     diagnostics: vec![

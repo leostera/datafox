@@ -22,14 +22,15 @@ use hashbrown::HashTable;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+use crate::Derived;
 use crate::body::{self, Source};
 use crate::compiled::{
     Aggregated, Aggregation, CompiledProgram, CompiledRule, Fold, Made, Projected, Stratum,
 };
 use crate::counts::Counts;
+use crate::derived::DerivedNumbers;
 use crate::numbers::{NUMBERED, Numbering, own_number};
 use crate::pipeline::{Batch, Context, FusedPlan, Pipeline, Relation, Relations};
-use crate::program::{Derived, DerivedNumbers};
 use crate::table::{
     BITS, Bits, Candidates, ColumnRange, Grouped, Keys, Matrix, Positions, Rows, Staged, Stored,
     Table, Taken, hash_row,
@@ -2525,7 +2526,7 @@ mod tests {
 
     #[test]
     fn sparse_and_string_binary_predicates_do_not_allocate_megabyte_bitsets() {
-        use super::{CompiledProgram, Numbering, bound, tables};
+        use super::{Numbering, bound, tables};
         use std::sync::Arc;
 
         // Mirrors an AST store for a 14k-node file where individual rules touch tiny or
@@ -2556,7 +2557,7 @@ mod tests {
         // 1. Non-recursive string-keyed binary predicate over 173 comments (unrelated to rust_node).
         let comment_rule =
             parse_program("header(F, L) :- rust_comment(F, L, _).").expect("comment rule");
-        let compiled = CompiledProgram::new(&env, &comment_rule).expect("compiled");
+        let compiled = env.compiled(&comment_rule).expect("compiled");
         let scoped_bound = bound(&compiled, facts, None);
         assert_eq!(
             scoped_bound,
@@ -2575,7 +2576,7 @@ mod tests {
 
         // 2. Non-recursive empty binary predicate (`rust_static` has 0 rows).
         let empty_rule = parse_program("found(F, L) :- rust_static(F, L).").expect("empty rule");
-        let compiled = CompiledProgram::new(&env, &empty_rule).expect("compiled");
+        let compiled = env.compiled(&empty_rule).expect("compiled");
         let scoped_bound = bound(&compiled, facts, None);
         assert_eq!(scoped_bound, 0);
         let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
@@ -2588,7 +2589,7 @@ mod tests {
         let int_pair =
             parse_program("pair(A, B) :- rust_node(A, _, L), rust_node(B, _, L), A < B, L < 2.")
                 .expect("pair rule");
-        let compiled = CompiledProgram::new(&env, &int_pair).expect("compiled");
+        let compiled = env.compiled(&int_pair).expect("compiled");
         let scoped_bound = bound(&compiled, facts, None);
         let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
         let built = tables(&compiled, facts, None, scoped_bound, &mut numbering);
@@ -2605,7 +2606,7 @@ mod tests {
              anc(A, C) :- anc(A, B), block_parent(B, C).\n",
         )
         .expect("sparse_rec");
-        let compiled = CompiledProgram::new(&env, &sparse_rec).expect("compiled");
+        let compiled = env.compiled(&sparse_rec).expect("compiled");
         let scoped_bound = bound(&compiled, facts, None);
         let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
         let built = tables(&compiled, facts, None, scoped_bound, &mut numbering);
@@ -2623,7 +2624,7 @@ mod tests {
              small(F, L) :- rust_comment(F, L, _).\n",
         )
         .expect("multi");
-        let compiled = CompiledProgram::new(&env, &multi).expect("compiled");
+        let compiled = env.compiled(&multi).expect("compiled");
         let needed = multi.needed(["small"]);
         let scoped_bound = bound(&compiled, facts, Some(&needed));
         assert_eq!(scoped_bound, 172 * 3 + 2);
@@ -2645,7 +2646,7 @@ mod tests {
 
     #[test]
     fn recursive_ast_walks_defer_megabyte_bitsets_and_dense_closures_promote_correctly() {
-        use super::{CompiledProgram, Numbering, bound, tables};
+        use super::{Numbering, bound, tables};
         use std::sync::Arc;
 
         // 14k-node AST where every node has a parent, plus sparse recursive rules
@@ -2678,7 +2679,7 @@ mod tests {
              glob_parent(G, P) :- glob_parent(G, M), rust_node(M, \"UseGroup\"), rust_parent(M, P).\n",
         )
         .expect("empty_rec");
-        let compiled = CompiledProgram::new(&env, &empty_rec).expect("compiled");
+        let compiled = env.compiled(&empty_rec).expect("compiled");
         let scoped = bound(&compiled, facts, None);
         let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
         let built = tables(&compiled, facts, None, scoped, &mut numbering);
@@ -2697,7 +2698,7 @@ mod tests {
              around(X, A) :- around(X, M), rust_parent(M, A), !rust_node(A, \"Fn\").\n",
         )
         .expect("around");
-        let compiled = CompiledProgram::new(&env, &around).expect("compiled");
+        let compiled = env.compiled(&around).expect("compiled");
         let scoped = bound(&compiled, facts, None);
         let mut numbering = Numbering::new(Arc::clone(facts.dictionary()));
         let built = tables(&compiled, facts, None, scoped, &mut numbering);
@@ -2727,7 +2728,7 @@ mod tests {
              points_to(P, A) :- assign(P, Q), points_to(Q, A).\n",
         )
         .expect("pts");
-        let compiled = CompiledProgram::new(&env, &pts).expect("compiled pts");
+        let compiled = env.compiled(&pts).expect("compiled pts");
         let scoped = bound(&compiled, ptr_facts, None);
         let mut numbering = Numbering::new(Arc::clone(ptr_facts.dictionary()));
         let built = tables(&compiled, ptr_facts, None, scoped, &mut numbering);

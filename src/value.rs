@@ -1,5 +1,7 @@
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Arc;
 
+use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
 
 /// Concrete constant values that can appear in Datalog facts and queries.
@@ -67,6 +69,15 @@ impl std::fmt::Display for Value {
             Self::String(value) => write!(f, "\"{value}\""),
         }
     }
+}
+
+/// The hash of some values, in order: of a whole tuple, or of the columns a lookup knows.
+pub(crate) fn hash_values<'v>(values: impl IntoIterator<Item = &'v Value>) -> u64 {
+    let mut hasher = FxBuildHasher.build_hasher();
+    for value in values {
+        value.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 #[cfg(test)]

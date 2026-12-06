@@ -42,6 +42,15 @@ impl OperatorOutcome {
     }
 }
 
+impl std::fmt::Debug for BinaryRelation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BinaryRelation")
+            .field("name", &self.name)
+            .field("known", &self.known)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 pub struct BinaryRelation {
     name: String,
@@ -121,6 +130,14 @@ impl BinaryRelation {
     }
 }
 
+impl std::fmt::Debug for BinaryOperator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BinaryOperator")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 pub struct BinaryOperator {
     name: String,
@@ -160,10 +177,10 @@ impl BinaryOperator {
 
 /// The builtins and facts every query may use. A prelude is shared: cloning one is a
 /// count, and only a prelude being changed is copied. The default one is built once.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Prelude(Arc<Builtins>);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Builtins {
     facts: InMemoryStorage,
     relations: BTreeMap<String, BinaryRelation>,

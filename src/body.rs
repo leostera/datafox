@@ -28,8 +28,8 @@ use std::sync::{Arc, Mutex};
 
 use rustc_hash::FxBuildHasher;
 
+use crate::builtins::Known;
 use crate::plan::{ExecutablePlan, PlannedClause, PlannedTerm};
-use crate::prelude::Known;
 use crate::relation::{Columns, KEYED_COLUMNS, Relations};
 use crate::{
     BinaryOperator, BinaryRelation, Error, FactStore, InMemoryStorage, OperatorOutcome, Prelude,
@@ -1028,7 +1028,7 @@ impl Test {
     fn new(relation: &BinaryRelation, right: &Term) -> Self {
         match (relation.kind(), right) {
             (Known::Regex { negated }, Term::Const(Value::String(pattern))) => Self::Regex {
-                regex: crate::prelude::regex(pattern),
+                regex: crate::builtins::regex(pattern),
                 negated,
             },
             _ => Self::Relation(relation.clone()),

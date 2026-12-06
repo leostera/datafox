@@ -138,7 +138,6 @@ fn key_of(pair: u64) -> u32 {
 
 /// The number a pair of [`Counts`] counts: its low half.
 #[inline]
-#[allow(clippy::cast_possible_truncation)]
 fn counted_of(pair: u64) -> u32 {
     pair as u32
 }

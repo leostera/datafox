@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 
 use crate::body::Body;
-use crate::compiled::{Compiled, CompiledProgram, compile_query};
+use crate::compiled::{Compiled, CompiledProgram, Planning, compile_query};
 use crate::evaluator::{Answer, Evaluator, eval_plan_streaming, stream_plan};
 #[cfg(feature = "gpu")]
 use crate::gpu::GpuAccelerator;
@@ -23,6 +23,22 @@ pub struct DatafoxEnvironment {
     /// Optional GPU compute accelerator shared across evaluations in this environment.
     #[cfg(feature = "gpu")]
     gpu: Option<Arc<GpuAccelerator>>,
+}
+
+impl std::fmt::Debug for DatafoxEnvironment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("DatafoxEnvironment");
+        debug
+            .field("prelude", &self.prelude)
+            .field(
+                "prepared_query_storage",
+                &self.prepared_query_storage.is_some(),
+            )
+            .field("compiled", &self.compiled.is_some());
+        #[cfg(feature = "gpu")]
+        debug.field("gpu", &self.gpu);
+        debug.finish()
+    }
 }
 
 impl DatafoxEnvironment {
@@ -70,17 +86,27 @@ impl DatafoxEnvironment {
 
     /// `program`, compiled: once, with a planning cache.
     pub(crate) fn compiled(&self, program: &Program) -> Result<Arc<CompiledProgram>> {
+        let prepare = |query: &Query| self.prepare(query);
+        let planning = Planning {
+            prelude: &self.prelude,
+            prepare: &prepare,
+        };
         match &self.compiled {
-            Some(compiled) => compiled.program(self, program),
-            None => Ok(Arc::new(CompiledProgram::new(self, program)?)),
+            Some(compiled) => compiled.program(planning, program),
+            None => Ok(Arc::new(CompiledProgram::new(planning, program)?)),
         }
     }
 
     /// `query`'s body, compiled: once, with a planning cache.
     pub(crate) fn compiled_query(&self, query: &Query) -> Result<Arc<Body>> {
+        let prepare = |query: &Query| self.prepare(query);
+        let planning = Planning {
+            prelude: &self.prelude,
+            prepare: &prepare,
+        };
         match &self.compiled {
-            Some(compiled) => compiled.query(self, query),
-            None => Ok(Arc::new(compile_query(self, query)?)),
+            Some(compiled) => compiled.query(planning, query),
+            None => Ok(Arc::new(compile_query(planning, query)?)),
         }
     }
 
@@ -94,7 +120,7 @@ impl DatafoxEnvironment {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct DatafoxEnvironmentBuilder {
     environment: DatafoxEnvironment,
 }
@@ -171,7 +197,7 @@ pub trait PreparedQueryStorage: Send + Sync {
 }
 
 /// Prepared queries in memory, shared: read at once by every evaluation using them.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct InMemoryPreparedQueryStorage {
     inner: Arc<RwLock<BTreeMap<PreparedQueryKey, Arc<PreparedQuery>>>>,
 }
@@ -224,6 +250,16 @@ pub struct DatafoxConfig<'store, S: ?Sized = crate::InMemoryStorage> {
     environment: DatafoxEnvironment,
     strategy: EvaluationStrategy,
     threads: Option<usize>,
+}
+
+impl<S: ?Sized> std::fmt::Debug for DatafoxConfig<'_, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatafoxConfig")
+            .field("environment", &self.environment)
+            .field("strategy", &self.strategy)
+            .field("threads", &self.threads)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'store, S: ?Sized> DatafoxConfig<'store, S> {
@@ -285,6 +321,16 @@ pub struct DatafoxClient<'store, S: ?Sized = crate::InMemoryStorage> {
     environment: DatafoxEnvironment,
     strategy: EvaluationStrategy,
     threads: Option<usize>,
+}
+
+impl<S: ?Sized> std::fmt::Debug for DatafoxClient<'_, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatafoxClient")
+            .field("environment", &self.environment)
+            .field("strategy", &self.strategy)
+            .field("threads", &self.threads)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'store, S: ?Sized> DatafoxClient<'store, S> {

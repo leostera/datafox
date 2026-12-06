@@ -15,12 +15,21 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::body::{Body, Keep, Plan, Reader, Source, run};
 use crate::error::Error;
-use crate::program::{Derived, body_query};
-use crate::relation::{Distinct, Relation, hash_values};
+use crate::relation::{Distinct, Relation};
+use crate::value::hash_values;
 use crate::{
-    Aggregate, DatafoxEnvironment, FactStore, FactTuple, HeadTerm, Prelude, Program, Query, Result,
+    Aggregate, FactStore, FactTuple, HeadTerm, Prelude, PreparedQuery, Program, Query, Result,
     Rule, Term, Value,
 };
+use crate::{Derived, body_query};
+
+/// What compiling needs of an environment: its prelude, and how it prepares a query,
+/// with the prepared queries it keeps.
+#[derive(Clone, Copy)]
+pub(crate) struct Planning<'e> {
+    pub(crate) prelude: &'e Prelude,
+    pub(crate) prepare: &'e dyn Fn(&Query) -> Result<Arc<PreparedQuery>>,
+}
 
 /// A program, compiled.
 pub(crate) struct CompiledProgram {
@@ -202,11 +211,11 @@ impl Fold {
 }
 
 impl CompiledProgram {
-    /// Compiles `program`, planning each rule's body in `environment`.
+    /// Compiles `program`, planning each rule's body with `planning`.
     ///
     /// # Errors
     /// As [`Program::strata`], or if a body can't be planned.
-    pub(crate) fn new(environment: &DatafoxEnvironment, program: &Program) -> Result<Self> {
+    pub(crate) fn new(planning: Planning<'_>, program: &Program) -> Result<Self> {
         let strata = program.strata()?;
         let predicates: Vec<String> = program.defined().into_iter().map(str::to_owned).collect();
         let numbers: FxHashMap<&str, usize> = predicates
@@ -214,7 +223,7 @@ impl CompiledProgram {
             .enumerate()
             .map(|(number, predicate)| (predicate.as_str(), number))
             .collect();
-        let prelude = environment.prelude();
+        let prelude = planning.prelude;
         let source = |predicate: &str| {
             numbers
                 .get(predicate)
@@ -240,7 +249,7 @@ impl CompiledProgram {
                 if !stratum.contains(&rule.head.predicate) {
                     continue;
                 }
-                let prepared = environment.prepare(&body_query(&rule.body)?)?;
+                let prepared = (planning.prepare)(&body_query(&rule.body)?)?;
                 let body = Body::lower(&prepared.bind(prelude)?, &source);
                 let slot = |variable: &str| {
                     body.slot(variable)
@@ -315,7 +324,17 @@ impl CompiledProgram {
         })
     }
 
-    /// Evaluates the relations `wanted` need (every one, if `None`) over `store`.
+    /// Whether the prelude has facts of a relation the program derives: then it's read
+    /// from both, which only the evaluation over values ([`CompiledProgram::evaluate`])
+    /// does.
+    pub(crate) fn derives_prelude_facts(&self) -> bool {
+        self.predicates
+            .iter()
+            .any(|predicate| self.prelude.facts().has(predicate))
+    }
+
+    /// Evaluates the relations `wanted` need (every one, if `None`) over `store`, by
+    /// value.
     ///
     /// # Errors
     /// If a body can't be evaluated.
@@ -324,25 +343,7 @@ impl CompiledProgram {
         program: &Program,
         store: &S,
         wanted: Option<&[&str]>,
-        #[cfg(feature = "gpu")] gpu: Option<&crate::gpu::GpuAccelerator>,
     ) -> Result<Derived> {
-        // A relation the program derives that the prelude has facts of too is read from
-        // both, which only the evaluation over values does.
-        if let Some(facts) = store.numbered()
-            && !self
-                .predicates
-                .iter()
-                .any(|predicate| self.prelude.facts().has(predicate))
-        {
-            return crate::dense::evaluate(
-                self,
-                program,
-                facts,
-                wanted,
-                #[cfg(feature = "gpu")]
-                gpu,
-            );
-        }
         let needed = wanted.map(|wanted| program.needed(wanted.iter().copied()));
         let mut derived = Derived::numbered(self.predicates.len());
         let mut staged: Vec<Distinct> = self
@@ -663,13 +664,13 @@ fn cached<K, V>(
 }
 
 impl Compiled {
-    /// `program` compiled in `environment`, compiling it if it wasn't yet.
+    /// `program` compiled with `planning`, compiling it if it wasn't yet.
     ///
     /// # Errors
     /// As [`CompiledProgram::new`].
     pub(crate) fn program(
         &self,
-        environment: &DatafoxEnvironment,
+        planning: Planning<'_>,
         program: &Program,
     ) -> Result<Arc<CompiledProgram>> {
         cached(
@@ -677,27 +678,23 @@ impl Compiled {
             FxBuildHasher.hash_one(program),
             |known| known == program,
             || program.clone(),
-            environment.prelude(),
-            || CompiledProgram::new(environment, program),
+            planning.prelude,
+            || CompiledProgram::new(planning, program),
         )
     }
 
-    /// `query`'s body, compiled in `environment`, compiling it if it wasn't yet.
+    /// `query`'s body, compiled with `planning`, compiling it if it wasn't yet.
     ///
     /// # Errors
     /// If it can't be planned.
-    pub(crate) fn query(
-        &self,
-        environment: &DatafoxEnvironment,
-        query: &Query,
-    ) -> Result<Arc<Body>> {
+    pub(crate) fn query(&self, planning: Planning<'_>, query: &Query) -> Result<Arc<Body>> {
         cached(
             &self.queries,
             FxBuildHasher.hash_one(query),
             |known| known == query,
             || query.clone(),
-            environment.prelude(),
-            || compile_query(environment, query),
+            planning.prelude,
+            || compile_query(planning, query),
         )
     }
 }
@@ -706,9 +703,9 @@ impl Compiled {
 ///
 /// # Errors
 /// If it can't be planned.
-pub(crate) fn compile_query(environment: &DatafoxEnvironment, query: &Query) -> Result<Body> {
-    let prepared = environment.prepare(query)?;
-    Ok(Body::lower(&prepared.bind(environment.prelude())?, &|_| {
+pub(crate) fn compile_query(planning: Planning<'_>, query: &Query) -> Result<Body> {
+    let prepared = (planning.prepare)(query)?;
+    Ok(Body::lower(&prepared.bind(planning.prelude)?, &|_| {
         Source::Store
     }))
 }

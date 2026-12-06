@@ -43,7 +43,7 @@ All of the crate is in `src/`.
 | Module | What's there |
 | --- | --- |
 | `lib.rs`, `error.rs` | The public API, its macros, and `Error`. |
-| `parser.rs`, `ast.rs`, `diagnostic.rs`, `pretty.rs` | The syntax: parsing, syntax trees, diagnostics with spans, and formatting back to text. |
+| `parser.rs`, `ast.rs`, `diagnostic.rs`, `pretty.rs` | The syntax: parsing, syntax trees (atoms, queries, rules, `Program` and its strata), diagnostics with spans, and formatting back to text. |
 | `value.rs`, `term.rs`, `substitution.rs`, `unify.rs` | Values, terms, and bindings of variables to values. |
 | `storage.rs` | `FactStore`, `Storage`, `InMemoryStorage` and `NumberedFacts`. |
 | `universe.rs` | A read-only snapshot over a `Storage`. |
@@ -51,8 +51,9 @@ All of the crate is in `src/`.
 | `client.rs` | `DatafoxClient`, `DatafoxConfig`, `DatafoxEnvironment`, and the storage for prepared queries and compiled programs. |
 | `plan.rs` | `Planner` and `PreparedQuery`. |
 | `evaluator.rs` | Answering queries: on one thread, on several, or streamed from a `Storage`. |
-| `prelude.rs` | The builtins: relations such as `<` and `startsWith`, operators such as `+`, and ambient facts. |
-| `program.rs` | `Program`, strata, `evaluate` and its variants, `Derived` and `Layered`. |
+| `builtins.rs` | The prelude's builtins: relations such as `<` and `startsWith`, operators such as `+`, and ambient facts. |
+| `program.rs` | `evaluate` and its variants: the dense evaluation when the store is numbered, the evaluation over values otherwise. |
+| `derived.rs` | What a program derived (`Derived`), and the stores that layer it over another (`Layered`, `LayeredStorage`). |
 | `compiled.rs` | A compiled program, evaluated over values, and the choice of which evaluator runs. |
 | `body.rs` | Bodies compiled to steps over numbered slots: their order, and how they run. |
 | `relation.rs` | Relations derived over values. |

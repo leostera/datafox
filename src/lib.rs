@@ -41,10 +41,12 @@
 
 mod ast;
 mod body;
+mod builtins;
 mod client;
 mod compiled;
 mod counts;
 mod dense;
+mod derived;
 mod diagnostic;
 pub mod error;
 mod evaluator;
@@ -56,7 +58,6 @@ mod numbers;
 mod parser;
 mod pipeline;
 mod plan;
-mod prelude;
 mod pretty;
 mod program;
 mod relation;
@@ -68,11 +69,14 @@ mod unify;
 mod universe;
 mod value;
 
-pub use ast::{Atom, Clause, Query};
+pub(crate) use ast::body_query;
+pub use ast::{Aggregate, Atom, Clause, Head, HeadTerm, Program, Query, Rule};
+pub use builtins::{BinaryOperator, BinaryRelation, OperatorOutcome, Prelude, RelationOutcome};
 pub use client::{
     DatafoxClient, DatafoxConfig, DatafoxEnvironment, DatafoxEnvironmentBuilder,
     InMemoryPreparedQueryStorage, PlanningCache, PreparedQueryKey, PreparedQueryStorage,
 };
+pub use derived::{Derived, Layered, LayeredScan, LayeredStorage};
 pub use diagnostic::{Diagnostic, Span};
 pub use error::{Error, Result};
 pub use evaluator::{Answer, Evaluation, EvaluationStrategy};
@@ -81,12 +85,8 @@ pub use gpu::GpuAccelerator;
 pub use load::{FactColumn, LoadError};
 pub use parser::{parse_program, parse_queries, parse_query};
 pub use plan::{Estimator, PREPARED_QUERY_FORMAT_VERSION, Plan, Planner, PreparedQuery};
-pub use prelude::{BinaryOperator, BinaryRelation, OperatorOutcome, Prelude, RelationOutcome};
 pub use pretty::{format_queries, format_query};
-pub use program::{
-    Aggregate, Derived, Head, HeadTerm, Layered, LayeredScan, LayeredStorage, Program, Rule,
-    evaluate, evaluate_in, evaluate_streaming,
-};
+pub use program::{evaluate, evaluate_in, evaluate_streaming};
 pub use storage::{
     AtomRole, FactEstimate, FactId, FactRequest, FactRequestHints, FactRequestMode, FactScan,
     FactStore, FactTuple, InMemoryStorage, NumberedFacts, NumberedFactsBuilder, PatternValue,
@@ -126,6 +126,7 @@ macro_rules! subst {
 // The README's examples, compiled and run by `cargo test --doc`, so they stay true.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
+#[derive(Debug)]
 pub struct ReadmeExamples;
 
 #[cfg(test)]

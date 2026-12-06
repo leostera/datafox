@@ -42,6 +42,7 @@ impl EvaluationStrategy {
 }
 
 /// Iterator over substitutions produced by an evaluator run.
+#[derive(Debug)]
 pub struct Evaluation {
     substitutions: IntoIter<Substitution>,
 }
@@ -198,17 +199,15 @@ impl<S: FactStore + ?Sized> Default for EvaluatorBuilder<'_, S> {
 }
 
 impl<'store, S: FactStore + ?Sized> Evaluator<'store, S> {
-    pub(crate) fn builder() -> EvaluatorBuilder<'store, S> {
-        EvaluatorBuilder::default()
-    }
-
     pub(crate) fn new(
         storage: &'store S,
         prelude: Prelude,
         strategy: EvaluationStrategy,
         threads: Option<usize>,
     ) -> Result<Self> {
-        let mut builder = Self::builder().with_store(storage).with_prelude(prelude);
+        let mut builder = EvaluatorBuilder::default()
+            .with_store(storage)
+            .with_prelude(prelude);
         builder = match strategy {
             EvaluationStrategy::Serial => builder.serial(),
             EvaluationStrategy::Parallel { seed_threshold } => {

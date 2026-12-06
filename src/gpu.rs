@@ -19,10 +19,10 @@ use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use wgpu::util::DeviceExt;
 
+use crate::Aggregate;
 use crate::body::{SimpleAtom, Source};
 use crate::compiled::{Aggregated, CompiledRule, Made, Projected, Stratum};
 use crate::numbers::NUMBERED;
-use crate::program::Aggregate;
 use crate::table::{Positions, Rows, Stored, Table};
 use crate::{Error, Result};
 
@@ -1841,9 +1841,8 @@ fn dispatch_in_pass(
     pass.dispatch_workgroups(grid_x, grid_y, 1);
 }
 
-// ---------------------------------------------------------------------------
-// Syntactic recognition of GPU-eligible strata (zero predicate-name matching)
-// ---------------------------------------------------------------------------
+// Recognizing the strata the GPU runs, by their rules' shapes alone: never by a
+// predicate's name.
 
 enum EdgeSource<'a> {
     Store(&'a str),
@@ -2106,9 +2105,7 @@ impl<'a> FrontierPlan<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Host-side CSR construction & parallel bitset unpacking
-// ---------------------------------------------------------------------------
+// Building edge lists (CSRs) on the host, and unpacking bits on every core.
 
 struct DstCsr {
     dst_rows: Vec<u32>,

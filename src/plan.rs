@@ -178,6 +178,16 @@ pub struct Planner<'a, S: FactStore + ?Sized = crate::InMemoryStorage> {
     prelude: &'a Prelude,
 }
 
+impl<S: FactStore + ?Sized> std::fmt::Debug for Planner<'_, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Planner")
+            .field("storage", &self.storage.is_some())
+            .field("estimator", &self.estimator.is_some())
+            .field("prelude", &self.prelude)
+            .finish()
+    }
+}
+
 /// How many rows of `predicate` may match a pattern.
 pub type Estimator<'a> = dyn Fn(&str, &[Option<Value>]) -> usize + 'a;
 

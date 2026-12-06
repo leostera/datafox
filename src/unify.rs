@@ -1,6 +1,7 @@
 use crate::{Atom, Error, Result, Substitution, Term, Value};
 
 /// Stateless helpers for unification and atom-to-tuple matching.
+#[derive(Debug)]
 pub struct Unifier;
 
 impl Unifier {

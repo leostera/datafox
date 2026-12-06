@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use hashbrown::HashTable;
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -752,7 +753,7 @@ impl ColumnIndex {
 }
 
 fn hash_value(value: &Value) -> u64 {
-    crate::relation::hash_values([value])
+    crate::value::hash_values([value])
 }
 
 impl PartialEq for InMemoryStorage {
@@ -782,7 +783,6 @@ impl Serialize for InMemoryStorage {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
         let facts: BTreeMap<&str, &Vec<FactTuple>> = self
             .relations()
             .iter()
@@ -926,6 +926,7 @@ impl InMemoryStorage {
     }
 }
 
+#[derive(Debug)]
 pub enum FactScan<'store, 'pattern> {
     Empty,
     All {

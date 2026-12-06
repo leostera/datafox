@@ -5,24 +5,15 @@
 //! Every lookup compares the tuples it finds against what it looks for, so a collision
 //! costs a comparison, never a wrong answer.
 
-use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Range;
 use std::slice;
 use std::sync::OnceLock;
 
 use hashbrown::HashTable;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxHashMap;
 
+use crate::value::hash_values;
 use crate::{FactEstimate, FactTuple, Value, matches_pattern};
-
-/// The hash of some values, in order: of a whole tuple, or of the columns a lookup knows.
-pub(crate) fn hash_values<'v>(values: impl IntoIterator<Item = &'v Value>) -> u64 {
-    let mut hasher = FxBuildHasher.build_hasher();
-    for value in values {
-        value.hash(&mut hasher);
-    }
-    hasher.finish()
-}
 
 /// Tuples by a hash of some of their columns, to their positions, in the order added.
 pub(crate) type Index = FxHashMap<u64, Vec<u32>>;
@@ -230,6 +221,7 @@ pub(crate) fn hash_columns(tuple: &[Value], columns: Columns) -> u64 {
 }
 
 /// The tuples of a derived relation that match a pattern.
+#[derive(Debug)]
 pub enum RelationScan<'store, 'pattern> {
     Empty,
     All {

@@ -15,7 +15,7 @@
 //! comparison, never a wrong answer.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hashbrown::HashTable;
@@ -657,7 +657,6 @@ fn group_by_number(
                 starts[group_of(row)] += 1;
             }
         } else {
-            use std::sync::atomic::AtomicU32;
             let atomic_counts: Vec<AtomicU32> = (0..groups).map(|_| AtomicU32::new(0)).collect();
             rows.numbers(0..rows.len())
                 .par_chunks(arity * PARALLEL_GROUPING)

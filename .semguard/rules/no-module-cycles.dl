@@ -1,0 +1,20 @@
+% Modules don't depend on each other in a circle: structure/no-module-cycles, from the
+% references it can tell apart.
+%
+% semguard matches a method call by its name only: any `.get(` reads as a call of
+% `client::PreparedQueryStorage::get`, and any `.build()` of
+% `client::DatafoxEnvironmentBuilder::build`, so the pack's rule found one cycle through
+% fifteen modules that weren't in one. A module that uses another's type names it in a
+% `use`, a signature or a path too, so leaving method calls out keeps every real
+% dependency. Tests may use anything.
+datafox_test(S) :- rust:test_only(S).
+datafox_test(S) :- within(S, T), rust:test_only(T).
+% `S` is in `M`, a module of `P`'s.
+datafox_in(S, P, M) :- within(S, M), parent(M, P), symbol(M, module, _).
+datafox_uses(P, A, B) :-
+  ref(From, To, Kind, _, _), Kind != "method", !datafox_test(From),
+  datafox_in(From, P, A), datafox_in(To, P, B), A != B.
+datafox_reaches(P, A, B) :- datafox_uses(P, A, B).
+datafox_reaches(P, A, C) :- datafox_reaches(P, A, B), datafox_uses(P, B, C).
+ref(From, To, Kind, File, Line), Kind != "method", !datafox_test(From),
+  datafox_in(From, P, A), datafox_in(To, P, B), A != B, datafox_reaches(P, B, A)

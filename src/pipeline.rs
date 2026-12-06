@@ -13,8 +13,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::body::{self, Arg, Plan, Step};
+use crate::builtins::Known;
 use crate::numbers::Numbering;
-use crate::prelude::Known;
 use crate::table::{Each, Grouped, Rows, Stored, Table, ones};
 use crate::{BinaryOperator, BinaryRelation, Error, OperatorOutcome, Result, Value};
 
@@ -35,6 +35,7 @@ pub(crate) enum Relation {
 }
 
 /// What a pipeline is built against: where each atom's rows are, and what finds them.
+// semguard: -rust/single-impl-trait -- a pipeline reads relations through it, so it doesn't depend on dense, which runs pipelines
 pub(crate) trait Relations {
     fn numbering(&self) -> &Numbering;
     /// Where the rows of `atom` are.
