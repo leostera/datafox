@@ -1,0 +1,144 @@
+// Opening the GPU in the background while evaluations start (src/gpu.rs
+// `GpuAccelerator::start` and `GpuAccelerator::gpu`).
+//
+// `start` spawns a thread that opens the device, keeping its `JoinHandle` in a `Mutex`, or
+// no handle if the thread couldn't be spawned. Each evaluation that needs the device calls
+// `gpu()`: `OnceLock::get_or_init` runs one caller's closure, which takes the handle and
+// joins the thread, while the other callers wait for its answer.
+
+type Caller;
+
+type Opener = | Opening | Opened | Failed | NotSpawned
+type Once = | Empty | Running(Caller) | Set(Bool)
+type Pc = | Idle | Taking | Joining | Answered(Bool)
+
+// A bug model takes the handle without the `OnceLock`.
+const ONCE: Bool;
+
+struct State {
+    opener: Opener,
+    handle: Bool,
+    once: Once,
+    pc: Map<Caller, Pc>,
+}
+
+impl State {
+    action init() -> State {
+        let opener = one_of({ Opening, NotSpawned });
+        State {
+            opener,
+            handle: opener == Opening,
+            once: Empty,
+            pc: { c -> Idle for c: Caller },
+        }
+    }
+
+    // The thread opens the device, or fails to.
+    action open(self) -> State {
+        require self.opener == Opening;
+        any {
+            Self { ..self, opener: Opened },
+            Self { ..self, opener: Failed },
+        }
+    }
+
+    // `get_or_init`: answers what's set, runs the closure if nothing is, and otherwise
+    // waits.
+    action call(self, c: Caller) -> State {
+        require self.pc[c] == Idle;
+        if !ONCE {
+            Self { ..self, pc: self.pc.update(c, Taking) }
+        } else {
+            match self.once {
+                Set(some) => Self { ..self, pc: self.pc.update(c, Answered(some)) },
+                Empty => Self { ..self, once: Running(c), pc: self.pc.update(c, Taking) },
+                Running(_) => Self { ..self, pc: self.pc.update(c, Joining) },
+            }
+        }
+    }
+
+    // The closure locks the mutex and takes the handle: no handle answers `None`.
+    action take(self, c: Caller) -> State {
+        require self.pc[c] == Taking;
+        if self.handle {
+            Self { ..self, handle: false, pc: self.pc.update(c, Joining) }
+        } else {
+            self.answer(c, false)
+        }
+    }
+
+    // The closure joins the thread; a waiting caller reads what it set.
+    action join(self, c: Caller) -> State {
+        require self.pc[c] == Joining;
+        if self.once == Running(c) || !ONCE {
+            require self.opener == Opened || self.opener == Failed;
+            self.answer(c, self.opener == Opened)
+        } else {
+            require let Set(some) = self.once;
+            Self { ..self, pc: self.pc.update(c, Answered(some)) }
+        }
+    }
+
+    fn answer(self, c: Caller, some: Bool) -> State {
+        Self {
+            ..self,
+            once: if ONCE { Set(some) } else { self.once },
+            pc: self.pc.update(c, Answered(some)),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            self.open(),
+            any c: Caller { any { self.call(c), self.take(c), self.join(c) } },
+        }
+    }
+
+    // No caller is told there's no device when it opened.
+    fn device_if_opened(self) -> Bool {
+        all c: Caller { self.pc[c] == Answered(false) ==> self.opener != Opened && self.opener != Opening }
+    }
+
+    // Every caller is told the same.
+    fn one_answer(self) -> Bool {
+        all a: Caller { all b: Caller {
+            (self.pc[a] == Answered(true) && self.pc[b] == Answered(false)) ==> false
+        } }
+    }
+
+    fn all_answered() -> Temporal {
+        all c: Caller { leads_to(|s: State| s.pc[c] != Idle, |s: State| s.pc[c] == Answered(true) || s.pc[c] == Answered(false)) }
+    }
+
+    fn is_done(self) -> Bool {
+        all c: Caller { self.pc[c] == Answered(true) || self.pc[c] == Answered(false) }
+    }
+}
+
+model three_callers {
+    type Caller = {c1, c2, c3};
+    const ONCE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::device_if_opened, State::one_answer];
+    symmetry = [Caller];
+    terminal = State::is_done;
+}
+
+model callers_answered {
+    type Caller = {c1, c2};
+    const ONCE = true;
+    init = State::init;
+    next = State::next;
+    properties = [State::all_answered];
+    fairness = [weakly_fair(|s: State| s.next())];
+    terminal = State::is_done;
+}
+
+// Without the `OnceLock`, a caller that finds the handle taken is told there's no
+// device while another caller is still joining the thread that opens it.
+model without_once {
+    ..three_callers;
+    const ONCE = false;
+    expect = invariant(State::device_if_opened);
+}

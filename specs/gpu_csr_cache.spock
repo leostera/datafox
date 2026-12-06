@@ -1,0 +1,170 @@
+// The GPU's cache of edge lists (CSRs) built from stored relations, kept across
+// evaluations (src/gpu.rs `lookup_frontier_csr`, `insert_frontier_csr`; src/storage.rs
+// `InMemoryStorage::load`).
+//
+// Storages share a relation's rows through an `Arc<Stored>`, and adding facts to one goes
+// through `Arc::make_mut`. The cache keeps a `Weak<Stored>` with each CSR, and finds a CSR
+// for an evaluation when its `Weak` upgrades to the `Arc` the evaluation reads. An
+// allocation is reused only once no `Arc` or `Weak` points at it.
+
+const SNAPSHOTS: Int;
+type Snapshot = 0..SNAPSHOTS;
+const ALLOCATIONS: Int;
+type Allocation = 0..ALLOCATIONS;
+const VERSIONS: Int;
+type Version = 0..VERSIONS;
+const CACHED: Int;
+
+// A bug model's cache doesn't keep a `Weak`: it remembers the allocation only.
+const WEAK: Bool;
+
+struct Cached {
+    allocation: Allocation,
+    version: Version,
+}
+
+struct State {
+    // What each storage's relation points at, if it has one.
+    holds: Map<Snapshot, Option<Allocation>>,
+    // What each allocation holds, and how many `Arc`s and `Weak`s point at it.
+    contents: Map<Allocation, Version>,
+    strong: Map<Allocation, 0..=SNAPSHOTS>,
+    weak: Map<Allocation, 0..=CACHED>,
+    cache: Seq<Cached>,
+    // Whether an evaluation read a CSR built from other rows than its own.
+    stale: Bool,
+}
+
+fn count(cache: Seq<Cached>, a: Allocation) -> Int {
+    if cache.len() == 0 { 0 } else { (if cache.head().allocation == a { 1 } else { 0 }) + count(cache.tail(), a) }
+}
+
+// The first CSR built from `a`, if any.
+fn find(cache: Seq<Cached>, a: Allocation) -> Option<Version> {
+    if cache.len() == 0 {
+        None
+    } else if cache.head().allocation == a {
+        Some(cache.head().version)
+    } else {
+        find(cache.tail(), a)
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            holds: { s -> if s == 0 { Some(0) } else { None } for s: Snapshot },
+            contents: { a -> 0 for a: Allocation },
+            strong: { a -> if a == 0 { 1 } else { 0 } for a: Allocation },
+            weak: { a -> 0 for a: Allocation },
+            cache: [],
+            stale: false,
+        }
+    }
+
+    fn free(self, a: Allocation) -> Bool {
+        self.strong[a] == 0 && (self.weak[a] == 0 || !WEAK)
+    }
+
+    // A storage is cloned into an empty slot: both share the relation's rows.
+    action clone_storage(self, from: Snapshot, to: Snapshot) -> State {
+        require let Some(a) = self.holds[from];
+        require self.holds[to] == None;
+        Self { ..self, holds: self.holds.update(to, Some(a)), strong: self.strong.update(a, self.strong[a] + 1) }
+    }
+
+    action drop_storage(self, s: Snapshot) -> State {
+        require let Some(a) = self.holds[s];
+        Self { ..self, holds: self.holds.update(s, None), strong: self.strong.update(a, self.strong[a] - 1) }
+    }
+
+    // `Arc::make_mut` and `Stored::extend`: in place when nothing else points at the rows;
+    // into a new allocation otherwise, copied if another `Arc` reads them, moved if only
+    // `Weak`s do.
+    action add_facts(self, s: Snapshot) -> State {
+        require let Some(a) = self.holds[s];
+        require self.contents[a] + 1 < VERSIONS;
+        let version = self.contents[a] + 1;
+        if self.strong[a] == 1 && (self.weak[a] == 0 || !WEAK) {
+            Self { ..self, contents: self.contents.update(a, version) }
+        } else {
+            let b = one_of({ b for b: Allocation if b != a && self.free(b) });
+            Self {
+                ..self,
+                holds: self.holds.update(s, Some(b)),
+                contents: self.contents.update(b, version),
+                strong: self.strong.update(a, self.strong[a] - 1).update(b, 1),
+            }
+        }
+    }
+
+    // An evaluation of storage `s` that runs a frontier stratum on the GPU: it drops the
+    // entries whose rows are gone, then reads the CSR built from its rows, or builds one
+    // and caches it, dropping the oldest past CACHED.
+    action evaluate(self, s: Snapshot) -> State {
+        require let Some(a) = self.holds[s];
+        let live = self.retain_live(self.cache);
+        let pruned = Self {
+            ..self,
+            cache: live,
+            weak: { b -> if WEAK { count(live, b) } else { 0 } for b: Allocation },
+        };
+        match find(live, a) {
+            Some(version) => Self { ..pruned, stale: pruned.stale || version != pruned.contents[a] },
+            None => {
+                let added = live.push(Cached { allocation: a, version: pruned.contents[a] });
+                let kept = if added.len() > CACHED { added.tail() } else { added };
+                Self { ..pruned, cache: kept, weak: { b -> if WEAK { count(kept, b) } else { 0 } for b: Allocation } }
+            }
+        }
+    }
+
+    // `cache.retain(|entry| entry.stored.strong_count() > 0)`.
+    fn retain_live(self, cache: Seq<Cached>) -> Seq<Cached> {
+        if cache.len() == 0 {
+            cache
+        } else if self.strong[cache.head().allocation] > 0 {
+            [cache.head()] ++ self.retain_live(cache.tail())
+        } else {
+            self.retain_live(cache.tail())
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any from: Snapshot { any to: Snapshot { self.clone_storage(from, to) } },
+            any s: Snapshot { any { self.drop_storage(s), self.add_facts(s), self.evaluate(s) } },
+        }
+    }
+
+    // Every CSR an evaluation reads was built from the rows it evaluates.
+    fn fresh(self) -> Bool {
+        !self.stale
+    }
+}
+
+model two_storages {
+    const SNAPSHOTS = 2;
+    const ALLOCATIONS = 4;
+    const VERSIONS = 4;
+    const CACHED = 2;
+    const WEAK = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::fresh];
+    deadlock = false;
+}
+
+model three_storages {
+    ..two_storages;
+    const SNAPSHOTS = 3;
+    const ALLOCATIONS = 5;
+}
+
+// Without the `Weak`, a dropped relation's allocation is reused for other rows, and the
+// cache answers with the CSR of the old ones.
+model without_weak {
+    ..two_storages;
+    const WEAK = false;
+    expect = invariant(State::fresh);
+}

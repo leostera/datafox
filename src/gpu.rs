@@ -969,7 +969,7 @@ impl Gpu {
         let has_load = !load_dispatches.is_empty();
 
         // Adaptive batch size: starts small (4 rounds) so short fixpoints exit promptly,
-        // and doubles up to 64 rounds per submission to amortize CPU↔GPU sync on long runs.
+        // and doubles up to `MAX_BATCH_ROUNDS` per submission to amortize CPU↔GPU sync on long runs.
         // `b_round_new` is cleared only once before the final commit of each batch, avoiding
         // mid-loop blit encoder switches.
         let mut batch_rounds: usize = 4;

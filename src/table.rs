@@ -3663,4 +3663,152 @@ mod tests {
         assert!(wide.as_matrix().expect("wide").has(&[1, 12], true));
         assert!(wide.as_matrix().expect("wide").has(&[1, 4_500], true));
     }
+
+    /// The plans and representations `specs/representation.spock` starts a table with.
+    #[derive(Clone, Copy, Debug)]
+    enum Start {
+        Hashed,
+        Bits,
+        Matrix,
+        PlannedBits,
+        PlannedMatrix,
+    }
+
+    /// Runs semi-naive transitive closure over `edge` on a table started as `start`, as
+    /// `Evaluation::solve` and `Evaluation::commit` do, and writes each step for `spock
+    /// trace specs/representation.spock --model three_nodes`: a line of JSON each.
+    fn representation_trace(edge: &[[u32; 2]], start: Start, order: u64) -> Vec<String> {
+        const NODES: u32 = 3;
+        const FITS: u32 = 2;
+        const PROMOTE: usize = 2;
+        const MAX_DERIVATIONS: usize = 2;
+        let fits = || [Positions::Below(FITS), Positions::Below(FITS)];
+        let mut table = match start {
+            Start::Hashed => Table::new(2, None),
+            Start::Bits => Table::new(2, Some(fits().to_vec())),
+            Start::Matrix => Table::matrix(fits(), false),
+            Start::PlannedBits => Table::lazy_bits(2, fits().to_vec()),
+            Start::PlannedMatrix => Table::lazy_matrix(fits(), false),
+        };
+        match &mut table.planned {
+            Some(PlannedBits::Bits { promote_at, .. } | PlannedBits::Matrix { promote_at, .. }) => {
+                *promote_at = PROMOTE;
+            }
+            None => {}
+        }
+        let mut staged = Staged::new(2);
+        staged.stage_matrix(&table);
+
+        let pairs = |rows: &Rows, range: Range<usize>| -> Vec<[u32; 2]> {
+            rows.each(range).map(|row| [row[0], row[1]]).collect()
+        };
+        let state = |table: &Table, done: bool| {
+            let all = pairs(table.rows(), 0..table.len());
+            let mut distinct = all.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            serde_json::json!({
+                "rows": distinct,
+                "twice": distinct.len() != all.len(),
+                "has_bits": table.bits.is_some(),
+                "has_matrix": table.matrix.is_some(),
+                "planned": match table.planned {
+                    None => "NoPlan",
+                    Some(PlannedBits::Bits { .. }) => "PlanBits",
+                    Some(PlannedBits::Matrix { .. }) => "PlanMatrix",
+                },
+                "phase": if done { "Done" } else { "Stage" },
+            })
+        };
+        let mut init = state(&table, false);
+        init["edge"] = serde_json::json!(edge);
+        let mut lines = vec![serde_json::json!({ "state": init }).to_string()];
+
+        // A round's derivations, each pair at most MAX_DERIVATIONS times, in an order
+        // `order` picks.
+        let mut derivations: Vec<[u32; 2]> = edge.to_vec();
+        let mut shuffle = order;
+        // A closure of three nodes takes a few rounds: more is a bug the trace shows.
+        for _round in 0..32 {
+            for i in (1..derivations.len()).rev() {
+                shuffle = shuffle
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                derivations.swap(i, (shuffle >> 33) as usize % (i + 1));
+            }
+            for pair in &derivations {
+                staged.stage(&table, pair);
+                lines.push(
+                    serde_json::json!({
+                        "action": "stage",
+                        "args": [pair],
+                        "state": state(&table, false),
+                    })
+                    .to_string(),
+                );
+            }
+            let was_matrix = table.as_matrix().is_some();
+            let added = staged.commit(&mut table);
+            if !added.is_empty() {
+                table.maybe_promote(added.clone());
+            }
+            if table.as_matrix().is_some() && !was_matrix {
+                staged.stage_matrix(&table);
+            }
+            let done = added.is_empty();
+            lines.push(
+                serde_json::json!({ "action": "commit", "args": [], "state": state(&table, done) })
+                    .to_string(),
+            );
+            if done {
+                return lines;
+            }
+            let delta = pairs(table.rows(), added);
+            derivations = (0..NODES)
+                .flat_map(|x| (0..NODES).map(move |z| [x, z]))
+                .flat_map(|[x, z]| {
+                    let found = (0..NODES)
+                        .filter(|&y| delta.contains(&[x, y]) && edge.contains(&[y, z]))
+                        .count();
+                    std::iter::repeat_n([x, z], found.min(MAX_DERIVATIONS))
+                })
+                .collect();
+        }
+        lines
+    }
+
+    /// Every graph of three nodes, from every start, in two orders: the traces `spock
+    /// trace` checks against `specs/representation.spock`, written to
+    /// `$SPOCK_TRACE_DIR/representation` when it's set (`specs/trace.sh`).
+    #[test]
+    fn representation_traces_follow_the_spec() {
+        let all: Vec<[u32; 2]> = (0..3).flat_map(|x| (0..3).map(move |z| [x, z])).collect();
+        let dir = std::env::var_os("SPOCK_TRACE_DIR")
+            .map(|dir| std::path::PathBuf::from(dir).join("representation"));
+        if let Some(dir) = &dir {
+            std::fs::create_dir_all(dir).expect("a trace directory");
+        }
+        let starts = [
+            Start::Hashed,
+            Start::Bits,
+            Start::Matrix,
+            Start::PlannedBits,
+            Start::PlannedMatrix,
+        ];
+        for graph in 0_u32..(1 << all.len()) {
+            let edge: Vec<[u32; 2]> = (0..all.len())
+                .filter(|&i| graph & (1 << i) != 0)
+                .map(|i| all[i])
+                .collect();
+            for start in starts {
+                for order in [1, 2] {
+                    let lines = representation_trace(&edge, start, u64::from(graph) * 7 + order);
+                    if let Some(dir) = &dir {
+                        let path = dir.join(format!("{graph:03}-{start:?}-{order}.jsonl"));
+                        std::fs::write(path, lines.join("\n") + "\n").expect("a trace");
+                    }
+                }
+            }
+        }
+    }
 }

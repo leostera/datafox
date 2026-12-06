@@ -1,0 +1,344 @@
+// How a recursive relation's table keeps its rows while semi-naive evaluation grows it:
+// by hash, as bits, or as a matrix of bits, possibly planned and promoted once it has
+// enough rows, and given up for a hash table when a row doesn't fit (src/table.rs,
+// src/dense.rs `Evaluation::commit`).
+//
+// The relation is `path(X, Z) :- edge(X, Z). path(X, Z) :- path(X, Y), edge(Y, Z).` Rows
+// are pairs of nodes. Bits and matrices have a position for nodes in FITS only, so a row
+// with a node outside it doesn't fit them.
+//
+// A round stages each row it derives, once per derivation, in any order (`stage`), then
+// commits (`commit`): what `Staged::stage`, `Staged::stage_hashed`, `Staged::commit`,
+// `Table::give_up_bits` and `Table::maybe_promote` do, with each index as a set.
+
+const N: Int;
+type Node = 0..N;
+type Pair = (Node, Node);
+
+const FITS: Int;
+const PROMOTE: Int;
+const MAX_DERIVATIONS: Int;
+const EDGES: Int;
+
+// What a bug model leaves out.
+const STAGE_MATRIX_ON_PROMOTE: Bool;
+const MATRIX_DELTA_ON_PROMOTE: Bool;
+const REHASH_ON_GIVE_UP: Bool;
+
+type Plan = | NoPlan | PlanBits | PlanMatrix
+
+type Phase = | Stage | Done
+
+struct State {
+    edge: Set<Pair>,
+    // The table: its rows, whether it was given one it had, and what finds them.
+    rows: Set<Pair>,
+    twice: Bool,
+    hashed: Set<Pair>,
+    has_bits: Bool,
+    bits: Set<Pair>,
+    has_matrix: Bool,
+    matrix: Set<Pair>,
+    matrix_delta: Set<Pair>,
+    planned: Plan,
+    // The round: what it has left to stage, how many times each, and what it staged.
+    left: Map<Pair, 0..=MAX_DERIVATIONS>,
+    staged: Set<Pair>,
+    staged_twice: Bool,
+    staged_hashed: Set<Pair>,
+    has_staged_matrix: Bool,
+    staged_matrix: Set<Pair>,
+    overflowed: Bool,
+    phase: Phase,
+}
+
+fn fits(p: Pair) -> Bool {
+    p.0 < FITS && p.1 < FITS
+}
+
+fn joined(delta: Set<Pair>, edge: Set<Pair>) -> Set<Pair> {
+    { (d.0, e.1) for (d, e) in { (d, e) for d in delta, e in edge if d.1 == e.0 } }
+}
+
+fn closure(s: Set<Pair>, edge: Set<Pair>, fuel: Int) -> Set<Pair> {
+    if fuel == 0 {
+        s
+    } else {
+        closure(s | joined(s, edge), edge, fuel - 1)
+    }
+}
+
+// How many derivations of each pair joining `delta` with `edge` finds, at most
+// MAX_DERIVATIONS.
+fn derivations(delta: Set<Pair>, edge: Set<Pair>) -> Map<Pair, 0..=MAX_DERIVATIONS> {
+    {
+        (x, z) -> at_most(MAX_DERIVATIONS, { y for y: Node if (x, y) in delta && (y, z) in edge }.len())
+        for x: Node, z: Node
+    }
+}
+
+fn at_most(limit: Int, n: Int) -> Int {
+    if n < limit { n } else { limit }
+}
+
+fn seeded(edge: Set<Pair>) -> Map<Pair, 0..=MAX_DERIVATIONS> {
+    { (x, z) -> if (x, z) in edge { 1 } else { 0 } for x: Node, z: Node }
+}
+
+fn any_left(left: Map<Pair, 0..=MAX_DERIVATIONS>) -> Bool {
+    any p: Pair { left[p] > 0 }
+}
+
+impl State {
+    action init() -> State {
+        let edge = one_of({ e for e in { (a, b) for a: Node, b: Node }.subsets() if e.len() <= EDGES });
+        let representation = one_of(0..5);
+        State {
+            edge,
+            rows: {},
+            twice: false,
+            hashed: {},
+            has_bits: representation == 1,
+            bits: {},
+            has_matrix: representation == 2,
+            matrix: {},
+            matrix_delta: {},
+            planned: if representation == 3 { PlanBits } else if representation == 4 { PlanMatrix } else { NoPlan },
+            left: seeded(edge),
+            staged: {},
+            staged_twice: false,
+            staged_hashed: {},
+            has_staged_matrix: representation == 2,
+            staged_matrix: {},
+            overflowed: false,
+            phase: Stage,
+        }
+    }
+
+    // `Staged::stage_hashed`: unless the table or the round has it.
+    fn stage_hashed(self, p: Pair) -> State {
+        if (!self.has_bits && p in self.hashed) || p in self.staged_hashed {
+            self
+        } else {
+            Self { ..self.push_staged(p), staged_hashed: self.staged_hashed | {p} }
+        }
+    }
+
+    // Stages `p`, noting whether the round staged it before.
+    fn push_staged(self, p: Pair) -> State {
+        Self { ..self, staged: self.staged | {p}, staged_twice: self.staged_twice || p in self.staged }
+    }
+
+    // `Staged::stage`, for one derivation of `p`.
+    action stage(self, p: Pair) -> State {
+        require self.phase == Stage;
+        require self.left[p] > 0;
+        let s = Self { ..self, left: self.left.update(p, self.left[p] - 1) };
+        if s.has_matrix && s.has_staged_matrix {
+            Self { ..s, staged_matrix: s.staged_matrix | {p} }
+        } else if s.has_bits && fits(p) {
+            if p in s.bits {
+                s
+            } else {
+                Self { ..s.push_staged(p), bits: s.bits | {p} }
+            }
+        } else if s.has_bits {
+            Self { ..s, overflowed: true }.stage_hashed(p)
+        } else {
+            s.stage_hashed(p)
+        }
+    }
+
+    // `Staged::commit_matrix`: the rows that fit the matrix and are new to it are its
+    // delta; the others are staged by their hash, and give it up.
+    fn commit_matrix(self) -> State {
+        if self.has_matrix && self.has_staged_matrix {
+            let fresh = { p for p in self.staged_matrix if fits(p) && !(p in self.matrix) };
+            let beyond = { p for p in self.staged_matrix if !fits(p) };
+            let committed = Self {
+                ..self,
+                rows: self.rows | fresh,
+                twice: self.twice || (self.rows & fresh).len() > 0,
+                matrix: self.matrix | fresh,
+                matrix_delta: fresh,
+                staged_matrix: {},
+            };
+            if beyond.len() == 0 {
+                committed
+            } else {
+                Self {
+                    ..committed,
+                    overflowed: true,
+                    staged: committed.staged | beyond,
+                    staged_hashed: committed.staged_hashed | beyond,
+                }
+            }
+        } else {
+            self
+        }
+    }
+
+    // `Table::give_up_bits`.
+    fn give_up_bits(self) -> State {
+        if self.has_bits || self.has_matrix {
+            Self {
+                ..self,
+                has_bits: false,
+                bits: {},
+                has_matrix: false,
+                matrix: {},
+                matrix_delta: {},
+                hashed: if REHASH_ON_GIVE_UP { self.rows } else { self.hashed },
+            }
+        } else {
+            self
+        }
+    }
+
+    // `Table::maybe_promote`, after a commit that added the rows from `start`.
+    fn maybe_promote(self, added: Set<Pair>) -> State {
+        if self.planned == NoPlan || self.rows.len() < PROMOTE || added.len() == 0 {
+            self
+        } else if !(all p in self.rows { fits(p) }) {
+            Self { ..self, planned: NoPlan }
+        } else if self.planned == PlanBits {
+            Self { ..self, planned: NoPlan, has_bits: true, bits: self.rows, hashed: {} }
+        } else {
+            Self {
+                ..self,
+                planned: NoPlan,
+                has_matrix: true,
+                matrix: self.rows,
+                matrix_delta: if MATRIX_DELTA_ON_PROMOTE { added } else { {} },
+                hashed: {},
+                has_staged_matrix: STAGE_MATRIX_ON_PROMOTE,
+            }
+        }
+    }
+
+    // `Staged::commit` and `Evaluation::commit`: adds the round's rows, then the next round
+    // joins what it added with `edge`.
+    action commit(self) -> State {
+        require self.phase == Stage;
+        require !any_left(self.left);
+        let before = self.rows;
+        let m = self.commit_matrix();
+        let g = if m.overflowed {
+            Self { ..m.give_up_bits(), has_staged_matrix: false, staged_matrix: {} }
+        } else {
+            m
+        };
+        let added = Self {
+            ..g,
+            rows: g.rows | g.staged,
+            twice: g.twice || g.staged_twice || (g.rows & g.staged).len() > 0,
+            hashed: if g.has_bits || g.has_matrix { g.hashed } else { g.hashed | g.staged },
+            staged: {},
+            staged_twice: false,
+            staged_hashed: {},
+            overflowed: false,
+        };
+        let promoted = added.maybe_promote(added.rows - before);
+        // A matrix's delta is the matrix's; otherwise the rows the commit added.
+        let delta = if promoted.has_matrix { promoted.matrix_delta } else { promoted.rows - before };
+        if promoted.rows == before {
+            Self { ..promoted, phase: Done }
+        } else {
+            Self { ..promoted, left: derivations(delta, promoted.edge) }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any p: Pair { self.stage(p) },
+            self.commit(),
+        }
+    }
+
+    // Each row once.
+    fn rows_distinct(self) -> Bool {
+        !self.twice
+    }
+
+    // Every row a table keeps as bits or a matrix fits them.
+    fn rows_fit(self) -> Bool {
+        (self.has_bits || self.has_matrix) ==> all p in self.rows { fits(p) }
+    }
+
+    // A table that keeps a matrix is staged into one.
+    fn matrix_is_staged(self) -> Bool {
+        self.has_matrix ==> self.has_staged_matrix
+    }
+
+    // What finds a row finds exactly the rows: between rounds, by its one index.
+    fn indexes_agree(self) -> Bool {
+        self.staged.len() == 0 ==> (
+            (self.has_matrix ==> self.matrix == self.rows)
+            && (self.has_bits ==> self.bits == self.rows)
+            && ((!self.has_bits && !self.has_matrix) ==> self.hashed == self.rows)
+        )
+    }
+
+    // At the fixpoint, the rows are the edges' transitive closure.
+    fn complete(self) -> Bool {
+        self.phase == Done ==> self.rows == closure(self.edge, self.edge, N * N)
+    }
+
+    fn is_done(self) -> Bool {
+        self.phase == Done
+    }
+}
+
+
+
+model three_nodes {
+    const N = 3;
+    const FITS = 2;
+    const PROMOTE = 2;
+    const MAX_DERIVATIONS = 2;
+    const EDGES = 9;
+    const STAGE_MATRIX_ON_PROMOTE = true;
+    const MATRIX_DELTA_ON_PROMOTE = true;
+    const REHASH_ON_GIVE_UP = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::rows_distinct,
+        State::rows_fit,
+        State::matrix_is_staged,
+        State::indexes_agree,
+        State::complete,
+    ];
+    terminal = State::is_done;
+}
+
+// Without staging into the promoted matrix, a round stages rows by a hash table the
+// promotion emptied, and the table gets a row twice.
+model unstaged_promoted_matrix {
+    ..three_nodes;
+    const STAGE_MATRIX_ON_PROMOTE = false;
+    expect = invariant(State::matrix_is_staged);
+}
+
+// Without the round's delta in the promoted matrix, the next round joins nothing new.
+model promoted_matrix_without_delta {
+    ..three_nodes;
+    const MATRIX_DELTA_ON_PROMOTE = false;
+    expect = invariant(State::complete);
+}
+
+// Without hashing the rows when bits are given up, a row is found again.
+model give_up_without_rehash {
+    ..three_nodes;
+    const REHASH_ON_GIVE_UP = false;
+    expect = invariant(State::indexes_agree);
+}
+
+// Four nodes, one of them outside the bits, up to five edges.
+model four_nodes {
+    ..three_nodes;
+    const N = 4;
+    const FITS = 3;
+    const PROMOTE = 3;
+    const EDGES = 5;
+}

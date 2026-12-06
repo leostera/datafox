@@ -1,0 +1,182 @@
+// How the GPU finds every node reachable from a frontier (src/gpu.rs
+// `execute_frontier_fixpoint`, src/gpu.wgsl `reach_step` and `reach_prepare`).
+//
+// Two frontier buffers and two counters take turns: in phase p, `reach_step` reads the
+// first `count[p]` nodes of `frontier[p]`, with as many threads as the dispatch arguments
+// say, marks their unvisited neighbours visited and appends them to `frontier[p ^ 1]` at
+// `count[p ^ 1]`. Then `reach_prepare` sets the dispatch arguments from `count[p ^ 1]` and
+// empties `count[p]` for the round after. The host submits rounds in batches, which double
+// from MIN_BATCH to MAX_BATCH, and reads one counter after each batch to see whether the
+// frontier is empty.
+
+const N: Int;
+type Node = 0..N;
+const EDGES: Int;
+const MIN_BATCH: Int;
+const MAX_BATCH: Int;
+
+// What a bug model gets wrong.
+const PREPARE_EMPTIES_CONSUMED: Bool;
+const HOST_READS_PRODUCED: Bool;
+
+type Host = | Running | Done
+
+struct State {
+    edge: Set<(Node, Node)>,
+    seeds: Set<Node>,
+    visited: Set<Node>,
+    // Each buffer's slots, written in order: `count[p]` of them are the frontier.
+    frontier: Map<0..2, Seq<Node>>,
+    count: Map<0..2, 0..=N>,
+    // How many threads the next `reach_step` runs.
+    threads: 0..=N,
+    phase: 0..2,
+    batch: 1..=MAX_BATCH,
+    rounds_left: 0..=MAX_BATCH,
+    host: Host,
+    // Whether a thread wrote past a buffer's N slots.
+    overflowed: Bool,
+}
+
+fn neighbours(edge: Set<(Node, Node)>, nodes: Set<Node>) -> Set<Node> {
+    { e.1 for e in edge if e.0 in nodes }
+}
+
+fn reach(edge: Set<(Node, Node)>, nodes: Set<Node>, fuel: Int) -> Set<Node> {
+    if fuel == 0 { nodes } else { reach(edge, nodes | neighbours(edge, nodes), fuel - 1) }
+}
+
+fn first(s: Seq<Node>, n: Int) -> Set<Node> {
+    if n == 0 || s.len() == 0 { {} } else { {s.head()} | first(s.tail(), n - 1) }
+}
+
+// The sequence with `nodes` written from slot `at` on, in a fixed order.
+fn write_at(s: Seq<Node>, at: Int, nodes: Set<Node>) -> Seq<Node> {
+    if nodes.len() == 0 {
+        s
+    } else {
+        let v = choose v in nodes { true };
+        write_at(put(s, at, v), at + 1, nodes - {v})
+    }
+}
+
+fn put(s: Seq<Node>, at: Int, v: Node) -> Seq<Node> {
+    if at < s.len() { s.update(at, v) } else { s.push(v) }
+}
+
+fn other(p: 0..2) -> 0..2 {
+    1 - p
+}
+
+impl State {
+    action init() -> State {
+        let edge = one_of({ e for e in { (a, b) for a: Node, b: Node }.subsets() if e.len() <= EDGES });
+        let seeds = one_of({ s for s in (0..N).subsets() if s.len() > 0 });
+        State {
+            edge,
+            seeds,
+            visited: seeds,
+            frontier: { 0 -> write_at([], 0, seeds), 1 -> [] },
+            count: { 0 -> seeds.len(), 1 -> 0 },
+            threads: seeds.len(),
+            phase: 0,
+            batch: MIN_BATCH,
+            rounds_left: MIN_BATCH,
+            host: Running,
+            overflowed: false,
+        }
+    }
+
+    // `reach_step`, then `reach_prepare`, in phase p.
+    action round(self) -> State {
+        require self.host == Running;
+        require self.rounds_left > 0;
+        let p = self.phase;
+        let q = other(p);
+        let taken = first(self.frontier[p], if self.threads < self.count[p] { self.threads } else { self.count[p] });
+        let found = neighbours(self.edge, taken) - self.visited;
+        let produced = self.count[q] + found.len();
+        let stepped = Self {
+            ..self,
+            visited: self.visited | found,
+            frontier: self.frontier.update(q, write_at(self.frontier[q], self.count[q], found)),
+            overflowed: self.overflowed || produced > N,
+        };
+        let emptied = if PREPARE_EMPTIES_CONSUMED { p } else { q };
+        let kept = if produced > N { N } else { produced };
+        Self {
+            ..stepped,
+            threads: kept,
+            count: { r -> if r == emptied { 0 } else if r == q { kept } else { self.count[r] } for r in 0..2 },
+            phase: q,
+            rounds_left: self.rounds_left - 1,
+        }
+    }
+
+    // The host reads the counter after a batch: the frontier is empty, or it submits a
+    // batch twice as long.
+    action read(self) -> State {
+        require self.host == Running;
+        require self.rounds_left == 0;
+        let read = if HOST_READS_PRODUCED { self.count[self.phase] } else { self.count[other(self.phase)] };
+        if read == 0 {
+            Self { ..self, host: Done }
+        } else {
+            let batch = if self.batch * 2 < MAX_BATCH { self.batch * 2 } else { MAX_BATCH };
+            Self { ..self, batch, rounds_left: batch }
+        }
+    }
+
+    action next(self) -> State {
+        any { self.round(), self.read() }
+    }
+
+    // No thread writes past a frontier buffer.
+    fn in_bounds(self) -> Bool {
+        !self.overflowed
+    }
+
+    // Once the host stops, every node reachable from the seeds is visited, and only those.
+    fn complete(self) -> Bool {
+        self.host == Done ==> self.visited == reach(self.edge, self.seeds, N)
+    }
+
+    fn is_done(self) -> Bool {
+        self.host == Done
+    }
+}
+
+model three_nodes {
+    const N = 3;
+    const EDGES = 9;
+    const MIN_BATCH = 1;
+    const MAX_BATCH = 2;
+    const PREPARE_EMPTIES_CONSUMED = true;
+    const HOST_READS_PRODUCED = true;
+    init = State::init;
+    next = State::next;
+    invariants = [State::in_bounds, State::complete];
+    terminal = State::is_done;
+}
+
+model four_nodes {
+    ..three_nodes;
+    const N = 4;
+    const EDGES = 6;
+    const MIN_BATCH = 2;
+    const MAX_BATCH = 4;
+}
+
+// Emptying the counter just produced loses the next frontier.
+model prepare_empties_produced {
+    ..three_nodes;
+    const PREPARE_EMPTIES_CONSUMED = false;
+    expect = invariant(State::complete);
+}
+
+// Reading the counter the last round consumed stops a batch early or never.
+model host_reads_consumed {
+    ..three_nodes;
+    const HOST_READS_PRODUCED = false;
+    expect = invariant(State::complete);
+}

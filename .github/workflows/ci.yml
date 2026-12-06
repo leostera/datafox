@@ -51,6 +51,27 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo +stable doc --no-deps
 
+  specs:
+    name: Specs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Install spock
+        run: |
+          curl -fsSL https://spock.leostera.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check every model
+        run: spock test specs/
+
+      - name: Check the code's runs against the specs
+        run: specs/trace.sh
+
   msrv:
     name: MSRV
     runs-on: ubuntu-latest
