@@ -211,6 +211,11 @@ fn bound(
                 }
             }
         }
+        for (predicate, number) in &stratum.relations {
+            if let Some(stored) = facts.relation(predicate, compiled.arities[*number]) {
+                bound = bound.max(stored.bound());
+            }
+        }
         for rule in &stratum.rules {
             let head_constants = match &rule.made {
                 Made::Projected(terms) => terms
@@ -564,6 +569,18 @@ impl Origins {
             for (number, tuple) in &stratum.facts {
                 for (column, value) in tuple.iter().enumerate() {
                     add(*number, column, Some(Origin::Constant(value.clone())));
+                }
+            }
+            // The store's facts of a relation the program defines start it.
+            for (predicate, number) in &stratum.relations {
+                let arity = compiled.arities[*number];
+                for column in 0..arity {
+                    let origin = Origin::Store {
+                        predicate: predicate.clone(),
+                        arity,
+                        column,
+                    };
+                    add(*number, column, Some(origin));
                 }
             }
             for rule in &stratum.rules {
@@ -1601,6 +1618,17 @@ impl Evaluation<'_> {
                 .map(|value| self.numbering.number(value))
                 .collect();
             self.tables[*number].insert(&row);
+        }
+        // A relation the program defines starts with the store's facts of it, as with its
+        // own: a program adds to what the store holds of a relation.
+        for (predicate, number) in &stratum.relations {
+            let arity = self.compiled.arities[*number];
+            if let Some(stored) = self.store.facts.relation(predicate, arity) {
+                let rows = stored.rows();
+                for row in rows.each(0..rows.len()) {
+                    self.tables[*number].insert(row);
+                }
+            }
         }
         let recursive = stratum.rules.iter().any(|rule| !rule.recursive.is_empty());
         for &(_, number) in &stratum.relations {

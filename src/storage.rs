@@ -1482,7 +1482,7 @@ mod tests {
         let storage = InMemoryStorage::from_numbered(builder.finish());
 
         // Layer 1 introduces a brand-new string constant not in `storage`'s dictionary
-        // and shadows `shadowed` with an empty derived relation.
+        // and defines `shadowed`, which the store holds a row of: its rule adds none to it.
         let lib = crate::parse_program(
             "reach(X, Y) :- edge(X, Y).\n\
              reach(X, Z) :- reach(X, Y), edge(Y, Z).\n\
@@ -1503,7 +1503,11 @@ mod tests {
         )
         .expect("rule");
         let rule_derived = crate::evaluate(&rule, &layer1, None).expect("rule eval");
-        assert_eq!(rule_derived.len("leaked"), 0);
+        assert_eq!(
+            rule_derived.len("leaked"),
+            1,
+            "the store's row of `shadowed`"
+        );
 
         // Query over layer 2 via DatafoxClient::eval.
         let layer2 = crate::Layered::new(&layer1, &rule_derived);
@@ -1541,11 +1545,11 @@ mod tests {
             ]
         );
 
-        // Ground query (0 variables) and shadowed query over layer 2.
+        // Ground query (0 variables), and `shadowed` over layer 2: still the store's row.
         let ground = crate::parse_query("edge(0, 1)").expect("ground");
         assert_eq!(client.eval(&ground).expect("ground eval").count(), 1);
         let shadowed = crate::parse_query("shadowed(X)").expect("shadowed");
-        assert_eq!(client.eval(&shadowed).expect("shadowed eval").count(), 0);
+        assert_eq!(client.eval(&shadowed).expect("shadowed eval").count(), 1);
 
         // None of the base predicates in `storage` were ever decoded into Value tuples!
         let numbered = storage.numbered().expect("numbered");

@@ -42,8 +42,8 @@ derived.query('path(X, 4)');     // [{ X: 3 }, { X: 2 }, { X: 1 }]
   answers. Keep one around rather than opening the GPU again for each evaluation.
 - `datafox.evaluate(program, facts?)` evaluates off the JavaScript thread and resolves to what the
   program derives. `evaluateSync` blocks until it's done. Without `facts`, a program runs over the
-  facts it states itself. A relation the program defines, with facts or rules, is the program's:
-  `facts` of the same name are not read.
+  facts it states itself. A relation holds the `facts` you pass of it, the program's own facts
+  of it, and what its rules derive from them all.
 - `derived.size(relation)`, `derived.rows(relation)`, `derived.answers(index)` for the program's
   queries, and `derived.query(text)` for any other query, over the facts and what was derived.
   Rows and answers come in no particular order: sort them if you need one.

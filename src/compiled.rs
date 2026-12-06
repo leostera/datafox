@@ -366,6 +366,17 @@ impl CompiledProgram {
             for (number, tuple) in &stratum.facts {
                 derived.relation_mut(*number).insert(tuple.clone());
             }
+            // A relation the program defines starts with the store's facts of it, as with
+            // its own: a program adds to what the store holds of a relation.
+            for (predicate, number) in &stratum.relations {
+                let arity = self.arities[*number];
+                let relation = derived.relation_mut(*number);
+                for tuple in store.scan(predicate, &vec![None; arity]) {
+                    if tuple.len() == arity {
+                        relation.insert(tuple.clone());
+                    }
+                }
+            }
             let mut fixpoint = Fixpoint {
                 program,
                 prelude: &self.prelude,
@@ -381,7 +392,7 @@ impl CompiledProgram {
 
 /// The arity of `predicate`, which `program` defines: checked the same in every head and
 /// fact by [`Program::strata`].
-fn arity(program: &Program, predicate: &str) -> usize {
+pub(crate) fn arity(program: &Program, predicate: &str) -> usize {
     program
         .rules
         .iter()

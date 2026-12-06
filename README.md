@@ -112,10 +112,9 @@ path(1, Y); out(X, N), N > 10; layer(Name, Level), startsWith(Name, "ht")
 | Integer constant | `42` |
 | Wildcard | `_` |
 
-A relation the program defines, with facts or rules, is the program's: the store's facts of the
-same name are not read. Above, `layer` is the program's two facts, whatever the store holds for
-it, while `edge` and `node` come from the store. To add to a store's relation, give yours another
-name and join them in a rule: `edge(X, Y) :- base_edge(X, Y).` next to your own `edge` facts.
+A relation holds the store's facts of it, the program's facts of it, and whatever its rules
+derive: above, `layer` is the program's two facts plus any the store holds, and `path` starts
+from any `path` facts the store has. A program adds to a store's relations; it never hides them.
 | Conjunction | `node(Node), text(Node, Text)` |
 | Negation | `node(Node), !test(Node)` |
 | Query set | `node(Node); edge(From, To)` |

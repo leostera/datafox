@@ -146,6 +146,8 @@ struct Case {
     arities: Vec<usize>,
     inputs: usize,
     rules: Vec<Rule>,
+    /// Each relation's rows in the store: every input's, and some derived relations' too,
+    /// which their rules add to.
     facts: Vec<Vec<Vec<i64>>>,
 }
 
@@ -160,6 +162,12 @@ impl Case {
 
     fn derived(&self) -> std::ops::Range<usize> {
         self.inputs..self.arities.len()
+    }
+
+    /// Whether the store holds rows of `relation`: every input, and a derived relation
+    /// with some.
+    fn stored(&self, relation: usize) -> bool {
+        relation < self.inputs || !self.facts[relation].is_empty()
     }
 }
 
@@ -190,7 +198,7 @@ fn generate(seed: u64) -> Case {
             }
         }
     }
-    let facts = (0..inputs)
+    let mut facts: Vec<Vec<Vec<i64>>> = (0..inputs)
         .map(|relation| {
             (0..3 + rng.below(25))
                 .map(|_| {
@@ -201,6 +209,19 @@ fn generate(seed: u64) -> Case {
                 .collect()
         })
         .collect();
+    // One derived relation in three starts with rows of its own in the store.
+    for &arity in &arities[inputs..] {
+        let rows = if rng.one_in(3) { 1 + rng.below(5) } else { 0 };
+        facts.push(
+            (0..rows)
+                .map(|_| {
+                    (0..arity)
+                        .map(|_| rng.below(DOMAIN as u64) as i64)
+                        .collect()
+                })
+                .collect(),
+        );
+    }
     Case {
         arities,
         inputs,
@@ -357,12 +378,12 @@ fn souffle_source(case: &Case) -> String {
         let columns: Vec<String> = (0..arity).map(|c| format!("c{c}: number")).collect();
         let name = case.name(relation);
         let _ = writeln!(out, ".decl {name}({})", columns.join(", "));
-        let io = if relation < case.inputs {
-            "input"
-        } else {
-            "output"
-        };
-        let _ = writeln!(out, ".{io} {name}");
+        if case.stored(relation) {
+            let _ = writeln!(out, ".input {name}");
+        }
+        if relation >= case.inputs {
+            let _ = writeln!(out, ".output {name}");
+        }
     }
     let term = |term: &Term| match term {
         Term::Var(var) => format!("v{var}"),
@@ -523,13 +544,15 @@ fn oracle_environment() -> &'static DatafoxEnvironment {
 
 fn run_datafox(case: &Case) -> Result<Answers, String> {
     let program = parse_program(&datafox_source(case)).map_err(|e| format!("parse: {e}"))?;
-    let facts = (0..case.inputs).map(|relation| {
-        let tuples: Vec<FactTuple> = case.facts[relation]
-            .iter()
-            .map(|row| row.iter().map(|&value| Value::integer(value)).collect())
-            .collect();
-        (case.name(relation), tuples)
-    });
+    let facts = (0..case.arities.len())
+        .filter(|&r| case.stored(r))
+        .map(|relation| {
+            let tuples: Vec<FactTuple> = case.facts[relation]
+                .iter()
+                .map(|row| row.iter().map(|&value| Value::integer(value)).collect())
+                .collect();
+            (case.name(relation), tuples)
+        });
     let storage = InMemoryStorage::from_facts(facts);
     #[cfg(feature = "gpu")]
     let derived = evaluate_in(oracle_environment(), &program, &storage, None)
@@ -602,7 +625,7 @@ fn run_souffle(case: &Case, dir: &Path) -> io::Result<Answers> {
 }
 
 fn write_facts(case: &Case, dir: &Path) -> io::Result<()> {
-    for relation in 0..case.inputs {
+    for relation in (0..case.arities.len()).filter(|&r| case.stored(r)) {
         let rows: String = case.facts[relation]
             .iter()
             .map(|row| {
@@ -651,7 +674,7 @@ fn shrink(mut case: Case, dir: &Path, still: impl Fn(&Verdict) -> bool) -> Case 
                 }
             }
         }
-        for relation in 0..case.inputs {
+        for relation in 0..case.arities.len() {
             let mut row = 0;
             while row < case.facts[relation].len() {
                 let mut candidate = case.clone();

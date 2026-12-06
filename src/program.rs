@@ -18,6 +18,9 @@ use crate::{
 /// Evaluates the relations `wanted` need (every one the program defines, if `None`) over
 /// `store`, to a fixpoint.
 ///
+/// A relation the program defines holds the store's facts of it, the program's facts of
+/// it, and what its rules derive from them all.
+///
 /// # Errors
 /// As [`Program::strata`], or if a rule's body can't be evaluated.
 pub fn evaluate<S: FactStore + ?Sized>(
@@ -76,6 +79,20 @@ pub async fn evaluate_streaming<S: Storage + ?Sized>(
             continue;
         }
         derived.start(program, &stratum);
+        // A relation the program defines starts with the storage's facts of it, as with
+        // its own: a program adds to what the storage holds of a relation.
+        for predicate in &stratum {
+            let arity = crate::compiled::arity(program, predicate);
+            let mut tuples = storage
+                .get_facts_matching(predicate, vec![None; arity])
+                .await?;
+            while let Some(tuple) = tuples.recv().await {
+                let tuple = tuple?;
+                if tuple.len() == arity {
+                    derived.insert(predicate, tuple);
+                }
+            }
+        }
         let rules = stratum_rules(program, &stratum);
         let mut added = Vec::new();
         for rule in &rules {
@@ -416,6 +433,124 @@ mod tests {
             .collect();
         bindings.sort();
         bindings.join(" ")
+    }
+
+    /// A store that hands out its facts as values only: what makes an evaluation read by
+    /// value, rather than over numbers.
+    struct ByValue(InMemoryStorage);
+
+    impl FactStore for ByValue {
+        type Scan<'store, 'pattern>
+            = <InMemoryStorage as FactStore>::Scan<'store, 'pattern>
+        where
+            Self: 'store;
+
+        fn scan<'store, 'pattern>(
+            &'store self,
+            predicate: &str,
+            pattern: &'pattern [Option<Value>],
+        ) -> Self::Scan<'store, 'pattern> {
+            self.0.scan(predicate, pattern)
+        }
+
+        fn estimate(&self, predicate: &str, pattern: &[Option<Value>]) -> crate::FactEstimate {
+            self.0.estimate(predicate, pattern)
+        }
+    }
+
+    /// Each relation's tuples, sorted as text: the same however a program was evaluated.
+    fn relations(derived: &Derived, predicates: &[&str]) -> Vec<String> {
+        let mut shown = Vec::new();
+        for predicate in predicates {
+            let mut tuples: Vec<String> = derived
+                .tuples(predicate)
+                .iter()
+                .map(|tuple| format!("{predicate}{tuple:?}"))
+                .collect();
+            tuples.sort();
+            shown.extend(tuples);
+        }
+        shown
+    }
+
+    /// `source`'s relations over `facts`: evaluated over numbers, by value and streamed,
+    /// which must all agree.
+    fn every_way(
+        source: &str,
+        facts: Vec<(&str, Vec<FactTuple>)>,
+        predicates: &[&str],
+    ) -> Result<Vec<String>> {
+        let program = parse_program(source)?;
+        let store = InMemoryStorage::from_facts(
+            facts
+                .into_iter()
+                .map(|(predicate, tuples)| (predicate.to_owned(), tuples)),
+        );
+        let numbered = relations(&evaluate(&program, &store, None)?, predicates);
+        let by_value = relations(
+            &evaluate(&program, &ByValue(store.clone()), None)?,
+            predicates,
+        );
+        assert_eq!(by_value, numbered, "by value");
+        let streamed = tokio::runtime::Runtime::new()
+            .expect("a runtime")
+            .block_on(evaluate_streaming(&program, &store, None))?;
+        assert_eq!(relations(&streamed, predicates), numbered, "streamed");
+        Ok(numbered)
+    }
+
+    fn pair(a: i64, b: i64) -> FactTuple {
+        vec![Value::integer(a), Value::integer(b)]
+    }
+
+    #[test]
+    fn a_program_adds_its_facts_to_the_stores_of_the_same_relation() -> Result<()> {
+        let found = every_way(
+            "edge(1, 2). edge(2, 3).\n\
+             path(X, Y) :- edge(X, Y).\n\
+             path(X, Z) :- path(X, Y), edge(Y, Z).",
+            vec![("edge", vec![pair(3, 4)])],
+            &["edge", "path"],
+        )?;
+        let expected = [
+            "edge[Integer(1), Integer(2)]",
+            "edge[Integer(2), Integer(3)]",
+            "edge[Integer(3), Integer(4)]",
+        ];
+        assert_eq!(&found[..3], expected);
+        assert_eq!(found.len() - 3, 6, "every path over all three edges");
+        Ok(())
+    }
+
+    #[test]
+    fn a_relation_its_rules_derive_starts_with_the_stores_facts_of_it() -> Result<()> {
+        // `path` is derived, and the store holds one already: the rules go on from it.
+        let found = every_way(
+            "path(X, Y) :- edge(X, Y).\n\
+             path(X, Z) :- path(X, Y), edge(Y, Z).\n\
+             far(X) :- path(X, 3).",
+            vec![
+                ("edge", vec![pair(1, 2), pair(2, 3)]),
+                ("path", vec![pair(9, 1)]),
+            ],
+            &["path", "far"],
+        )?;
+        assert!(found.contains(&"path[Integer(9), Integer(1)]".to_owned()));
+        assert!(found.contains(&"path[Integer(9), Integer(3)]".to_owned()));
+        assert!(found.contains(&"far[Integer(9)]".to_owned()));
+        assert_eq!(found.iter().filter(|t| t.starts_with("path")).count(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stores_facts_of_another_arity_are_another_relation() -> Result<()> {
+        let found = every_way(
+            "edge(1, 2).\nreach(X) :- edge(X, _).",
+            vec![("edge", vec![vec![Value::integer(7)], pair(3, 4)])],
+            &["reach"],
+        )?;
+        assert_eq!(found, ["reach[Integer(1)]", "reach[Integer(3)]"]);
+        Ok(())
     }
 
     #[test]

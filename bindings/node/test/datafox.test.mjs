@@ -28,6 +28,10 @@ test('a program can bring its own facts', async () => {
   const datafox = new Datafox();
   assert.equal((await datafox.evaluate(program)).size('path'), 3);
   assert.equal(datafox.evaluateSync(program).size('path'), 3);
+  // The facts passed of a relation add to the program's own.
+  const more = datafox.evaluateSync(program, { edge: [[3, 4]] });
+  assert.equal(more.size('edge'), 3);
+  assert.equal(more.size('path'), 6);
 });
 
 test('strings, negative integers and bigints round-trip', () => {
