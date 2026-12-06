@@ -1,6 +1,6 @@
 {
   "name": "@leostera/datafox",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Fast, streaming, embeddable Datalog for Node.js: datafox's native engine, on every core and optionally the GPU.",
   "license": "MIT",
   "repository": {
@@ -36,13 +36,13 @@
     "test": "node --test \"test/*.test.mjs\""
   },
   "optionalDependencies": {
-    "@leostera/datafox-darwin-arm64": "0.7.0",
-    "@leostera/datafox-darwin-x64": "0.7.0",
-    "@leostera/datafox-linux-x64-gnu": "0.7.0",
-    "@leostera/datafox-linux-arm64-gnu": "0.7.0",
-    "@leostera/datafox-linux-x64-musl": "0.7.0",
-    "@leostera/datafox-linux-arm64-musl": "0.7.0",
-    "@leostera/datafox-win32-x64-msvc": "0.7.0"
+    "@leostera/datafox-darwin-arm64": "0.8.0",
+    "@leostera/datafox-darwin-x64": "0.8.0",
+    "@leostera/datafox-linux-x64-gnu": "0.8.0",
+    "@leostera/datafox-linux-arm64-gnu": "0.8.0",
+    "@leostera/datafox-linux-x64-musl": "0.8.0",
+    "@leostera/datafox-linux-arm64-musl": "0.8.0",
+    "@leostera/datafox-win32-x64-msvc": "0.8.0"
   },
   "devDependencies": {
     "@napi-rs/cli": "^3.11.1"
