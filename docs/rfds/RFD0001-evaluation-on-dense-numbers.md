@@ -140,18 +140,18 @@ Numbers are from mac_studio (Apple M1 Ultra) unless they say they're from the la
   input on every core takes longer than that, within 2× of reading it.
 - Evaluation within 2× of the ceiling on every workload, sizes m and l, on one thread:
   the core the threads multiply.
-- The same answers: every test, `oracle`'s random programs against Soufflé, and anvil's
+- The same answers: every test, `oracle`'s random programs against Soufflé, and semguard's
   checks (`fast_compare` answers differ 0 on every target).
-- No evaluation in anvil slower than today's. anvil runs thousands of small ones, where
+- No evaluation in semguard slower than today's. semguard runs thousands of small ones, where
   fixed costs dominate.
 - No change that breaks a caller of the public API.
 
 ## Non-goals
 
 - Incremental maintenance, and evaluation by demand: RFDs of their own, on this core.
-- Faster answers from stores that don't number their facts. anvil's `FactIndex` keeps
+- Faster answers from stores that don't number their facts. semguard's `FactIndex` keeps
   today's evaluation until it does: numbering every value an evaluation reads would cost
-  more than anvil's evaluations take today, about 10 µs a rule on zod.
+  more than semguard's evaluations take today, about 10 µs a rule on zod.
 - Generating native code. The ceiling's lead comes from its data structures, which a JIT
   wouldn't change.
 
@@ -332,14 +332,14 @@ everywhere:
 5. `bench`: every engine at its best thread count (Soufflé built with OpenMP, Ascent's
    parallel mode).
 
-Each slice runs `cargo gc test`, `oracle --cases 2000`, anvil's `fast_compare` on its 7
+Each slice runs `cargo gc test`, `oracle --cases 2000`, semguard's `fast_compare` on its 7
 targets and its project rules (answers differ 0), `bench run` on mac_studio against the
-slice before, and the A/B of anvil's targets, 9 interleaved rounds.
+slice before, and the A/B of semguard's targets, 9 interleaved rounds.
 
 ## Drawbacks
 
 - Values cross a boundary both ways: numbered as they come in from a store, decoded as
-  answers go out. A program that spends its time in builtins, as anvil's regex rules do,
+  answers go out. A program that spends its time in builtins, as semguard's regex rules do,
   gains little, and pays for numbering.
 - A bit matrix over a sparse domain wastes memory. The budget bounds it, and a relation
   that doesn't fit is `Rows`.
@@ -391,7 +391,7 @@ datafox stays 1.4–10× behind the fastest engine, and 17–160× behind the ce
 ### Before acceptance
 
 1. **Where the dictionary lives.** (a) In each evaluation. (b) In the environment, across
-   evaluations: anvil numbers the same strings in thousands of evaluations. (c) In the
+   evaluations: semguard numbers the same strings in thousands of evaluations. (c) In the
    store. Recommended: (a), with (c) through `FactStore::numbered`.
 2. **The order of a relation's tuples.** Today they're listed in the order found, which
    isn't documented. A bitset lists its rows by id unless it keeps them in the order
