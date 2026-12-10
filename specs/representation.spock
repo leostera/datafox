@@ -86,7 +86,7 @@ fn seeded(edge: Set<Pair>) -> Map<Pair, 0..=MAX_DERIVATIONS> {
 }
 
 fn any_left(left: Map<Pair, 0..=MAX_DERIVATIONS>) -> Bool {
-    any p: Pair { left[p] > 0 }
+    exists p: Pair { left[p] > 0 }
 }
 
 impl State {

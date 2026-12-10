@@ -12,7 +12,7 @@ that leave out one step the code takes, to show the check fails without it.
 | [`gpu_csr_cache.spock`](gpu_csr_cache.spock) | The GPU's cache of edge lists across evaluations, keyed by `Weak<Stored>`, while storages are cloned, dropped and given facts: no evaluation reads an edge list built from other rows. |
 
 ```sh
-spock test specs/     # every model, and the bug models fail as expected
+spock check specs/     # every model, and the bug models fail as expected
 specs/trace.sh        # the real table's runs, checked against representation.spock
 ```
 
